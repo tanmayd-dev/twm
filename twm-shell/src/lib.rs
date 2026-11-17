@@ -15,6 +15,7 @@
 
 pub mod config;
 pub mod ipc;
+pub mod ui;
 pub mod wayland;
 pub mod wm;
 
@@ -71,6 +72,18 @@ pub struct ShellState {
     /// MRU focus stack (window IDs)
     #[serde(default)]
     pub focus_stack: Vec<u32>,
+    /// Status bar state
+    #[serde(default)]
+    pub bar: crate::ui::bar::BarState,
+    /// Empty-workspace dock state
+    #[serde(default)]
+    pub dock: crate::ui::dock::DockState,
+    /// Spotlight HUD state
+    #[serde(default)]
+    pub spotlight: crate::ui::spotlight::SpotlightState,
+    /// Battery & perimeter alert state
+    #[serde(default)]
+    pub battery: crate::ui::battery::BatteryState,
     /// Window IDs queued for close requests by IPC/WM
     #[serde(skip)]
     pub pending_closes: Vec<u32>,
@@ -112,6 +125,10 @@ impl ShellState {
             mfact: default_mfact(),
             nmaster: default_nmaster(),
             focus_stack: Vec::new(),
+            bar: crate::ui::bar::BarState::new(1920),
+            dock: crate::ui::dock::DockState::new(1920, 1080),
+            spotlight: crate::ui::spotlight::SpotlightState::new(1920, 1080),
+            battery: crate::ui::battery::BatteryState::new(),
             pending_closes: Vec::new(),
             pending_configures: false,
         }
