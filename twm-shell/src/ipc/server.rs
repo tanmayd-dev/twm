@@ -473,16 +473,31 @@ fn dispatch_request(
             let percent = req.params.get("percent")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(100) as u32;
-            let perimeter = percent < crate::config::BATTERY_ALERT_THRESHOLD;
+            let state_str = req.params.get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("discharging");
+            let charge_state = state_str.parse::<crate::ui::battery::BatteryChargeState>()
+                .unwrap_or(crate::ui::battery::BatteryChargeState::Discharging);
+
+            let perimeter = {
+                let mut s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                s.battery.update(percent, charge_state);
+                s.battery.perimeter_border.active
+            };
+
             observer.broadcast(TwmEvent::BatteryAlert {
                 capacity: percent,
                 perimeter_border: perimeter,
             });
+
             Ok(Response::ok(
                 id,
                 json!({
                     "success": true,
                     "percent": percent,
+                    "state": state_str,
                     "perimeter_border": perimeter,
                 }),
             ))
@@ -534,12 +549,22 @@ fn dispatch_request(
             } else {
                 1
             };
+            let dock_visible = s.dock.is_visible(visible_windows.len());
             Ok(Response::ok(
                 id,
                 json!({
                     "output": s.output,
                     "resolution": [1920, 1080],
-                    "bar": {"geometry": [0, 0, 1920, crate::config::BAR_HEIGHT], "visible": true},
+                    "bar": {
+                        "geometry": s.bar.geometry,
+                        "visible": s.bar.visible,
+                        "widgets": s.bar.widgets,
+                    },
+                    "battery_perimeter_border": {
+                        "active": s.battery.perimeter_border.active,
+                        "thickness_px": s.battery.perimeter_border.thickness_px,
+                        "color": s.battery.perimeter_border.color,
+                    },
                     "active_tags": s.active_tags,
                     "active_tag": active_tag_num,
                     "layout": s.layout,
@@ -547,8 +572,14 @@ fn dispatch_request(
                     "windows": visible_windows,
                     "all_windows": s.windows,
                     "overlays": {
-                        "spotlight": {"visible": false},
-                        "dock": {"visible": false},
+                        "spotlight": {
+                            "visible": s.spotlight.visible,
+                            "geometry": s.spotlight.geometry,
+                        },
+                        "dock": {
+                            "visible": dock_visible,
+                            "geometry": s.dock.geometry,
+                        },
                         "radial_menu": {"visible": false},
                     },
                 }),
@@ -556,23 +587,153 @@ fn dispatch_request(
         }
 
         method::SCREENSHOT => {
-            Ok(Response::ok(
-                id,
-                json!({"success": false, "note": "Screenshot not implemented in M1 stub"}),
-            ))
+            let output_path = req.params.get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/tmp/twm-screenshot.png");
+            let s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            match crate::ui::render::capture_screenshot(&s, std::path::Path::new(output_path)) {
+                Ok(()) => Ok(Response::ok(
+                    id,
+                    json!({
+                        "success": true,
+                        "output": output_path,
+                        "width": 1920,
+                        "height": 1080,
+                    }),
+                )),
+                Err(e) => Err(ErrorResponse::err(
+                    id,
+                    -32603,
+                    format!("Screenshot capture failed: {e}"),
+                )),
+            }
         }
 
-        method::INJECT_KEY | method::INJECT_POINTER | method::INJECT_GAMEPAD | method::INJECT_TABLET => {
+        method::INJECT_KEY | method::INJECT_GAMEPAD | method::INJECT_TABLET => {
             warn!("Input injection stub: method={} params={:?}", req.method, req.params);
             Ok(Response::ok(id, json!({"success": true, "note": "M1 stub"})))
         }
 
-        method::BAR_PUSH_WIDGET => {
-            Ok(Response::ok(id, json!({"success": true, "note": "M1 stub"})))
+        method::INJECT_POINTER => {
+            let x = req.params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = req.params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let click = req.params.get("click").and_then(|v| v.as_u64());
+            if click.is_some() {
+                let mut s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                if s.bar.is_close_button_hit(x, y) && s.focused_id != 0 {
+                    let focused_id = s.focused_id;
+                    info!("Close button [X] clicked at ({x}, {y}); queuing close for window #{focused_id}");
+                    s.pending_closes.push(focused_id);
+                    s.pending_configures = true;
+                }
+            }
+            Ok(Response::ok(id, json!({"success": true, "x": x, "y": y, "click": click})))
         }
 
-        method::SPOTLIGHT | method::DOCK | method::RADIAL_MENU => {
-            Ok(Response::ok(id, json!({"success": true, "note": "M1 stub"})))
+        method::BAR_PUSH_WIDGET => {
+            let id_str = req.params.get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ErrorResponse::err(id.clone(), -32602, "Missing parameter 'id'"))?
+                .to_string();
+            let text = req.params.get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ErrorResponse::err(id.clone(), -32602, "Missing parameter 'text'"))?
+                .to_string();
+            let icon = req.params.get("icon")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let click = req.params.get("click")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+
+            let widget = crate::ui::bar::BarWidget {
+                id: id_str,
+                icon,
+                text,
+                click,
+            };
+
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            s.bar.push_widget(widget.clone());
+
+            Ok(Response::ok(
+                id,
+                json!({
+                    "success": true,
+                    "widget": widget,
+                }),
+            ))
+        }
+
+        method::DOCK => {
+            let op = req.params.get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            let visible_windows_count = s.windows.iter().filter(|w| is_window_visible(w.tag, s.active_tags)).count();
+            match op {
+                "show" => {
+                    s.dock.show();
+                    Ok(Response::ok(id, json!({"success": true, "visible": true})))
+                }
+                "hide" => {
+                    s.dock.hide();
+                    Ok(Response::ok(id, json!({"success": true, "visible": false})))
+                }
+                _ => {
+                    let vis = s.dock.is_visible(visible_windows_count);
+                    Ok(Response::ok(id, json!({"success": true, "visible": vis})))
+                }
+            }
+        }
+
+        method::SPOTLIGHT => {
+            let op = req.params.get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            match op {
+                "show" => {
+                    s.spotlight.show();
+                    Ok(Response::ok(id, json!({"success": true, "visible": true})))
+                }
+                "hide" => {
+                    s.spotlight.hide();
+                    Ok(Response::ok(id, json!({"success": true, "visible": false})))
+                }
+                "toggle" => {
+                    s.spotlight.toggle();
+                    Ok(Response::ok(id, json!({"success": true, "visible": s.spotlight.visible})))
+                }
+                "query" => {
+                    let text = req.params.get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let windows = s.windows.clone();
+                    let candidates = s.spotlight.query(&text, &windows);
+                    Ok(Response::ok(id, json!({
+                        "success": true,
+                        "query": text,
+                        "candidates": candidates,
+                    })))
+                }
+                other => Err(ErrorResponse::err(id, -32602, format!("Unknown spotlight op: {other}"))),
+            }
+        }
+
+        method::RADIAL_MENU => {
+            Ok(Response::ok(id, json!({"success": true, "note": "Radial menu in M5"})))
         }
 
         unknown => {

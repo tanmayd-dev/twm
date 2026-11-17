@@ -29,3 +29,8 @@ path = "src/test_headless_clients.rs"
 name = "test_layout"
 path = "src/test_layout.rs"
 
+[[test]]
+name = "test_ui_and_battery"
+path = "src/test_ui_and_battery.rs"
+
+

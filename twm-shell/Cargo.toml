@@ -18,3 +18,7 @@ nix = { workspace = true }
 libc = "0.2"
 smithay = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
+
