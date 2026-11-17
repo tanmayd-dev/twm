@@ -203,7 +203,7 @@ impl Supervisor {
             let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
             fallback
         });
-        let stage_dir = PathBuf::from(&xdg);
+        let stage_dir = PathBuf::from("/tmp");
         let wayland_sock = if let Some(ref s) = socket {
             if s.contains('/') {
                 s.clone()

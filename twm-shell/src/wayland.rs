@@ -360,6 +360,15 @@ impl WaylandServer {
                 let _ = std::fs::create_dir_all(parent);
             }
             if path.exists() {
+                use std::os::unix::fs::FileTypeExt;
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|e| anyhow!("Failed to query metadata for {}: {e}", path.display()))?;
+                if !meta.file_type().is_socket() {
+                    return Err(anyhow!(
+                        "Refusing to remove existing non-socket file at Wayland socket path: {}",
+                        path.display()
+                    ));
+                }
                 // S1 Fix: only remove stale socket; do not destroy an active compositor socket
                 if std::os::unix::net::UnixStream::connect(&path).is_ok() {
                     return Err(anyhow!(
