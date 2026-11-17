@@ -11,16 +11,32 @@ use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
 use serde_json::json;
 use std::{
+    collections::HashMap,
     env,
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
 };
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ConnGuard {
+    conn_id: u64,
+    active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut streams) = self.active_streams.lock() {
+            streams.remove(&self.conn_id);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // IpcServer
@@ -36,7 +52,7 @@ pub struct IpcServer {
     /// Inode of the socket file when bound, to prevent unlinking replacement sockets
     bound_ino: u64,
     /// Active connection streams (to shut down on stop)
-    active_streams: Arc<Mutex<Vec<UnixStream>>>,
+    active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
     /// Spawned connection worker threads (joined on stop)
     connection_threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
@@ -79,7 +95,7 @@ impl IpcServer {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_clone = Arc::clone(&stop_flag);
-        let active_streams = Arc::new(Mutex::new(Vec::new()));
+        let active_streams = Arc::new(Mutex::new(HashMap::new()));
         let active_streams_clone = Arc::clone(&active_streams);
         let connection_threads = Arc::new(Mutex::new(Vec::new()));
         let connection_threads_clone = Arc::clone(&connection_threads);
@@ -112,19 +128,19 @@ impl IpcServer {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
 
-        // Shut down all active client streams so blocked readers/writers return immediately
-        if let Ok(streams) = self.active_streams.lock() {
-            for s in streams.iter() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
-        }
-
-        // Join listener thread
+        // 1. Join listener thread first so NO new connections are accepted
         if let Some(h) = self.listener_thread.take() {
             let _ = h.join();
         }
 
-        // Join all connection threads
+        // 2. Shut down all active client streams so blocked readers/writers return immediately
+        if let Ok(streams) = self.active_streams.lock() {
+            for s in streams.values() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+
+        // 3. Join all connection worker threads
         if let Ok(mut threads) = self.connection_threads.lock() {
             for h in threads.drain(..) {
                 let _ = h.join();
@@ -155,25 +171,26 @@ fn listener_loop(
     state: Arc<Mutex<ShellState>>,
     observer: Arc<ObserverHub>,
     stop_flag: Arc<AtomicBool>,
-    active_streams: Arc<Mutex<Vec<UnixStream>>>,
+    active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
     conn_threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) {
     while !stop_flag.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::SeqCst);
                 if let Ok(s_clone) = stream.try_clone() {
                     if let Ok(mut streams) = active_streams.lock() {
-                        streams.retain(|s| s.peer_addr().is_ok());
-                        streams.push(s_clone);
+                        streams.insert(conn_id, s_clone);
                     }
                 }
                 let state = Arc::clone(&state);
                 let observer = Arc::clone(&observer);
                 let stop = Arc::clone(&stop_flag);
+                let streams_ref = Arc::clone(&active_streams);
                 if let Ok(handle) = thread::Builder::new()
                     .name("twm-ipc-conn".to_string())
                     .spawn(move || {
-                        handle_connection(stream, state, observer, stop);
+                        handle_connection(stream, conn_id, streams_ref, state, observer, stop);
                     })
                 {
                     if let Ok(mut threads) = conn_threads.lock() {
@@ -186,10 +203,11 @@ fn listener_loop(
                 thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
-                if !stop_flag.load(Ordering::SeqCst) {
-                    error!("IPC accept error: {e}");
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
                 }
-                break;
+                warn!("Transient IPC accept error: {e}");
+                thread::sleep(std::time::Duration::from_millis(20));
             }
         }
     }
@@ -202,10 +220,15 @@ fn listener_loop(
 
 fn handle_connection(
     stream: UnixStream,
+    conn_id: u64,
+    active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
     state: Arc<Mutex<ShellState>>,
     observer: Arc<ObserverHub>,
     stop_flag: Arc<AtomicBool>,
 ) {
+    let _guard = ConnGuard { conn_id, active_streams };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+
     let write_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -217,8 +240,15 @@ fn handle_connection(
     let reader = BufReader::new(stream);
 
     for line in reader.lines() {
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
         let line = match line {
             Ok(l) => l,
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Timeout elapsed, check stop_flag and continue
+                continue;
+            }
             Err(_) => break,
         };
         if line.trim().is_empty() {

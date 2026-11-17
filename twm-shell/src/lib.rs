@@ -181,10 +181,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
 /// `handle` must be a valid non-null pointer returned by `twm_shell_init` or
 /// `twm_shell_resume` and not yet freed.
 #[no_mangle]
-pub unsafe extern "C" fn twm_shell_tick(handle: *mut ShellHandle) {
-    if handle.is_null() {
-        return;
-    }
+pub unsafe extern "C" fn twm_shell_tick(_handle: *mut ShellHandle) {
     // M1 stub: nothing to tick (IPC runs on its own thread).
     // Real event dispatch goes here in M2.
 }

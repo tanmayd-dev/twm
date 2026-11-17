@@ -171,6 +171,7 @@ struct Supervisor {
     host_state: Box<HostState>,
     wayland_socket_cstr: std::ffi::CString,
     ipc_socket_cstr: std::ffi::CString,
+    stage_dir: PathBuf,
     generation: u64,
 }
 
@@ -179,8 +180,11 @@ impl Supervisor {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             let fallback = format!("/tmp/twm-{}", unsafe { libc::getuid() });
             let _ = std::fs::create_dir_all(&fallback);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
             fallback
         });
+        let stage_dir = PathBuf::from(&xdg);
         let wayland_sock = format!("{}/wayland-twm-host", xdg);
         let ipc_sock = env::var("TWM_IPC_SOCKET")
             .unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg));
@@ -203,6 +207,7 @@ impl Supervisor {
             host_state,
             wayland_socket_cstr,
             ipc_socket_cstr,
+            stage_dir,
             generation: 0,
         })
     }
@@ -213,10 +218,7 @@ impl Supervisor {
     /// not deduplicate and return the already-loaded shared object.
     fn load_shell(&mut self) -> Result<ShellLib> {
         self.generation += 1;
-        let base_dir = env::var("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| env::temp_dir());
-        let tmp_path = base_dir.join(format!(
+        let tmp_path = self.stage_dir.join(format!(
             "libtwm_shell_{}_{}.so",
             std::process::id(),
             self.generation
@@ -346,11 +348,8 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        let base_dir = env::var("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| env::temp_dir());
         for gen in 1..=self.generation {
-            let tmp_path = base_dir.join(format!(
+            let tmp_path = self.stage_dir.join(format!(
                 "libtwm_shell_{}_{}.so",
                 std::process::id(),
                 gen

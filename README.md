@@ -2,7 +2,7 @@
 
 # twm — Suckless, High-Performance Wayland Compositor in Rust
 
-`twm` is a suckless, modular Wayland compositor written in Rust inspired by `dwl`, featuring zero-downtime hot-reloading, an integrated status bar, empty-workspace dock, Spotlight HUD launcher, native PS3 controller navigation mode, creative Wacom tablet support, hardware-safe gaming power mode, and a comprehensive IPC controlling interface (`twmctl`).
+`twm` is a suckless, modular Wayland compositor written in Rust inspired by `dwl`, featuring zero-downtime hot-reloading, an IPC controlling interface (`twmctl`), and planned features including an integrated status bar, empty-workspace dock, Spotlight HUD launcher, native PS3 controller navigation mode, creative Wacom tablet support, and hardware-safe gaming power mode.
 
 ## Architecture
 

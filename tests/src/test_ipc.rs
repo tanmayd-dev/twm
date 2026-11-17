@@ -261,3 +261,17 @@ fn test_subscriber_clean_eof_on_server_stop() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_sequential_connections_do_not_leak_fds() -> anyhow::Result<()> {
+    let srv = TestServer::start("leak-check")?;
+
+    for i in 0..50 {
+        let mut conn = srv.connect()?;
+        let resp = send_recv(&mut conn, "ping", serde_json::json!({}))?;
+        assert_eq!(resp["result"]["result"], "pong", "request {i} failed");
+        drop(conn);
+    }
+
+    Ok(())
+}
