@@ -79,6 +79,14 @@ pub struct HostProcess {
 
 impl HostProcess {
     pub fn spawn() -> Result<Self> {
+        Self::spawn_configured(None)
+    }
+
+    pub fn spawn_with_foot(binary: &std::path::Path) -> Result<Self> {
+        Self::spawn_configured(Some(binary))
+    }
+
+    fn spawn_configured(foot_binary: Option<&std::path::Path>) -> Result<Self> {
         let id = TEST_CLIENT_COUNTER.fetch_add(1, Ordering::SeqCst);
         let pid = std::process::id();
         let wayland_sock_name = format!("twm-test-wl-{pid}-{id}.sock");
@@ -99,7 +107,8 @@ impl HostProcess {
             shell_lib.display()
         );
 
-        let child = Command::new(&twm_host_bin)
+        let mut command = Command::new(&twm_host_bin);
+        command
             .arg("--headless")
             .arg("--socket")
             .arg(&wayland_sock_path)
@@ -108,8 +117,11 @@ impl HostProcess {
             .arg("--shell-lib")
             .arg(&shell_lib)
             .arg("--log-level")
-            .arg("debug")
-            .stdout(Stdio::piped())
+            .arg("debug");
+        if let Some(binary) = foot_binary {
+            command.arg("--foot-server").arg("--foot-bin").arg(binary);
+        }
+        let child = command.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("failed to spawn {}", twm_host_bin.display()))?;
@@ -193,7 +205,19 @@ impl HostProcess {
 
 impl Drop for HostProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.twmctl(&["quit"]);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+            }
+        }
         let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.ipc_sock_path);
         let _ = std::fs::remove_file(&self.wayland_sock_path);

@@ -95,6 +95,7 @@ pub mod method {
     pub const GAMEMODE: &str = "gamemode";
     pub const SCRATCHPAD: &str = "scratchpad";
     pub const METRICS: &str = "metrics";
+    pub const FOOT: &str = "foot";
     pub const INSPECT_SCENE: &str = "inspect_scene";
     pub const SCREENSHOT: &str = "screenshot";
     pub const BAR_PUSH_WIDGET: &str = "bar_push_widget";

@@ -14,6 +14,7 @@ use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use std::{
     env,
     path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -50,6 +51,14 @@ struct Args {
     /// Path to libtwm_shell.so (overrides $TWM_SHELL_LIB)
     #[arg(long)]
     shell_lib: Option<PathBuf>,
+
+    /// Supervise `foot --server` for this compositor session
+    #[arg(long, default_value_t = false)]
+    foot_server: bool,
+
+    /// Foot executable to supervise (overrides $TWM_FOOT_BIN)
+    #[arg(long, default_value = "foot")]
+    foot_bin: PathBuf,
 
     /// Log level (trace, debug, info, warn, error)
     #[arg(long, default_value = "info")]
@@ -133,12 +142,9 @@ impl ShellLib {
         // We open with RTLD_NODELETE so that existing callbacks and heap allocations
         // in previous generations remain safe while reloading.
         let lib = unsafe {
-            libloading::os::unix::Library::open(
-                Some(path),
-                libc::RTLD_LAZY | libc::RTLD_NODELETE,
-            )
-            .map(libloading::Library::from)
-            .with_context(|| format!("Failed to open {}", path.display()))?
+            libloading::os::unix::Library::open(Some(path), libc::RTLD_LAZY | libc::RTLD_NODELETE)
+                .map(libloading::Library::from)
+                .with_context(|| format!("Failed to open {}", path.display()))?
         };
         // SAFETY: symbols are looked up by exact name and cast to matching fn types.
         let init: FnInit = unsafe {
@@ -194,6 +200,203 @@ struct Supervisor {
     ipc_socket_cstr: std::ffi::CString,
     stage_dir: PathBuf,
     generation: u64,
+    foot: FootDaemon,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct FootStatus {
+    status: String,
+    pid: Option<u32>,
+    restart_count: u64,
+    uptime_seconds: u64,
+    enabled: bool,
+    binary: String,
+    memory_rss_kib: Option<u64>,
+    backend_tick_latencies_us: LatencySummary,
+    frame_drops: u64,
+    host_rss_kib: Option<u64>,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct LatencySummary {
+    min: u64,
+    avg: u64,
+    p99: u64,
+    samples: usize,
+}
+
+struct FootDaemon {
+    enabled: bool,
+    binary: PathBuf,
+    child: Option<Child>,
+    started: Option<Instant>,
+    restarts: u64,
+    status_path: PathBuf,
+    control_path: PathBuf,
+    retry_at: Instant,
+    frame_latencies_us: Vec<u64>,
+    frame_drops: u64,
+}
+
+impl FootDaemon {
+    fn new(enabled: bool, binary: PathBuf, ipc_path: &str) -> Self {
+        Self {
+            enabled,
+            binary,
+            child: None,
+            started: None,
+            restarts: 0,
+            status_path: PathBuf::from(format!("{ipc_path}.foot.json")),
+            control_path: PathBuf::from(format!("{ipc_path}.foot.command")),
+            retry_at: Instant::now(),
+            frame_latencies_us: Vec::new(),
+            frame_drops: 0,
+        }
+    }
+
+    fn command(&mut self, action: &str) {
+        match action {
+            "start" => {
+                self.enabled = true;
+                self.retry_at = Instant::now();
+            }
+            "stop" => {
+                self.enabled = false;
+                self.terminate();
+            }
+            "restart" => {
+                self.enabled = true;
+                self.terminate();
+                self.retry_at = Instant::now();
+            }
+            _ => {}
+        }
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(child.id() as i32),
+                Signal::SIGTERM,
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    self.started = None;
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.started = None;
+    }
+
+    fn tick(&mut self) {
+        if let Ok(action) = std::fs::read_to_string(&self.control_path) {
+            let _ = std::fs::remove_file(&self.control_path);
+            self.command(action.trim());
+        }
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    self.started = None;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("Failed checking foot server process: {e}");
+                    self.child = None;
+                    self.started = None;
+                }
+            }
+        }
+        if self.enabled && self.child.is_none() && Instant::now() >= self.retry_at {
+            match Command::new(&self.binary)
+                .arg("--server")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => {
+                    info!("Started foot server (pid {})", child.id());
+                    self.child = Some(child);
+                    self.started = Some(Instant::now());
+                    self.restarts += 1;
+                }
+                Err(e) => {
+                    warn!("Could not start foot server {}: {e}", self.binary.display());
+                    self.retry_at = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        let status = self.snapshot();
+        if let Ok(data) = serde_json::to_vec(&status) {
+            let temp = self.status_path.with_extension("tmp");
+            if std::fs::write(&temp, data).is_ok() {
+                let _ = std::fs::rename(temp, &self.status_path);
+            }
+        }
+    }
+
+    fn record_backend_tick(&mut self, latency: Duration) {
+        let latency_us = latency.as_micros().min(u64::MAX as u128) as u64;
+        self.frame_latencies_us.push(latency_us);
+        if self.frame_latencies_us.len() > 600 {
+            self.frame_latencies_us.remove(0);
+        }
+    }
+
+    fn record_frame_deadline_miss(&mut self) {
+        self.frame_drops = self.frame_drops.saturating_add(1);
+    }
+
+    fn snapshot(&self) -> FootStatus {
+        let pid = self.child.as_ref().map(Child::id);
+        let mut samples = self.frame_latencies_us.clone();
+        samples.sort_unstable();
+        let backend_tick_latencies_us = LatencySummary {
+            min: samples.first().copied().unwrap_or(0),
+            avg: if samples.is_empty() {
+                0
+            } else {
+                samples.iter().sum::<u64>() / samples.len() as u64
+            },
+            p99: samples
+                .get(samples.len().saturating_sub(1).saturating_mul(99) / 100)
+                .copied()
+                .unwrap_or(0),
+            samples: samples.len(),
+        };
+        FootStatus {
+            status: if pid.is_some() { "running" } else { "stopped" }.into(),
+            pid,
+            restart_count: self.restarts,
+            uptime_seconds: self.started.map(|at| at.elapsed().as_secs()).unwrap_or(0),
+            enabled: self.enabled,
+            binary: self.binary.display().to_string(),
+            memory_rss_kib: pid.and_then(process_rss_kib),
+            backend_tick_latencies_us,
+            frame_drops: self.frame_drops,
+            host_rss_kib: process_rss_kib(std::process::id()),
+        }
+    }
+}
+
+impl Drop for FootDaemon {
+    fn drop(&mut self) {
+        self.terminate();
+        let _ = std::fs::remove_file(&self.status_path);
+        let _ = std::fs::remove_file(&self.control_path);
+    }
+}
+
+fn process_rss_kib(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let pages = stat.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(pages.saturating_mul(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64) / 1024)
 }
 
 impl Supervisor {
@@ -202,6 +405,8 @@ impl Supervisor {
         backend_mode: u32,
         socket: Option<String>,
         ipc_socket: Option<PathBuf>,
+        foot_server: bool,
+        foot_bin: PathBuf,
     ) -> Result<Self> {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             let fallback = format!("/tmp/twm-{}", unsafe { libc::getuid() });
@@ -216,11 +421,14 @@ impl Supervisor {
             match std::fs::create_dir(&dir) {
                 Ok(()) => {
                     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                        .with_context(|| format!("failed to set permissions on {}", dir.display()))?;
+                        .with_context(|| {
+                            format!("failed to set permissions on {}", dir.display())
+                        })?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::symlink_metadata(&dir)
-                        .with_context(|| format!("failed to inspect staging directory {}", dir.display()))?;
+                    let meta = std::fs::symlink_metadata(&dir).with_context(|| {
+                        format!("failed to inspect staging directory {}", dir.display())
+                    })?;
                     if !meta.file_type().is_dir() {
                         return Err(anyhow!(
                             "staging path exists and is not a directory: {}",
@@ -243,18 +451,27 @@ impl Supervisor {
                             })?;
                     }
                 }
-                Err(e) => return Err(anyhow!("failed to create staging directory {}: {e}", dir.display())),
+                Err(e) => {
+                    return Err(anyhow!(
+                        "failed to create staging directory {}: {e}",
+                        dir.display()
+                    ))
+                }
             }
             // Clean up stale files from dead processes to prevent disk quota exhaustion
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
-                        if let Some(rest) = n.strip_prefix("libtwm_shell_").and_then(|s| s.strip_suffix(".so")) {
+                        if let Some(rest) = n
+                            .strip_prefix("libtwm_shell_")
+                            .and_then(|s| s.strip_suffix(".so"))
+                        {
                             if let Some(pid_str) = rest.split('_').next() {
                                 if let Ok(pid) = pid_str.parse::<u32>() {
                                     // Check if process is still running via /proc
-                                    let proc_path = std::path::PathBuf::from(format!("/proc/{pid}"));
+                                    let proc_path =
+                                        std::path::PathBuf::from(format!("/proc/{pid}"));
                                     if !proc_path.exists() {
                                         let _ = std::fs::remove_file(p);
                                     }
@@ -277,7 +494,11 @@ impl Supervisor {
             // When --socket is omitted, choose a dedicated socket name (or TWM_WAYLAND_DISPLAY)
             // to avoid unlinking an existing parent compositor's socket.
             if let Ok(s) = env::var("TWM_WAYLAND_DISPLAY") {
-                if s.contains('/') { s } else { format!("{}/{}", xdg, s) }
+                if s.contains('/') {
+                    s
+                } else {
+                    format!("{}/{}", xdg, s)
+                }
             } else {
                 format!("{}/wayland-twm", xdg)
             }
@@ -302,8 +523,8 @@ impl Supervisor {
 
         let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
             .context("wayland socket path contains null byte")?;
-        let ipc_socket_cstr = std::ffi::CString::new(ipc_sock)
-            .context("ipc socket path contains null byte")?;
+        let ipc_socket_cstr =
+            std::ffi::CString::new(ipc_sock).context("ipc socket path contains null byte")?;
 
         let mut host_state = Box::new(HostState {
             backend_mode,
@@ -312,6 +533,7 @@ impl Supervisor {
         });
         host_state.wayland_socket = wayland_socket_cstr.as_ptr();
         host_state.ipc_socket = ipc_socket_cstr.as_ptr();
+        let foot = FootDaemon::new(foot_server, foot_bin, &ipc_socket_cstr.to_string_lossy());
 
         Ok(Supervisor {
             lib_path,
@@ -320,6 +542,7 @@ impl Supervisor {
             ipc_socket_cstr,
             stage_dir,
             generation: 0,
+            foot,
         })
     }
 
@@ -364,6 +587,7 @@ impl Supervisor {
         let mut last_tick = Instant::now();
 
         loop {
+            self.foot.tick();
             // Check quit
             if QUIT_REQUESTED.load(Ordering::SeqCst) {
                 info!("SIGTERM received — shutting down.");
@@ -382,11 +606,12 @@ impl Supervisor {
                     Err(e) => {
                         error!("Hot-reload failed: {e}; re-initialising fresh shell.");
                         let fresh_lib = self.load_shell()?;
-                        let fresh_handle = unsafe {
-                            (fresh_lib.init)(self.host_state.as_mut() as *mut HostState)
-                        };
+                        let fresh_handle =
+                            unsafe { (fresh_lib.init)(self.host_state.as_mut() as *mut HostState) };
                         if fresh_handle.is_null() {
-                            return Err(anyhow!("Failed to initialize fresh shell after reload failure"));
+                            return Err(anyhow!(
+                                "Failed to initialize fresh shell after reload failure"
+                            ));
                         }
                         handle = fresh_handle;
                         shell_lib = Some(fresh_lib);
@@ -395,7 +620,9 @@ impl Supervisor {
             }
 
             // Drive backend frame
+            let frame_started = Instant::now();
             backend.tick();
+            self.foot.record_backend_tick(frame_started.elapsed());
 
             // Tick the shell
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
@@ -404,6 +631,8 @@ impl Supervisor {
             let elapsed = last_tick.elapsed();
             if elapsed < tick_interval {
                 std::thread::sleep(tick_interval - elapsed);
+            } else {
+                self.foot.record_frame_deadline_miss();
             }
             last_tick = Instant::now();
         }
@@ -465,11 +694,9 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         for gen in 1..=self.generation {
-            let tmp_path = self.stage_dir.join(format!(
-                "libtwm_shell_{}_{}.so",
-                std::process::id(),
-                gen
-            ));
+            let tmp_path =
+                self.stage_dir
+                    .join(format!("libtwm_shell_{}_{}.so", std::process::id(), gen));
             let _ = std::fs::remove_file(tmp_path);
         }
     }
@@ -533,6 +760,12 @@ fn main() -> Result<()> {
         backend_mode as u32,
         args.socket,
         args.ipc_socket,
+        args.foot_server
+            || env::var("TWM_FOOT_SERVER")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        env::var_os("TWM_FOOT_BIN")
+            .map(PathBuf::from)
+            .unwrap_or(args.foot_bin),
     )?;
     supervisor.run(backend)
 }
