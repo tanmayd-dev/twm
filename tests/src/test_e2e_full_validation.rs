@@ -202,6 +202,10 @@ fn test_e2e_full_validation() -> Result<()> {
     assert!(metrics["memory"]["scratchpad_memory_note"].as_str().is_some());
     assert_eq!(metrics["input"]["tablet_confined"], true);
     assert_eq!(metrics["input"]["gamepad_mode"], "wm");
+    assert_eq!(metrics["input"]["injection_active"], true);
+    assert_eq!(metrics["direct_scanout_detail"]["active"], false);
+    assert_eq!(metrics["direct_scanout_detail"]["requested"], false);
+    assert!(metrics["direct_scanout_detail"]["reason"].as_str().is_some());
     assert_eq!(stopped["status"], "stopped");
 
     first.unmap_and_close()?;
