@@ -107,23 +107,27 @@ impl WaylandState {
         let title_str = title.unwrap_or_default();
         let app_id_str = app_id.unwrap_or_default();
 
-        let entry = WindowEntry {
+        let mut entry = WindowEntry {
             id,
             title: title_str.clone(),
             app_id: app_id_str.clone(),
             tag: 1,
-            geometry: [0, 24, 960, 1056],
+            geometry: [0, 24, 1920, 1056],
             floating: false,
             fullscreen: false,
             focused: true,
+            visible: true,
+            floating_geometry: None,
         };
 
         if let Ok(mut s) = self.shell_state.lock() {
-            for w in s.windows.iter_mut() {
-                w.focused = false;
-            }
-            s.focused_id = id;
+            entry.tag = if s.active_tags != 0 { s.active_tags } else { 1 };
             s.windows.push(entry.clone());
+            crate::wm::update_focus(&mut s, &self.observer, Some(id));
+            crate::wm::recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            if let Some(w) = s.windows.iter().find(|w| w.id == id) {
+                entry.geometry = w.geometry;
+            }
         }
 
         info!("Mapped window #{id}: title='{title_str}', app_id='{app_id_str}'");
@@ -135,6 +139,40 @@ impl WaylandState {
             tag: entry.tag,
             geometry: entry.geometry,
         });
+
+        self.reconfigure_windows();
+    }
+
+    pub fn reconfigure_windows(&mut self) {
+        let (windows_to_configure, focused_id) = if let Ok(s) = self.shell_state.lock() {
+            (s.windows.clone(), s.focused_id)
+        } else {
+            return;
+        };
+
+        for w in &windows_to_configure {
+            if let Some((surf, _)) = self.window_map.iter().find(|(_, &id)| id == w.id) {
+                if let Some(toplevel) = self.known_toplevels.get(surf) {
+                    let is_focused = w.id == focused_id;
+                    let is_fullscreen = w.fullscreen;
+                    let size = (w.geometry[2], w.geometry[3]);
+                    toplevel.with_pending_state(|state| {
+                        state.size = Some(size.into());
+                        if is_fullscreen {
+                            state.states.set(xdg_toplevel::State::Fullscreen);
+                        } else {
+                            state.states.unset(xdg_toplevel::State::Fullscreen);
+                        }
+                        if is_focused {
+                            state.states.set(xdg_toplevel::State::Activated);
+                        } else {
+                            state.states.unset(xdg_toplevel::State::Activated);
+                        }
+                    });
+                    toplevel.send_configure();
+                }
+            }
+        }
     }
 
     fn update_window_from_surface(&mut self, surface: &WlSurface) {
@@ -177,14 +215,14 @@ impl WaylandState {
             info!("Unmapped window #{id}");
             if let Ok(mut s) = self.shell_state.lock() {
                 s.windows.retain(|w| w.id != id);
+                crate::wm::remove_focus(&mut s.focus_stack, id);
                 if s.focused_id == id {
-                    s.focused_id = s.windows.last().map(|w| w.id).unwrap_or(0);
-                    if let Some(last) = s.windows.last_mut() {
-                        last.focused = true;
-                    }
+                    crate::wm::update_focus(&mut s, &self.observer, None);
                 }
+                crate::wm::recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
             }
             self.observer.broadcast(TwmEvent::WindowUnmapped { id });
+            self.reconfigure_windows();
         }
     }
 }
@@ -432,6 +470,29 @@ impl WaylandServer {
                     error!("Failed to insert client into Wayland display: {e}");
                 }
             }
+        }
+
+        // Process pending window actions queued by IPC/WM
+        let (pending_closes, needs_configure) = if let Ok(mut s) = self.state.shell_state.lock() {
+            let closes: Vec<u32> = std::mem::take(&mut s.pending_closes);
+            let conf = s.pending_configures;
+            s.pending_configures = false;
+            (closes, conf)
+        } else {
+            (Vec::new(), false)
+        };
+
+        for close_id in pending_closes {
+            if let Some((surf, _)) = self.state.window_map.iter().find(|(_, &id)| id == close_id) {
+                if let Some(toplevel) = self.state.known_toplevels.get(surf) {
+                    info!("Sending close request to window #{close_id}");
+                    toplevel.send_close();
+                }
+            }
+        }
+
+        if needs_configure {
+            self.state.reconfigure_windows();
         }
 
         // Dispatch requests from connected clients

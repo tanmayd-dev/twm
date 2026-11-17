@@ -16,6 +16,7 @@
 pub mod config;
 pub mod ipc;
 pub mod wayland;
+pub mod wm;
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::ipc::server::IpcServer;
@@ -61,6 +62,21 @@ pub struct ShellState {
     /// Compositor status
     #[serde(default = "default_status")]
     pub status: String,
+    /// Master factor (0.05 .. 0.95, default 0.55)
+    #[serde(default = "default_mfact")]
+    pub mfact: f32,
+    /// Number of master windows
+    #[serde(default = "default_nmaster")]
+    pub nmaster: u32,
+    /// MRU focus stack (window IDs)
+    #[serde(default)]
+    pub focus_stack: Vec<u32>,
+    /// Window IDs queued for close requests by IPC/WM
+    #[serde(skip)]
+    pub pending_closes: Vec<u32>,
+    /// Flag indicating that toplevel geometries/states need reconfiguring
+    #[serde(skip)]
+    pub pending_configures: bool,
 }
 
 fn default_output() -> String {
@@ -69,6 +85,14 @@ fn default_output() -> String {
 
 fn default_status() -> String {
     "running".to_string()
+}
+
+fn default_mfact() -> f32 {
+    crate::config::MASTER_FACTOR
+}
+
+fn default_nmaster() -> u32 {
+    crate::config::MASTER_COUNT
 }
 
 impl ShellState {
@@ -85,6 +109,11 @@ impl ShellState {
             wayland_server_ptr: 0,
             output: default_output(),
             status: default_status(),
+            mfact: default_mfact(),
+            nmaster: default_nmaster(),
+            focus_stack: Vec::new(),
+            pending_closes: Vec::new(),
+            pending_configures: false,
         }
     }
 }
@@ -99,6 +128,14 @@ pub struct WindowEntry {
     pub floating: bool,
     pub fullscreen: bool,
     pub focused: bool,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub floating_geometry: Option<[i32; 4]>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------

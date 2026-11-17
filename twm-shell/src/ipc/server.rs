@@ -6,6 +6,7 @@
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::ipc::protocol::{method, ErrorResponse, Request, Response};
+use crate::wm::{is_window_visible, recompute_layout, tag_to_mask, update_focus, LayoutKind};
 use crate::ShellState;
 use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
@@ -426,7 +427,7 @@ fn dispatch_request(
                     json!({
                         "tag": t,
                         "active": (s.active_tags & bit) != 0,
-                        "occupied": s.windows.iter().any(|w| w.tag == t),
+                        "occupied": s.windows.iter().any(|w| (w.tag & bit) != 0),
                         "urgent": false,
                     })
                 })
@@ -448,9 +449,10 @@ fn dispatch_request(
         }
 
         method::DISPATCH => {
-            // Generic ack in M1 — real dispatch in M3
-            warn!("dispatch stub: {:?}", req.params);
-            Ok(Response::ok(id, json!({"success": true})))
+            match handle_dispatch(req.params, state, observer) {
+                Ok(val) => Ok(Response::ok(id, val)),
+                Err(err_msg) => Err(ErrorResponse::err(id, -32602, err_msg)),
+            }
         }
 
         method::RELOAD => {
@@ -521,16 +523,29 @@ fn dispatch_request(
             let s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
+            let visible_windows: Vec<crate::WindowEntry> = s
+                .windows
+                .iter()
+                .filter(|w| is_window_visible(w.tag, s.active_tags))
+                .cloned()
+                .collect();
+            let active_tag_num = if s.active_tags.count_ones() == 1 {
+                s.active_tags.trailing_zeros() + 1
+            } else {
+                1
+            };
             Ok(Response::ok(
                 id,
                 json!({
-                    "output": "headless",
+                    "output": s.output,
                     "resolution": [1920, 1080],
                     "bar": {"geometry": [0, 0, 1920, crate::config::BAR_HEIGHT], "visible": true},
                     "active_tags": s.active_tags,
+                    "active_tag": active_tag_num,
                     "layout": s.layout,
-                    "master_factor": crate::config::MASTER_FACTOR,
-                    "windows": s.windows,
+                    "master_factor": s.mfact,
+                    "windows": visible_windows,
+                    "all_windows": s.windows,
                     "overlays": {
                         "spotlight": {"visible": false},
                         "dock": {"visible": false},
@@ -567,6 +582,197 @@ fn dispatch_request(
                 format!("Method not found: {unknown}"),
             ))
         }
+    }
+}
+
+fn handle_dispatch(
+    params: serde_json::Value,
+    state: &Arc<Mutex<ShellState>>,
+    observer: &Arc<ObserverHub>,
+) -> std::result::Result<serde_json::Value, String> {
+    let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+
+    match action {
+        "focus" => {
+            let target_str = match params.get("target") {
+                Some(serde_json::Value::String(st)) => st.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => "next".to_string(),
+            };
+
+            let visible: Vec<u32> = s
+                .windows
+                .iter()
+                .filter(|w| is_window_visible(w.tag, s.active_tags))
+                .map(|w| w.id)
+                .collect();
+
+            if visible.is_empty() {
+                return Ok(json!({"success": true, "focused_id": 0}));
+            }
+
+            match target_str.to_lowercase().as_str() {
+                "next" => {
+                    let curr_idx = visible.iter().position(|&id| id == s.focused_id).unwrap_or(0);
+                    let next_id = visible[(curr_idx + 1) % visible.len()];
+                    update_focus(&mut s, observer, Some(next_id));
+                }
+                "prev" => {
+                    let curr_idx = visible.iter().position(|&id| id == s.focused_id).unwrap_or(0);
+                    let prev_id = visible[(curr_idx + visible.len() - 1) % visible.len()];
+                    update_focus(&mut s, observer, Some(prev_id));
+                }
+                other => {
+                    if let Ok(id) = other.parse::<u32>() {
+                        update_focus(&mut s, observer, Some(id));
+                    } else {
+                        return Err(format!("Invalid focus target: '{other}'"));
+                    }
+                }
+            }
+            Ok(json!({"success": true, "focused_id": s.focused_id}))
+        }
+
+        "close" => {
+            let target_id = params
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+
+            if let Some(id) = target_id {
+                s.pending_closes.push(id);
+                Ok(json!({"success": true, "closed_id": id}))
+            } else {
+                Ok(json!({"success": false, "reason": "No window to close"}))
+            }
+        }
+
+        "toggle_floating" => {
+            let target_id = params
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+
+            if let Some(id) = target_id {
+                if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                    w.floating = !w.floating;
+                }
+                recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                Ok(json!({"success": true, "id": id}))
+            } else {
+                Ok(json!({"success": false, "reason": "No window found"}))
+            }
+        }
+
+        "toggle_fullscreen" => {
+            let target_id = params
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+
+            if let Some(id) = target_id {
+                if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                    w.fullscreen = !w.fullscreen;
+                }
+                recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                Ok(json!({"success": true, "id": id}))
+            } else {
+                Ok(json!({"success": false, "reason": "No window found"}))
+            }
+        }
+
+        "set_master" => {
+            let target_id = params
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+
+            if let Some(id) = target_id {
+                if let Some(pos) = s.windows.iter().position(|w| w.id == id) {
+                    let win = s.windows.remove(pos);
+                    s.windows.insert(0, win);
+                }
+                update_focus(&mut s, observer, Some(id));
+                recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                Ok(json!({"success": true, "master_id": id}))
+            } else {
+                Ok(json!({"success": false, "reason": "No window found"}))
+            }
+        }
+
+        "set_layout" => {
+            let layout_str = params.get("layout").and_then(|v| v.as_str()).unwrap_or("tile");
+            let kind: LayoutKind = layout_str.parse()?;
+            s.layout = kind.name().to_string();
+            recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            Ok(json!({"success": true, "layout": s.layout}))
+        }
+
+        "tag" => {
+            let op = params.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            match op {
+                "view" => {
+                    let tag_num = params.get("tag").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let new_mask = tag_to_mask(tag_num);
+                    let prev_mask = s.active_tags;
+                    s.active_tags = new_mask;
+                    observer.broadcast(TwmEvent::TagChanged {
+                        previous: prev_mask,
+                        current: new_mask,
+                    });
+                    update_focus(&mut s, observer, None);
+                    recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                    Ok(json!({"success": true, "active_tags": s.active_tags, "active_tag": tag_num}))
+                }
+                "toggle" => {
+                    let tag_num = params.get("tag").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let bit = tag_to_mask(tag_num);
+                    let new_mask = s.active_tags ^ bit;
+                    let prev_mask = s.active_tags;
+                    if new_mask != 0 {
+                        s.active_tags = new_mask;
+                        observer.broadcast(TwmEvent::TagChanged {
+                            previous: prev_mask,
+                            current: s.active_tags,
+                        });
+                        update_focus(&mut s, observer, None);
+                        recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                    }
+                    Ok(json!({"success": true, "active_tags": s.active_tags}))
+                }
+                "move_window" => {
+                    let target_id = params
+                        .get("id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32)
+                        .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+
+                    let tag_num = params.get("tag").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let new_tag_mask = tag_to_mask(tag_num);
+
+                    if let Some(id) = target_id {
+                        if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                            w.tag = new_tag_mask;
+                        }
+                        if s.focused_id == id && !is_window_visible(new_tag_mask, s.active_tags) {
+                            update_focus(&mut s, observer, None);
+                        }
+                        recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                        Ok(json!({"success": true, "id": id, "tag": tag_num}))
+                    } else {
+                        Ok(json!({"success": false, "reason": "No window found"}))
+                    }
+                }
+                unknown => Err(format!("Unknown tag op: '{unknown}'")),
+            }
+        }
+
+        unknown => Err(format!("Unknown dispatch action: '{unknown}'")),
     }
 }
 
