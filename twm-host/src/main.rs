@@ -203,7 +203,13 @@ impl Supervisor {
             let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
             fallback
         });
-        let stage_dir = PathBuf::from("/tmp");
+        let stage_dir = {
+            let dir = PathBuf::from(format!("/tmp/twm-stage-{}", unsafe { libc::getuid() }));
+            let _ = std::fs::create_dir_all(&dir);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            dir
+        };
         let wayland_sock = if let Some(ref s) = socket {
             if s.contains('/') {
                 s.clone()
@@ -272,6 +278,7 @@ impl Supervisor {
             std::process::id(),
             self.generation
         ));
+        let _ = std::fs::remove_file(&tmp_path);
         std::fs::copy(&self.lib_path, &tmp_path).with_context(|| {
             format!(
                 "failed to copy {} to {}",
