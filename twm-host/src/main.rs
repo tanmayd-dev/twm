@@ -41,8 +41,12 @@ struct Args {
     winit: bool,
 
     /// Wayland socket name (e.g. wayland-1 or custom test socket name)
-    #[arg(long, short = 's')]
+    #[arg(long)]
     socket: Option<String>,
+
+    /// Startup command to execute after compositor initialization (similar to dwl -s)
+    #[arg(long, short = 's')]
+    startup: Option<String>,
 
     /// IPC socket path (overrides $XDG_RUNTIME_DIR/twm-ipc.sock)
     #[arg(long)]
@@ -201,6 +205,7 @@ struct Supervisor {
     stage_dir: PathBuf,
     generation: u64,
     foot: FootDaemon,
+    startup_cmd: Option<String>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -407,6 +412,7 @@ impl Supervisor {
         ipc_socket: Option<PathBuf>,
         foot_server: bool,
         foot_bin: PathBuf,
+        startup_cmd: Option<String>,
     ) -> Result<Self> {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             let fallback = format!("/tmp/twm-{}", unsafe { libc::getuid() });
@@ -543,6 +549,7 @@ impl Supervisor {
             stage_dir,
             generation: 0,
             foot,
+            startup_cmd,
         })
     }
 
@@ -583,11 +590,44 @@ impl Supervisor {
         }
         info!("Shell initialized. Entering event loop.");
 
+        let mut startup_child: Option<std::process::Child> = None;
+        let startup_cmd = self.startup_cmd.clone().or_else(|| {
+            let home = env::var("HOME").unwrap_or_default();
+            let p = PathBuf::from(&home).join(".local/bin/twm-autostart");
+            if p.is_file() {
+                Some(format!("{} <&-", p.display()))
+            } else {
+                None
+            }
+        });
+
+        if let Some(ref cmd) = startup_cmd {
+            info!("Running startup command: {}", cmd);
+            match std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(cmd)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => {
+                    startup_child = Some(child);
+                }
+                Err(e) => {
+                    warn!("Failed to spawn startup command {}: {}", cmd, e);
+                }
+            }
+        }
+
         let tick_interval = Duration::from_millis(16); // ~60 fps budget
         let mut last_tick = Instant::now();
 
         loop {
             self.foot.tick();
+            if let Some(ref mut child) = startup_child {
+                if let Ok(Some(_)) = child.try_wait() {
+                    startup_child = None;
+                }
+            }
             // Check quit
             if QUIT_REQUESTED.load(Ordering::SeqCst) {
                 info!("SIGTERM received — shutting down.");
@@ -635,6 +675,11 @@ impl Supervisor {
                 self.foot.record_frame_deadline_miss();
             }
             last_tick = Instant::now();
+        }
+
+        if let Some(mut child) = startup_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
 
         // Cleanup
@@ -702,6 +747,37 @@ impl Drop for Supervisor {
     }
 }
 
+fn find_default_shell_lib() -> PathBuf {
+    if let Ok(mut exe) = env::current_exe() {
+        exe.pop();
+        let candidate = exe.join("libtwm_shell.so");
+        if candidate.exists() {
+            return candidate;
+        }
+        let lib_candidate = exe.join("../lib/libtwm_shell.so");
+        if lib_candidate.exists() {
+            return lib_candidate;
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let p = PathBuf::from(home).join(".local/lib/libtwm_shell.so");
+        if p.exists() {
+            return p;
+        }
+    }
+    for candidate in [
+        "libtwm_shell.so",
+        "target/release/libtwm_shell.so",
+        "target/debug/libtwm_shell.so",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("libtwm_shell.so")
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -747,7 +823,7 @@ fn main() -> Result<()> {
     let lib_path = args
         .shell_lib
         .or_else(|| env::var("TWM_SHELL_LIB").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("libtwm_shell.so"));
+        .unwrap_or_else(find_default_shell_lib);
 
     info!("Shell library path: {}", lib_path.display());
 
@@ -766,6 +842,8 @@ fn main() -> Result<()> {
         env::var_os("TWM_FOOT_BIN")
             .map(PathBuf::from)
             .unwrap_or(args.foot_bin),
+        args.startup
+            .or_else(|| env::var("TWM_STARTUP_CMD").ok()),
     )?;
     supervisor.run(backend)
 }
