@@ -226,10 +226,16 @@ impl Supervisor {
             env::var("TWM_IPC_SOCKET").unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg))
         };
 
-        // Export WAYLAND_DISPLAY and TWM_IPC_SOCKET so child processes can connect
-        if let Some(sock_name) = std::path::Path::new(&wayland_sock).file_name().and_then(|f| f.to_str()) {
-            env::set_var("WAYLAND_DISPLAY", sock_name);
-        }
+        // Export WAYLAND_DISPLAY and TWM_IPC_SOCKET so child processes can connect.
+        // S3 Fix: export the full path if the socket resides outside XDG_RUNTIME_DIR,
+        // or just the socket name if it resides inside XDG_RUNTIME_DIR.
+        let xdg_prefix = format!("{}/", xdg);
+        let wayland_display_val = if let Some(rel) = wayland_sock.strip_prefix(&xdg_prefix) {
+            rel.to_string()
+        } else {
+            wayland_sock.clone()
+        };
+        env::set_var("WAYLAND_DISPLAY", &wayland_display_val);
         env::set_var("TWM_IPC_SOCKET", &ipc_sock);
 
         let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
