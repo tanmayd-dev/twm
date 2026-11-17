@@ -86,16 +86,16 @@ pub struct WaylandState {
     pub observer: Arc<ObserverHub>,
     pub window_counter: u32,
     pub window_map: HashMap<WlSurface, u32>,
+    pub known_toplevels: HashMap<WlSurface, ToplevelSurface>,
 }
 
 impl WaylandState {
-    fn register_toplevel(&mut self, surface: ToplevelSurface) {
-        let wl_surface = surface.wl_surface().clone();
+    fn register_toplevel_surface(&mut self, wl_surface: &WlSurface) {
         self.window_counter += 1;
         let id = self.window_counter;
         self.window_map.insert(wl_surface.clone(), id);
 
-        let (title, app_id) = compositor::with_states(&wl_surface, |states| {
+        let (title, app_id) = compositor::with_states(wl_surface, |states| {
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
@@ -103,7 +103,6 @@ impl WaylandState {
                 .map(|attr| (attr.title.clone(), attr.app_id.clone()))
         })
         .unwrap_or((None, None));
-
 
         let title_str = title.unwrap_or_default();
         let app_id_str = app_id.unwrap_or_default();
@@ -185,6 +184,7 @@ impl WaylandState {
                     }
                 }
             }
+            self.observer.broadcast(TwmEvent::WindowUnmapped { id });
         }
     }
 }
@@ -204,7 +204,24 @@ impl CompositorHandler for WaylandState {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        self.update_window_from_surface(surface);
+
+        // S2 Fix: track mapped state on surface commits.
+        // A toplevel is mapped when a buffer is attached, and unmapped on null buffer commit.
+        if self.known_toplevels.contains_key(surface) {
+            let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
+                s.buffer().is_some()
+            }).unwrap_or(false);
+
+            if has_buffer {
+                if !self.window_map.contains_key(surface) {
+                    self.register_toplevel_surface(surface);
+                } else {
+                    self.update_window_from_surface(surface);
+                }
+            } else if self.window_map.contains_key(surface) {
+                self.unregister_toplevel(surface);
+            }
+        }
     }
 }
 
@@ -222,7 +239,9 @@ impl XdgShellHandler for WaylandState {
             state.states.set(xdg_toplevel::State::Activated);
         });
         surface.send_configure();
-        self.register_toplevel(surface);
+        // S2 Fix: store as known toplevel, but do not register into window list
+        // until the client commits its first buffer.
+        self.known_toplevels.insert(surface.wl_surface().clone(), surface);
     }
 
     fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
@@ -238,6 +257,7 @@ impl XdgShellHandler for WaylandState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.known_toplevels.remove(surface.wl_surface());
         self.unregister_toplevel(surface.wl_surface());
     }
 }
@@ -340,6 +360,13 @@ impl WaylandServer {
                 let _ = std::fs::create_dir_all(parent);
             }
             if path.exists() {
+                // S1 Fix: only remove stale socket; do not destroy an active compositor socket
+                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    return Err(anyhow!(
+                        "Wayland socket already in use by an active compositor: {}",
+                        path.display()
+                    ));
+                }
                 let _ = std::fs::remove_file(&path);
             }
             let sock = ListeningSocket::bind_absolute(path.clone())
@@ -366,6 +393,7 @@ impl WaylandServer {
             observer,
             window_counter: 0,
             window_map: HashMap::new(),
+            known_toplevels: HashMap::new(),
         };
 
         // Update initial shell state

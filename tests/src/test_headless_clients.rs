@@ -229,6 +229,7 @@ struct ClientState {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     configured: bool,
     closed: bool,
+    auto_attach_buffer: bool,
     title: String,
     app_id: String,
 }
@@ -245,6 +246,7 @@ impl ClientState {
             toplevel: None,
             configured: false,
             closed: false,
+            auto_attach_buffer: false,
             title: title.to_string(),
             app_id: app_id.to_string(),
         }
@@ -311,10 +313,12 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
             xdg_surface.ack_configure(serial);
             state.configured = true;
 
-            if let Some(ref buffer) = state.buffer {
-                if let Some(ref surf) = state.base_surface {
-                    surf.attach(Some(buffer), 0, 0);
-                    surf.commit();
+            if state.auto_attach_buffer {
+                if let Some(ref buffer) = state.buffer {
+                    if let Some(ref surf) = state.base_surface {
+                        surf.attach(Some(buffer), 0, 0);
+                        surf.commit();
+                    }
                 }
             }
         }
@@ -350,7 +354,7 @@ struct SyntheticClient {
 }
 
 impl SyntheticClient {
-    fn connect(socket_path: &PathBuf, title: &str, app_id: &str) -> Result<Self> {
+    fn connect_unmapped(socket_path: &PathBuf, title: &str, app_id: &str) -> Result<Self> {
         let stream = UnixStream::connect(socket_path)
             .with_context(|| format!("failed to connect to wayland socket {}", socket_path.display()))?;
         let conn = Connection::from_socket(stream)
@@ -418,26 +422,35 @@ impl SyntheticClient {
         base_surface.commit();
         conn.flush()?;
 
-        // Second roundtrip: process configure & attach buffer
+        // Second roundtrip: process configure
         event_queue
             .roundtrip(&mut state)
             .map_err(|e| anyhow!("roundtrip for configure failed: {e}"))?;
-
-        // Commit again with attached buffer
-        base_surface.attach(Some(&buffer), 0, 0);
-        base_surface.commit();
-        conn.flush()?;
-
-        // Third roundtrip: ensure server processed buffer commit
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| anyhow!("final roundtrip failed: {e}"))?;
 
         Ok(SyntheticClient {
             conn,
             event_queue,
             state,
         })
+    }
+
+    fn attach_buffer(&mut self) -> Result<()> {
+        let base_surface = self.state.base_surface.as_ref().unwrap();
+        let buffer = self.state.buffer.as_ref().unwrap();
+        base_surface.attach(Some(buffer), 0, 0);
+        base_surface.commit();
+        self.conn.flush()?;
+        self.roundtrip()?;
+        Ok(())
+    }
+
+    fn detach_buffer(&mut self) -> Result<()> {
+        let base_surface = self.state.base_surface.as_ref().unwrap();
+        base_surface.attach(None, 0, 0);
+        base_surface.commit();
+        self.conn.flush()?;
+        self.roundtrip()?;
+        Ok(())
     }
 
     fn roundtrip(&mut self) -> Result<()> {
@@ -488,21 +501,34 @@ fn test_headless_synthetic_client_lifecycle() -> Result<()> {
         "windows should initially be empty"
     );
 
-    // Step 3: Connect synthetic client and map XDG toplevel
+    // Step 3: Connect synthetic client with XDG toplevel role, but NO buffer attached yet.
+    // Sol S2 finding: verify that a toplevel without an attached buffer is NOT mapped!
     let title = "Synthetic Client Window";
     let app_id = "synthetic-client-app";
-    let mut client = SyntheticClient::connect(&host.wayland_sock_path, title, app_id)?;
+    let mut client = SyntheticClient::connect_unmapped(&host.wayland_sock_path, title, app_id)?;
 
     // Give compositor a tick to process commit
     std::thread::sleep(Duration::from_millis(50));
 
-    // Step 4: Verify `twmctl get windows` lists the synthetic client window
+    let unmapped_windows = host.twmctl(&["get", "windows"])?;
+    let unmapped_list = unmapped_windows.as_array().expect("windows must be an array");
+    assert_eq!(
+        unmapped_list.len(),
+        0,
+        "toplevel without an attached buffer should not be mapped in window list: {:?}",
+        unmapped_list
+    );
+
+    // Step 4: Attach buffer and commit -> window is now mapped
+    client.attach_buffer()?;
+    std::thread::sleep(Duration::from_millis(50));
+
     let windows = host.twmctl(&["get", "windows"])?;
     let window_list = windows.as_array().expect("windows must be an array");
     assert_eq!(
         window_list.len(),
         1,
-        "expected 1 window, got: {:?}",
+        "expected 1 window after buffer commit, got: {:?}",
         window_list
     );
 
@@ -512,7 +538,33 @@ fn test_headless_synthetic_client_lifecycle() -> Result<()> {
     assert_eq!(win["focused"], true, "first window should be focused");
     assert!(win["geometry"].is_array(), "geometry should be an array");
 
-    // Step 5: Hot reload via `twmctl reload` / SIGUSR1
+    // Step 5: Null-buffer commit unmaps the window without destroying role
+    client.detach_buffer()?;
+    std::thread::sleep(Duration::from_millis(50));
+
+    let null_buf_windows = host.twmctl(&["get", "windows"])?;
+    let null_buf_list = null_buf_windows.as_array().expect("windows must be an array");
+    assert_eq!(
+        null_buf_list.len(),
+        0,
+        "null-buffer commit should unmap window from window list: {:?}",
+        null_buf_list
+    );
+
+    // Step 6: Re-attaching buffer re-maps the window
+    client.attach_buffer()?;
+    std::thread::sleep(Duration::from_millis(50));
+
+    let reattached_windows = host.twmctl(&["get", "windows"])?;
+    let reattached_list = reattached_windows.as_array().expect("windows must be an array");
+    assert_eq!(
+        reattached_list.len(),
+        1,
+        "re-attaching buffer should re-map window: {:?}",
+        reattached_list
+    );
+
+    // Step 7: Hot reload via `twmctl reload` / SIGUSR1
     host.reload()?;
 
     // Assert that the synthetic client is STILL connected without disconnection!
@@ -533,7 +585,7 @@ fn test_headless_synthetic_client_lifecycle() -> Result<()> {
     assert_eq!(reload_list[0]["title"], title);
     assert_eq!(reload_list[0]["app_id"], app_id);
 
-    // Step 6: Window unmap / client close event updates window list
+    // Step 8: Window unmap / client close event updates window list
     client.unmap_and_close()?;
     std::thread::sleep(Duration::from_millis(80));
 

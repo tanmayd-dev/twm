@@ -211,9 +211,14 @@ impl Supervisor {
                 format!("{}/{}", xdg, s)
             }
         } else {
-            env::var("WAYLAND_DISPLAY")
-                .map(|s| if s.contains('/') { s } else { format!("{}/{}", xdg, s) })
-                .unwrap_or_else(|_| format!("{}/wayland-1", xdg))
+            // S1 Fix: Never steal/unlink inherited WAYLAND_DISPLAY.
+            // When --socket is omitted, choose a dedicated socket name (or TWM_WAYLAND_DISPLAY)
+            // to avoid unlinking an existing parent compositor's socket.
+            if let Ok(s) = env::var("TWM_WAYLAND_DISPLAY") {
+                if s.contains('/') { s } else { format!("{}/{}", xdg, s) }
+            } else {
+                format!("{}/wayland-twm", xdg)
+            }
         };
         let ipc_sock = if let Some(ref p) = ipc_socket {
             p.to_string_lossy().to_string()
