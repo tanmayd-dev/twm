@@ -107,6 +107,11 @@ pub struct ShellState {
     /// Wacom tablet surface confinement state
     #[serde(default)]
     pub tablet_confined: bool,
+    /// Recent on-demand CPU scene-composition durations collected by `twmctl metrics`.
+    #[serde(default)]
+    pub scene_composition_latencies_us: Vec<u64>,
+    #[serde(default)]
+    pub input_injection_active: bool,
     /// Radial pie menu overlay state
     #[serde(default)]
     pub radial_menu: crate::ui::radial::RadialMenuState,
@@ -176,6 +181,8 @@ impl ShellState {
             battery: crate::ui::battery::BatteryState::new(),
             gamepad_mode: default_gamepad_mode(),
             tablet_confined: false,
+            scene_composition_latencies_us: Vec::new(),
+            input_injection_active: false,
             radial_menu: crate::ui::radial::RadialMenuState::new(),
             osk: crate::ui::osk::OskState::new(1920, 1080),
             gamepad: crate::input::gamepad::GamepadState::new(),

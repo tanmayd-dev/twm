@@ -613,15 +613,53 @@ fn dispatch_request(
         }
 
         method::METRICS => {
-            let s = state.lock().map_err(|_| {
+            let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
+            let render_started = std::time::Instant::now();
+            let _frame = crate::ui::render::render_frame(&s, 1920, 1080);
+            let render_us = render_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            s.scene_composition_latencies_us.push(render_us);
+            if s.scene_composition_latencies_us.len() > 600 {
+                s.scene_composition_latencies_us.remove(0);
+            }
+            let mut composition_samples = s.scene_composition_latencies_us.clone();
+            composition_samples.sort_unstable();
+            let composition_min = composition_samples.first().copied().unwrap_or(0);
+            let composition_avg = if composition_samples.is_empty() {
+                0
+            } else {
+                composition_samples.iter().sum::<u64>() / composition_samples.len() as u64
+            };
+            let composition_p99 = composition_samples
+                .get(composition_samples.len().saturating_sub(1).saturating_mul(99) / 100)
+                .copied()
+                .unwrap_or(0);
+            let foot_path = s
+                .socket_path
+                .as_ref()
+                .map(|p| std::path::PathBuf::from(format!("{p}.foot.json")));
+            let foot = foot_path
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+                .unwrap_or(json!({"status":"stopped","pid":null,"restart_count":0,"uptime_seconds":0,"memory_rss_kib":null,"backend_tick_latencies_us":{"min":0,"avg":0,"p99":0,"samples":0},"frame_drops":0,"host_rss_kib":null}));
+            let scanout_reason = "active DRM/KMS scanout is not implemented by the current backend";
             Ok(Response::ok(
                 id,
                 json!({
-                    "render_latency_us": {"min": 0, "avg": 0, "p99": 0},
-                    "direct_scanout": s.direct_scanout,
-                    "frame_drops": 0,
+                    "render_latencies_us": {"available": false, "min": null, "avg": null, "p99": null, "samples": 0, "reason": "backend does not expose presented frame rendering"},
+                    "scene_composition_latencies_us": {"available": true, "min": composition_min, "avg": composition_avg, "p99": composition_p99, "samples": composition_samples.len()},
+                    "render_latency_us": {"available": false, "min": null, "avg": null, "p99": null},
+                    "backend_tick_latencies_us": foot["backend_tick_latencies_us"],
+                    "direct_scanout": false,
+                    "direct_scanout_requested": s.direct_scanout,
+                    "direct_scanout_detail": {"active": false, "requested": s.direct_scanout, "mode": "composited", "reason": scanout_reason},
+                    "frame_drops": foot["frame_drops"],
+                    "frame_drop_source": "host event-loop misses against its 16ms frame deadline; presentation timestamps are unavailable",
+                    "scene_composition_latency_source": "on-demand CPU scene composition per metrics request; not frame presentation",
+                    "memory": {"host_rss_kib": foot["host_rss_kib"], "shell_rss_kib": foot["host_rss_kib"], "shell_rss_shared_with_host": true, "foot_server_rss_kib": foot["memory_rss_kib"], "scratchpad_rss_kib": null, "scratchpad_rss_available": false, "scratchpad_prewarmed": s.scratchpad.prewarmed, "scratchpad_memory_note": "scratchpad is an in-process eligibility state and does not own a child process"},
+                    "foot_daemon": foot,
+                    "input": {"gamepad_mode": s.gamepad_mode, "tablet_confined": s.tablet_confined, "injection_active": s.input_injection_active},
                     "tablet": {
                         "confined": s.tablet_confined,
                         "cursor": s.tablet.cursor,
@@ -636,6 +674,43 @@ fn dispatch_request(
                     },
                 }),
             ))
+        }
+
+        method::FOOT => {
+            let action = req
+                .params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let path = {
+                let s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                s.socket_path
+                    .as_ref()
+                    .map(|p| std::path::PathBuf::from(format!("{p}.foot.command")))
+            };
+            if matches!(action, "start" | "stop" | "restart") {
+                if let Some(path) = path {
+                    std::fs::write(path, action).map_err(|e| {
+                        ErrorResponse::err(
+                            id.clone(),
+                            -32603,
+                            format!("Could not send foot daemon command: {e}"),
+                        )
+                    })?;
+                }
+            }
+            let status_path = {
+                let s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                s.socket_path
+                    .as_ref()
+                    .map(|p| std::path::PathBuf::from(format!("{p}.foot.json")))
+            };
+            let status = status_path.and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok()).unwrap_or(json!({"status":"stopped","pid":null,"restart_count":0,"uptime_seconds":0,"enabled":false}));
+            Ok(Response::ok(id, status))
         }
 
         method::INSPECT_SCENE => {
@@ -733,6 +808,10 @@ fn dispatch_request(
                 "Input injection stub: method={} params={:?}",
                 req.method, req.params
             );
+            if let Ok(mut s) = state.lock() {
+                s.input_injection_active =
+                    req.params.get("state").and_then(|v| v.as_str()) == Some("press");
+            }
             Ok(Response::ok(
                 id,
                 json!({"success": true, "note": "M1 stub"}),
@@ -758,6 +837,7 @@ fn dispatch_request(
 
             crate::input::process_gamepad_event(&mut s, observer, &button_or_axis, value)
                 .map_err(|e| ErrorResponse::err(id.clone(), -32602, e))?;
+            s.input_injection_active = value.abs() > f64::EPSILON;
 
             Ok(Response::ok(
                 id,
@@ -795,6 +875,7 @@ fn dispatch_request(
 
             let mapped_cursor =
                 crate::input::process_tablet_event(&mut s, x, y, pressure, tilt_x, tilt_y);
+            s.input_injection_active = pressure > 0.0;
 
             Ok(Response::ok(
                 id,
@@ -822,6 +903,9 @@ fn dispatch_request(
                     s.pending_closes.push(focused_id);
                     s.pending_configures = true;
                 }
+            }
+            if let Ok(mut s) = state.lock() {
+                s.input_injection_active = click.is_some();
             }
             Ok(Response::ok(
                 id,

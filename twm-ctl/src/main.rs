@@ -95,6 +95,11 @@ enum Command {
     },
     /// Show compositor performance metrics
     Metrics,
+    /// Inspect or control the supervised foot --server process
+    Foot {
+        #[arg(value_enum, default_value_t = FootAction::Status)]
+        action: FootAction,
+    },
     /// Dump the compositor scene graph
     InspectScene,
     /// Capture a screenshot
@@ -276,6 +281,14 @@ enum GameModeSubcommand {
 enum ScratchpadSubcommand {
     Status,
     Toggle,
+}
+
+#[derive(clap::ValueEnum, Clone, Debug)]
+enum FootAction {
+    Start,
+    Stop,
+    Restart,
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -592,6 +605,15 @@ fn main() -> Result<()> {
         Command::Metrics => {
             let resp = send_request(&sock, "metrics", json!({}))?;
             pretty_print(&resp);
+        }
+        Command::Foot { action } => {
+            let action = match action {
+                FootAction::Start => "start",
+                FootAction::Stop => "stop",
+                FootAction::Restart => "restart",
+                FootAction::Status => "status",
+            };
+            pretty_print(&send_request(&sock, "foot", json!({"action": action}))?);
         }
         Command::InspectScene => {
             let resp = send_request(&sock, "inspect_scene", json!({}))?;

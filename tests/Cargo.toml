@@ -41,4 +41,8 @@ path = "src/test_gamepad_and_tablet.rs"
 name = "test_game_mode_and_zen"
 path = "src/test_game_mode_and_zen.rs"
 
+[[test]]
+name = "test_e2e_full_validation"
+path = "src/test_e2e_full_validation.rs"
+
 

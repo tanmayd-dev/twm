@@ -26,7 +26,8 @@ fn game_mode_debounces_and_can_be_disabled() -> Result<()> {
     assert_eq!(active["active"], true);
     assert_eq!(active["direct_scanout"], true);
     let metrics = host.twmctl(&["metrics"])?;
-    assert_eq!(metrics["direct_scanout"], true);
+    assert_eq!(metrics["direct_scanout"], false);
+    assert_eq!(metrics["direct_scanout_requested"], true);
     host.twmctl(&["mock", "game-stop"])?;
     assert_eq!(host.twmctl(&["gamemode", "status"])?["active"], false);
     assert_eq!(host.twmctl(&["metrics"])?["direct_scanout"], false);
@@ -51,7 +52,9 @@ fn game_mode_wayland_lifecycle_and_background_pids() -> Result<()> {
     let active = host.twmctl(&["gamemode", "status"])?;
     assert_eq!(active["active"], true);
     assert_eq!(active["direct_scanout"], true);
-    assert_eq!(host.twmctl(&["metrics"])?["direct_scanout"], true);
+    let metrics = host.twmctl(&["metrics"])?;
+    assert_eq!(metrics["direct_scanout"], false);
+    assert_eq!(metrics["direct_scanout_requested"], true);
 
     drop(game_client);
     std::thread::sleep(Duration::from_millis(500));
