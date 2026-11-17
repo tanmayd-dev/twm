@@ -186,3 +186,44 @@ fn test_multiple_requests_on_same_connection() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_subscribe_ack_and_filtering() -> anyhow::Result<()> {
+    let srv = TestServer::start("sub-filter")?;
+    let mut sub_conn = srv.connect()?;
+
+    // Send subscribe request with filter for "battery_alert"
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "subscribe",
+        "params": {"events": ["battery_alert"]},
+    });
+    let mut line = serde_json::to_string(&req)?;
+    line.push('\n');
+    sub_conn.write_all(line.as_bytes())?;
+    sub_conn.flush()?;
+
+    // Verify S6 / N5: first message is the JSON-RPC acknowledgment
+    let mut reader = BufReader::new(sub_conn.try_clone()?);
+    let mut ack_line = String::new();
+    reader.read_line(&mut ack_line)?;
+    let ack: serde_json::Value = serde_json::from_str(&ack_line)?;
+    assert_eq!(ack["id"], 42);
+    assert_eq!(ack["result"]["subscribed"], true);
+
+    // Now trigger an event via another connection: game start (should be filtered out)
+    let mut client_conn = srv.connect()?;
+    let _ = send_recv(&mut client_conn, "mock_game_start", serde_json::json!({"app_id": "test_game"}))?;
+
+    // Now trigger battery alert (should pass filter)
+    let _ = send_recv(&mut client_conn, "mock_battery", serde_json::json!({"percent": 5, "state": "discharging"}))?;
+
+    // The next event received by subscriber must be battery_alert (not game_mode_changed)
+    let mut event_line = String::new();
+    reader.read_line(&mut event_line)?;
+    let event: serde_json::Value = serde_json::from_str(&event_line)?;
+    assert_eq!(event["event"], "battery_alert", "game event should have been filtered out");
+
+    Ok(())
+}

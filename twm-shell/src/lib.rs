@@ -112,7 +112,8 @@ pub struct HandoffState {
 #[repr(C)]
 pub struct HostState {
     pub backend_mode: u32,
-    pub socket_path: *const std::os::raw::c_char,
+    pub wayland_socket: *const std::os::raw::c_char,
+    pub ipc_socket: *const std::os::raw::c_char,
 }
 
 // ---------------------------------------------------------------------------
@@ -137,13 +138,16 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
         unsafe { (*host_ptr).backend_mode }
     };
 
-    let explicit_socket_path: Option<std::path::PathBuf> = if !host_ptr.is_null() && !unsafe { (*host_ptr).socket_path }.is_null() {
-        let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).socket_path) };
+    let explicit_ipc_path: Option<std::path::PathBuf> = if !host_ptr.is_null() && !unsafe { (*host_ptr).ipc_socket }.is_null() {
+        let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).ipc_socket) };
         cstr.to_str().ok().map(std::path::PathBuf::from)
+    } else if host_ptr.is_null() {
+        // Direct test call with null host_ptr: isolate in tempdir
+        Some(std::env::temp_dir().join(format!("twm-nullhost-{}.sock", std::process::id())))
     } else {
         None
     };
-    let socket_path = explicit_socket_path.unwrap_or_else(crate::ipc::server::ipc_socket_path);
+    let socket_path = explicit_ipc_path.unwrap_or_else(crate::ipc::server::ipc_socket_path);
 
     let mut initial_state = ShellState::new();
     initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());

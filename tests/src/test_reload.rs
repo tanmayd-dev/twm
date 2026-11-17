@@ -61,7 +61,8 @@ fn test_ffi_init_returns_valid_handle() {
     let (sock_cstr, sock_path) = unique_sock("init");
     let mut host = HostState {
         backend_mode: 1, // headless
-        socket_path: sock_cstr.as_ptr(),
+        wayland_socket: std::ptr::null(),
+        ipc_socket: sock_cstr.as_ptr(),
     };
 
     let handle = unsafe { twm_shell_init(&mut host as *mut HostState) };
@@ -81,16 +82,10 @@ fn test_ffi_init_returns_valid_handle() {
 fn test_ffi_init_null_host_ptr() {
     use twm_shell::twm_shell_init;
 
-    // Set a per-process fallback so null host ptr does not collide with real session
-    let (_cstr, sock_path) = unique_sock("nullhost");
-    std::env::set_var("TWM_IPC_SOCKET", &sock_path);
-
-    // Should not crash even with null host ptr (shell handles it gracefully)
+    // Should not crash even with null host ptr (shell isolates in temp dir gracefully)
     let handle = unsafe { twm_shell_init(std::ptr::null_mut()) };
     assert!(!handle.is_null(), "should handle null host ptr gracefully");
     unsafe { twm_shell::twm_shell_drop(handle) };
-
-    std::env::remove_var("TWM_IPC_SOCKET");
 }
 
 #[test]
@@ -102,7 +97,8 @@ fn test_ffi_handoff_resume_roundtrip() {
     // Initialise
     let mut host = HostState {
         backend_mode: 1,
-        socket_path: sock_cstr.as_ptr(),
+        wayland_socket: std::ptr::null(),
+        ipc_socket: sock_cstr.as_ptr(),
     };
     let handle = unsafe { twm_shell_init(&mut host as *mut HostState) };
     assert!(!handle.is_null());

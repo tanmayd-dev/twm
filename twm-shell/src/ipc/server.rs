@@ -28,7 +28,7 @@ use std::{
 
 pub struct IpcServer {
     /// Thread join handle (kept so we can join on shutdown)
-    _listener_thread: thread::JoinHandle<()>,
+    listener_thread: Option<thread::JoinHandle<()>>,
     /// Setting this to true causes the listener thread to stop after the
     /// next accept() times out.
     stop_flag: Arc<AtomicBool>,
@@ -86,18 +86,21 @@ impl IpcServer {
             .context("spawning IPC listener thread")?;
 
         Ok(IpcServer {
-            _listener_thread: handle,
+            listener_thread: Some(handle),
             stop_flag,
             socket_path,
             bound_ino,
         })
     }
 
-    /// Signal the listener thread to shut down.
-    pub fn stop(&self) {
+    /// Signal the listener thread to shut down and join it.
+    pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         // Wake the blocking accept() by connecting briefly
         let _ = UnixStream::connect(&self.socket_path);
+        if let Some(h) = self.listener_thread.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -200,12 +203,17 @@ fn handle_connection(
                 .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
                 .unwrap_or_default();
 
-            // S6: acknowledge subscription before entering event loop
+            // Subscribe before acknowledging so no events are missed in the transition
+            let sub = observer.subscribe();
+
+            // S6 / N5: acknowledge subscription before entering event loop
             let ack = Response::ok(id, json!({"subscribed": true}));
-            let _ = write_response(&mut writer, &ack);
+            if write_response(&mut writer, &ack).is_err() {
+                return;
+            }
 
             // S7: stream filtered events
-            handle_subscribe(&mut writer, &observer, events_filter);
+            handle_subscribe(&mut writer, sub, events_filter);
             return; // connection is now event-only
         }
 
@@ -244,10 +252,9 @@ fn write_response<T: serde::Serialize>(
 
 fn handle_subscribe(
     writer: &mut impl Write,
-    observer: &Arc<ObserverHub>,
+    sub: crate::ipc::observer::Subscription,
     events_filter: Vec<String>,
 ) {
-    let sub = observer.subscribe();
     // Send events until the receiver is closed or write fails
     for event in &sub.rx {
         let name = event.name();

@@ -84,8 +84,10 @@ pub struct HandoffState {
 pub struct HostState {
     /// Backend mode: 0 = DRM, 1 = headless, 2 = winit
     pub backend_mode: u32,
-    /// Socket path as null-terminated C string pointer (kept alive by host)
-    pub socket_path: *const libc::c_char,
+    /// Wayland display socket path (kept alive across reloads by host)
+    pub wayland_socket: *const libc::c_char,
+    /// IPC socket path ($XDG_RUNTIME_DIR/twm-ipc.sock)
+    pub ipc_socket: *const libc::c_char,
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +169,8 @@ impl ShellLib {
 struct Supervisor {
     lib_path: PathBuf,
     host_state: Box<HostState>,
-    socket_path_cstr: std::ffi::CString,
+    wayland_socket_cstr: std::ffi::CString,
+    ipc_socket_cstr: std::ffi::CString,
     generation: u64,
 }
 
@@ -176,22 +179,28 @@ impl Supervisor {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             format!("/tmp/twm-{}", unsafe { libc::getuid() })
         });
-        let sock = format!("{}/wayland-twm-host", xdg);
-        let socket_path_cstr = std::ffi::CString::new(sock)
-            .context("socket path contains null byte")?;
+        let wayland_sock = format!("{}/wayland-twm-host", xdg);
+        let ipc_sock = env::var("TWM_IPC_SOCKET")
+            .unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg));
+
+        let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
+            .context("wayland socket path contains null byte")?;
+        let ipc_socket_cstr = std::ffi::CString::new(ipc_sock)
+            .context("ipc socket path contains null byte")?;
 
         let mut host_state = Box::new(HostState {
             backend_mode,
-            socket_path: std::ptr::null(),
+            wayland_socket: std::ptr::null(),
+            ipc_socket: std::ptr::null(),
         });
-        // Point into the CString — safe because socket_path_cstr lives as
-        // long as host_state does (both owned by Supervisor).
-        host_state.socket_path = socket_path_cstr.as_ptr();
+        host_state.wayland_socket = wayland_socket_cstr.as_ptr();
+        host_state.ipc_socket = ipc_socket_cstr.as_ptr();
 
         Ok(Supervisor {
             lib_path,
             host_state,
-            socket_path_cstr,
+            wayland_socket_cstr,
+            ipc_socket_cstr,
             generation: 0,
         })
     }
@@ -202,7 +211,10 @@ impl Supervisor {
     /// not deduplicate and return the already-loaded shared object.
     fn load_shell(&mut self) -> Result<ShellLib> {
         self.generation += 1;
-        let tmp_path = std::env::temp_dir().join(format!(
+        let base_dir = env::var("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| env::temp_dir());
+        let tmp_path = base_dir.join(format!(
             "libtwm_shell_{}_{}.so",
             std::process::id(),
             self.generation
@@ -219,8 +231,9 @@ impl Supervisor {
 
     /// Run the main event loop.
     fn run(&mut self) -> Result<()> {
-        // Keep socket_path pointer stable
-        self.host_state.socket_path = self.socket_path_cstr.as_ptr();
+        // Keep socket pointer stable
+        self.host_state.wayland_socket = self.wayland_socket_cstr.as_ptr();
+        self.host_state.ipc_socket = self.ipc_socket_cstr.as_ptr();
 
         let mut shell_lib = Some(self.load_shell()?);
         let mut handle: *mut ShellHandle = unsafe {
@@ -251,9 +264,12 @@ impl Supervisor {
                         handle = new_handle;
                     }
                     Err(e) => {
-                        error!("Hot-reload failed: {e}");
-                        // Re-load from disk as fallback so shell_lib is always Some
-                        shell_lib = Some(self.load_shell()?);
+                        error!("Hot-reload failed: {e}; re-initialising fresh shell.");
+                        let fresh_lib = self.load_shell()?;
+                        handle = unsafe {
+                            (fresh_lib.init)(self.host_state.as_mut() as *mut HostState)
+                        };
+                        shell_lib = Some(fresh_lib);
                     }
                 }
             }
@@ -324,8 +340,11 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
+        let base_dir = env::var("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| env::temp_dir());
         for gen in 1..=self.generation {
-            let tmp_path = std::env::temp_dir().join(format!(
+            let tmp_path = base_dir.join(format!(
                 "libtwm_shell_{}_{}.so",
                 std::process::id(),
                 gen
