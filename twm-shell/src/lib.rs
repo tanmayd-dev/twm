@@ -43,6 +43,8 @@ pub struct ShellState {
     pub power_mode: String,
     /// Total number of hot-reloads performed
     pub reload_count: u32,
+    /// IPC socket path used by this shell instance
+    pub socket_path: Option<String>,
 }
 
 impl ShellState {
@@ -54,6 +56,7 @@ impl ShellState {
             layout: "tile".to_string(),
             power_mode: "desktop".to_string(),
             reload_count: 0,
+            socket_path: None,
         }
     }
 }
@@ -91,12 +94,15 @@ impl ShellHandle {
 }
 
 // ---------------------------------------------------------------------------
-// HandoffState — serialised across a reload boundary
+// HandoffState — serialised across a reload boundary (C ABI)
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
 pub struct HandoffState {
-    /// JSON snapshot of ShellState
-    pub json: String,
+    /// Pointer to UTF-8 JSON bytes (allocated via libc::malloc)
+    pub data: *mut libc::c_char,
+    /// Length of UTF-8 JSON bytes (excluding null terminator)
+    pub len: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -131,13 +137,23 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
         unsafe { (*host_ptr).backend_mode }
     };
 
-    let state = Arc::new(Mutex::new(ShellState::new()));
+    let explicit_socket_path: Option<std::path::PathBuf> = if !host_ptr.is_null() && !unsafe { (*host_ptr).socket_path }.is_null() {
+        let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).socket_path) };
+        cstr.to_str().ok().map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+    let socket_path = explicit_socket_path.unwrap_or_else(crate::ipc::server::ipc_socket_path);
+
+    let mut initial_state = ShellState::new();
+    initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
+    let state = Arc::new(Mutex::new(initial_state));
     let observer = Arc::new(ObserverHub::new());
 
     let mut handle = Box::new(ShellHandle::new(Arc::clone(&state), Arc::clone(&observer)));
 
-    // Start IPC server
-    match IpcServer::start(Arc::clone(&state), Arc::clone(&observer)) {
+    // Start IPC server at resolved socket path
+    match IpcServer::start_at(socket_path, Arc::clone(&state), Arc::clone(&observer)) {
         Ok(srv) => {
             handle.ipc_server = Some(srv);
             info!("IPC server started successfully.");
@@ -203,12 +219,35 @@ pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut Han
     };
 
     info!("State serialised for handoff ({} bytes).", json.len());
-    Box::into_raw(Box::new(HandoffState { json }))
+
+    let bytes = json.into_bytes();
+    let len = bytes.len();
+    let ptr = unsafe { libc::malloc(len + 1) as *mut u8 };
+    if ptr.is_null() {
+        error!("Failed to malloc buffer for handoff state");
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len);
+        *ptr.add(len) = 0;
+    }
+
+    let handoff = unsafe { libc::malloc(std::mem::size_of::<HandoffState>()) as *mut HandoffState };
+    if handoff.is_null() {
+        unsafe { libc::free(ptr as *mut libc::c_void) };
+        error!("Failed to malloc HandoffState struct");
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        (*handoff).data = ptr as *mut libc::c_char;
+        (*handoff).len = len;
+    }
+    handoff
 }
 
 /// Deserialise handoff state and return a live handle.
 ///
-/// Consumes `state` — do not call `twm_shell_drop_handoff` after this.
+/// Consumes `state` — frees the C-allocated HandoffState and its buffer.
 ///
 /// # Safety
 /// `state` must be a valid non-null `*mut HandoffState` from `twm_shell_handoff`.
@@ -222,13 +261,30 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         return std::ptr::null_mut();
     }
 
-    // Take ownership and free the box
-    let handoff = unsafe { Box::from_raw(state) };
+    let (json_str, data_ptr) = unsafe {
+        let handoff = &*state;
+        let slice = std::slice::from_raw_parts(handoff.data as *const u8, handoff.len);
+        let s = std::str::from_utf8(slice).map(String::from);
+        (s, handoff.data)
+    };
 
-    let mut shell_state: ShellState = match serde_json::from_str(&handoff.json) {
-        Ok(s) => s,
+    unsafe {
+        if !data_ptr.is_null() {
+            libc::free(data_ptr as *mut libc::c_void);
+        }
+        libc::free(state as *mut libc::c_void);
+    }
+
+    let mut shell_state: ShellState = match json_str {
+        Ok(ref s) => match serde_json::from_str(s) {
+            Ok(st) => st,
+            Err(e) => {
+                error!("Failed to deserialise handoff state: {e}; starting fresh.");
+                ShellState::new()
+            }
+        },
         Err(e) => {
-            error!("Failed to deserialise handoff state: {e}; starting fresh.");
+            error!("Handoff state UTF-8 decode error: {e}; starting fresh.");
             ShellState::new()
         }
     };
@@ -238,12 +294,16 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         shell_state.reload_count, shell_state.active_tags
     );
 
+    let socket_path = shell_state.socket_path.as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::ipc::server::ipc_socket_path);
+
     let state_arc = Arc::new(Mutex::new(shell_state));
     let observer = Arc::new(ObserverHub::new());
 
     let mut handle = Box::new(ShellHandle::new(Arc::clone(&state_arc), Arc::clone(&observer)));
 
-    match IpcServer::start(Arc::clone(&state_arc), Arc::clone(&observer)) {
+    match IpcServer::start_at(socket_path, Arc::clone(&state_arc), Arc::clone(&observer)) {
         Ok(srv) => {
             handle.ipc_server = Some(srv);
         }
@@ -255,7 +315,7 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
     // Notify subscribers
     observer.broadcast(TwmEvent::HotReload {
         status: "success".to_string(),
-        duration_ms: 0, // host could fill this in via a separate API in M2
+        duration_ms: 0,
         clients_preserved: 0,
     });
 
@@ -273,7 +333,6 @@ pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
     }
     info!("twm_shell_drop called — shutting down shell.");
     let handle_box = unsafe { Box::from_raw(handle) };
-    // IpcServer::stop is called implicitly via Drop
     drop(handle_box);
 }
 
@@ -287,5 +346,10 @@ pub unsafe extern "C" fn twm_shell_drop_handoff(state: *mut HandoffState) {
     if state.is_null() {
         return;
     }
-    let _ = unsafe { Box::from_raw(state) };
+    unsafe {
+        if !(*state).data.is_null() {
+            libc::free((*state).data as *mut libc::c_void);
+        }
+        libc::free(state as *mut libc::c_void);
+    }
 }

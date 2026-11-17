@@ -97,10 +97,16 @@ impl ObserverHub {
 
     /// Broadcast an event to all current subscribers.
     ///
-    /// Removes senders whose receivers have been dropped.
+    /// Removes senders whose receivers have been dropped (disconnected).
+    /// Drops events for slow subscribers whose queues are full without removing them.
     pub fn broadcast(&self, event: TwmEvent) {
         let mut senders = self.senders.lock().unwrap();
-        senders.retain(|tx| tx.try_send(event.clone()).is_ok());
+        senders.retain(|tx| {
+            match tx.try_send(event.clone()) {
+                Ok(_) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        });
     }
 }
 

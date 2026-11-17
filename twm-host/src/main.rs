@@ -168,6 +168,7 @@ struct Supervisor {
     lib_path: PathBuf,
     host_state: Box<HostState>,
     socket_path_cstr: std::ffi::CString,
+    generation: u64,
 }
 
 impl Supervisor {
@@ -191,7 +192,29 @@ impl Supervisor {
             lib_path,
             host_state,
             socket_path_cstr,
+            generation: 0,
         })
+    }
+
+    /// Load a new shell library generation.
+    ///
+    /// Copies the .so to a unique path per generation so glibc dlopen does
+    /// not deduplicate and return the already-loaded shared object.
+    fn load_shell(&mut self) -> Result<ShellLib> {
+        self.generation += 1;
+        let tmp_path = std::env::temp_dir().join(format!(
+            "libtwm_shell_{}_{}.so",
+            std::process::id(),
+            self.generation
+        ));
+        std::fs::copy(&self.lib_path, &tmp_path).with_context(|| {
+            format!(
+                "failed to copy {} to {}",
+                self.lib_path.display(),
+                tmp_path.display()
+            )
+        })?;
+        ShellLib::load(&tmp_path)
     }
 
     /// Run the main event loop.
@@ -199,7 +222,7 @@ impl Supervisor {
         // Keep socket_path pointer stable
         self.host_state.socket_path = self.socket_path_cstr.as_ptr();
 
-        let mut shell_lib = Some(ShellLib::load(&self.lib_path)?);
+        let mut shell_lib = Some(self.load_shell()?);
         let mut handle: *mut ShellHandle = unsafe {
             (shell_lib.as_ref().unwrap().init)(self.host_state.as_mut() as *mut HostState)
         };
@@ -230,7 +253,7 @@ impl Supervisor {
                     Err(e) => {
                         error!("Hot-reload failed: {e}");
                         // Re-load from disk as fallback so shell_lib is always Some
-                        shell_lib = Some(ShellLib::load(&self.lib_path)?);
+                        shell_lib = Some(self.load_shell()?);
                     }
                 }
             }
@@ -271,35 +294,44 @@ impl Supervisor {
         }
         info!("State handed off; loading new shell library.");
 
-        // Step 2: load new library (old lib still alive until we explicitly drop it)
-        let new_lib = match ShellLib::load(&self.lib_path) {
+        // Step 2: load new library (old lib still alive until we drop it)
+        let new_lib = match self.load_shell() {
             Ok(l) => l,
             Err(e) => {
-                error!("Failed to load new shell library: {e}; resuming with old.");
-                // Drop handoff via old lib then return old handle + old lib
+                error!("Failed to load new shell library: {e}; keeping old shell.");
+                // Drop handoff via old lib then return old handle + old lib (preserving state)
                 unsafe { (old_lib.drop_handoff)(handoff) };
-                // Re-init from scratch because handoff already serialised state
-                let new_handle = unsafe {
-                    (old_lib.init)(self.host_state.as_mut() as *mut HostState)
-                };
-                return Ok((old_lib, new_handle));
+                return Ok((old_lib, old_handle));
             }
         };
 
-        // Step 3: resume in new library (consumes handoff pointer)
+        // Step 3: drop old handle then old library (unloads old .so & stops old IPC server)
+        // This ensures the old socket is cleaned up BEFORE the new shell resumes and binds!
+        unsafe { (old_lib.drop_shell)(old_handle) };
+        drop(old_lib);
+
+        // Step 4: resume in new library (consumes handoff pointer and starts new IPC server)
         let new_handle: *mut ShellHandle = unsafe { (new_lib.resume)(handoff) };
         if new_handle.is_null() {
             error!("twm_shell_resume returned null; aborting reload.");
             return Err(anyhow!("hot-reload resume failed"));
         }
 
-        // Step 4: drop old handle then old library (unloads old .so)
-        // SAFETY: old function pointers must not be called after old_lib drops.
-        unsafe { (old_lib.drop_shell)(old_handle) };
-        drop(old_lib);
-
         info!("Hot-reload complete.");
         Ok((new_lib, new_handle))
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        for gen in 1..=self.generation {
+            let tmp_path = std::env::temp_dir().join(format!(
+                "libtwm_shell_{}_{}.so",
+                std::process::id(),
+                gen
+            ));
+            let _ = std::fs::remove_file(tmp_path);
+        }
     }
 }
 

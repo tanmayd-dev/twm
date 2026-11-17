@@ -34,6 +34,8 @@ pub struct IpcServer {
     stop_flag: Arc<AtomicBool>,
     /// Socket path — removed when the server drops
     socket_path: PathBuf,
+    /// Inode of the socket file when bound, to prevent unlinking replacement sockets
+    bound_ino: u64,
 }
 
 impl IpcServer {
@@ -62,12 +64,15 @@ impl IpcServer {
                 format!("binding IPC socket at {}", socket_path.display())
             })?;
 
+        use std::os::unix::fs::MetadataExt;
+        let bound_ino = std::fs::metadata(&socket_path).map(|m| m.ino()).unwrap_or(0);
+
         // Set a timeout so the listener thread can poll stop_flag
         listener
             .set_nonblocking(false)
             .context("set_nonblocking failed")?;
 
-        info!("IPC server listening at {}", socket_path.display());
+        info!("IPC server listening at {} (ino={})", socket_path.display(), bound_ino);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_clone = Arc::clone(&stop_flag);
@@ -84,6 +89,7 @@ impl IpcServer {
             _listener_thread: handle,
             stop_flag,
             socket_path,
+            bound_ino,
         })
     }
 
@@ -98,8 +104,13 @@ impl IpcServer {
 impl Drop for IpcServer {
     fn drop(&mut self) {
         self.stop();
-        // Clean up the socket file
-        let _ = std::fs::remove_file(&self.socket_path);
+        // Clean up the socket file only if it still belongs to this server
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(&self.socket_path) {
+            if meta.ino() == self.bound_ino {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
+        }
     }
 }
 
@@ -184,7 +195,17 @@ fn handle_connection(
 
         // Handle subscribe separately — it blocks until connection drops
         if method == method::SUBSCRIBE {
-            handle_subscribe(request, &mut writer, &observer);
+            let events_filter: Vec<String> = request.params.get("events")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+
+            // S6: acknowledge subscription before entering event loop
+            let ack = Response::ok(id, json!({"subscribed": true}));
+            let _ = write_response(&mut writer, &ack);
+
+            // S7: stream filtered events
+            handle_subscribe(&mut writer, &observer, events_filter);
             return; // connection is now event-only
         }
 
@@ -222,16 +243,20 @@ fn write_response<T: serde::Serialize>(
 // ---------------------------------------------------------------------------
 
 fn handle_subscribe(
-    _request: Request,
     writer: &mut impl Write,
     observer: &Arc<ObserverHub>,
+    events_filter: Vec<String>,
 ) {
     let sub = observer.subscribe();
     // Send events until the receiver is closed or write fails
     for event in &sub.rx {
+        let name = event.name();
+        if !events_filter.is_empty() && !events_filter.iter().any(|f| f == name) {
+            continue;
+        }
         // Emit as a plain NDJSON object (not JSON-RPC envelope, per PLAN.md)
         let mut json = match serde_json::to_string(&json!({
-            "event": event.name(),
+            "event": name,
             "timestamp": timestamp_ms(),
             "data": serde_json::to_value(&event).unwrap_or(json!(null)),
         })) {
@@ -305,7 +330,7 @@ fn dispatch_request(
             let s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
-            let tags: Vec<serde_json::Value> = (1u32..=9)
+            let tags: Vec<serde_json::Value> = (1u32..=crate::config::NUM_TAGS as u32)
                 .map(|t| {
                     let bit = 1u32 << (t - 1);
                     json!({
@@ -460,7 +485,9 @@ fn dispatch_request(
 // ---------------------------------------------------------------------------
 
 pub fn ipc_socket_path() -> PathBuf {
-    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+    if let Ok(path) = env::var("TWM_IPC_SOCKET") {
+        PathBuf::from(path)
+    } else if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
         PathBuf::from(dir).join("twm-ipc.sock")
     } else {
         PathBuf::from(crate::config::IPC_SOCKET_FALLBACK)
