@@ -39,6 +39,14 @@ struct Args {
     #[arg(long, default_value_t = false)]
     winit: bool,
 
+    /// Wayland socket name (e.g. wayland-1 or custom test socket name)
+    #[arg(long, short = 's')]
+    socket: Option<String>,
+
+    /// IPC socket path (overrides $XDG_RUNTIME_DIR/twm-ipc.sock)
+    #[arg(long)]
+    ipc_socket: Option<PathBuf>,
+
     /// Path to libtwm_shell.so (overrides $TWM_SHELL_LIB)
     #[arg(long)]
     shell_lib: Option<PathBuf>,
@@ -100,6 +108,7 @@ type FnHandoff = unsafe extern "C" fn(handle: *mut ShellHandle) -> *mut HandoffS
 type FnResume = unsafe extern "C" fn(state: *mut HandoffState) -> *mut ShellHandle;
 type FnDrop = unsafe extern "C" fn(handle: *mut ShellHandle);
 type FnDropHandoff = unsafe extern "C" fn(state: *mut HandoffState);
+type FnCancelHandoff = unsafe extern "C" fn(handle: *mut ShellHandle);
 
 // ---------------------------------------------------------------------------
 // Shell library wrapper
@@ -114,15 +123,22 @@ struct ShellLib {
     resume: FnResume,
     drop_shell: FnDrop,
     drop_handoff: FnDropHandoff,
+    cancel_handoff: FnCancelHandoff,
 }
 
 impl ShellLib {
     fn load(path: &PathBuf) -> Result<Self> {
         info!("Loading shell library: {}", path.display());
         // SAFETY: We control the library and its ABI.
+        // We open with RTLD_NODELETE so that existing callbacks and heap allocations
+        // in previous generations remain safe while reloading.
         let lib = unsafe {
-            Library::new(path)
-                .with_context(|| format!("Failed to open {}", path.display()))?
+            libloading::os::unix::Library::open(
+                Some(path),
+                libc::RTLD_LAZY | libc::RTLD_NODELETE,
+            )
+            .map(libloading::Library::from)
+            .with_context(|| format!("Failed to open {}", path.display()))?
         };
         // SAFETY: symbols are looked up by exact name and cast to matching fn types.
         let init: FnInit = unsafe {
@@ -149,6 +165,10 @@ impl ShellLib {
             *lib.get::<FnDropHandoff>(b"twm_shell_drop_handoff\0")
                 .context("symbol twm_shell_drop_handoff not found")?
         };
+        let cancel_handoff: FnCancelHandoff = unsafe {
+            *lib.get::<FnCancelHandoff>(b"twm_shell_cancel_handoff\0")
+                .context("symbol twm_shell_cancel_handoff not found")?
+        };
 
         Ok(ShellLib {
             _lib: lib,
@@ -158,6 +178,7 @@ impl ShellLib {
             resume,
             drop_shell,
             drop_handoff,
+            cancel_handoff,
         })
     }
 }
@@ -176,7 +197,12 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(lib_path: PathBuf, backend_mode: u32) -> Result<Self> {
+    fn new(
+        lib_path: PathBuf,
+        backend_mode: u32,
+        socket: Option<String>,
+        ipc_socket: Option<PathBuf>,
+    ) -> Result<Self> {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             let fallback = format!("/tmp/twm-{}", unsafe { libc::getuid() });
             let _ = std::fs::create_dir_all(&fallback);
@@ -184,10 +210,76 @@ impl Supervisor {
             let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
             fallback
         });
-        let stage_dir = PathBuf::from(&xdg);
-        let wayland_sock = format!("{}/wayland-twm-host", xdg);
-        let ipc_sock = env::var("TWM_IPC_SOCKET")
-            .unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg));
+        let stage_dir = {
+            let dir = PathBuf::from(format!("/tmp/twm-stage-{}", unsafe { libc::getuid() }));
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        .with_context(|| format!("failed to set permissions on {}", dir.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&dir)
+                        .with_context(|| format!("failed to inspect staging directory {}", dir.display()))?;
+                    if !meta.file_type().is_dir() {
+                        return Err(anyhow!(
+                            "staging path exists and is not a directory: {}",
+                            dir.display()
+                        ));
+                    }
+                    if meta.uid() != unsafe { libc::getuid() } {
+                        return Err(anyhow!(
+                            "staging directory {} is not owned by current user",
+                            dir.display()
+                        ));
+                    }
+                    if (meta.permissions().mode() & 0o077) != 0 {
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "failed to secure staging directory permissions on {}",
+                                    dir.display()
+                                )
+                            })?;
+                    }
+                }
+                Err(e) => return Err(anyhow!("failed to create staging directory {}: {e}", dir.display())),
+            }
+            dir
+        };
+        let wayland_sock = if let Some(ref s) = socket {
+            if s.contains('/') {
+                s.clone()
+            } else {
+                format!("{}/{}", xdg, s)
+            }
+        } else {
+            // S1 Fix: Never steal/unlink inherited WAYLAND_DISPLAY.
+            // When --socket is omitted, choose a dedicated socket name (or TWM_WAYLAND_DISPLAY)
+            // to avoid unlinking an existing parent compositor's socket.
+            if let Ok(s) = env::var("TWM_WAYLAND_DISPLAY") {
+                if s.contains('/') { s } else { format!("{}/{}", xdg, s) }
+            } else {
+                format!("{}/wayland-twm", xdg)
+            }
+        };
+        let ipc_sock = if let Some(ref p) = ipc_socket {
+            p.to_string_lossy().to_string()
+        } else {
+            env::var("TWM_IPC_SOCKET").unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg))
+        };
+
+        // Export WAYLAND_DISPLAY and TWM_IPC_SOCKET so child processes can connect.
+        // S3 Fix: export the full path if the socket resides outside XDG_RUNTIME_DIR,
+        // or just the socket name if it resides inside XDG_RUNTIME_DIR.
+        let xdg_prefix = format!("{}/", xdg);
+        let wayland_display_val = if let Some(rel) = wayland_sock.strip_prefix(&xdg_prefix) {
+            rel.to_string()
+        } else {
+            wayland_sock.clone()
+        };
+        env::set_var("WAYLAND_DISPLAY", &wayland_display_val);
+        env::set_var("TWM_IPC_SOCKET", &ipc_sock);
 
         let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
             .context("wayland socket path contains null byte")?;
@@ -223,6 +315,7 @@ impl Supervisor {
             std::process::id(),
             self.generation
         ));
+        let _ = std::fs::remove_file(&tmp_path);
         std::fs::copy(&self.lib_path, &tmp_path).with_context(|| {
             format!(
                 "failed to copy {} to {}",
@@ -234,7 +327,7 @@ impl Supervisor {
     }
 
     /// Run the main event loop.
-    fn run(&mut self) -> Result<()> {
+    fn run(&mut self, mut backend: backend::BackendHandle) -> Result<()> {
         // Keep socket pointer stable
         self.host_state.wayland_socket = self.wayland_socket_cstr.as_ptr();
         self.host_state.ipc_socket = self.ipc_socket_cstr.as_ptr();
@@ -282,6 +375,9 @@ impl Supervisor {
                 }
             }
 
+            // Drive backend frame
+            backend.tick();
+
             // Tick the shell
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
 
@@ -323,8 +419,9 @@ impl Supervisor {
             Ok(l) => l,
             Err(e) => {
                 error!("Failed to load new shell library: {e}; keeping old shell.");
-                // Drop handoff via old lib then return old handle + old lib (preserving state)
+                // S2: Drop handoff and restore old handle's normal shutdown state
                 unsafe { (old_lib.drop_handoff)(handoff) };
+                unsafe { (old_lib.cancel_handoff)(old_handle) };
                 return Ok((old_lib, old_handle));
             }
         };
@@ -408,10 +505,15 @@ fn main() -> Result<()> {
 
     info!("Shell library path: {}", lib_path.display());
 
-    // Initialise backend (stubbed in M1)
-    backend::init(backend_mode).context("backend init failed")?;
+    // Initialise backend
+    let backend = backend::init(backend_mode).context("backend init failed")?;
 
     // Run supervisor loop
-    let mut supervisor = Supervisor::new(lib_path, backend_mode as u32)?;
-    supervisor.run()
+    let mut supervisor = Supervisor::new(
+        lib_path,
+        backend_mode as u32,
+        args.socket,
+        args.ipc_socket,
+    )?;
+    supervisor.run(backend)
 }
