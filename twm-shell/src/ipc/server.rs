@@ -523,13 +523,27 @@ fn dispatch_request(
         }
 
         method::METRICS => {
+            let s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
             Ok(Response::ok(
                 id,
                 json!({
                     "render_latency_us": {"min": 0, "avg": 0, "p99": 0},
                     "direct_scanout": false,
                     "frame_drops": 0,
-                    "note": "M1 stub — real metrics in M2",
+                    "tablet": {
+                        "confined": s.tablet_confined,
+                        "cursor": s.tablet.cursor,
+                        "pressure": s.tablet.pressure,
+                        "tilt": s.tablet.tilt,
+                    },
+                    "gamepad": {
+                        "mode": s.gamepad_mode,
+                        "cursor": s.gamepad.cursor,
+                        "scroll": s.gamepad.scroll,
+                        "l1_held": s.gamepad.l1_held,
+                    },
                 }),
             ))
         }
@@ -580,7 +594,18 @@ fn dispatch_request(
                             "visible": dock_visible,
                             "geometry": s.dock.geometry,
                         },
-                        "radial_menu": {"visible": false},
+                        "radial_menu": {
+                            "visible": s.radial_menu.visible,
+                            "center": s.radial_menu.center,
+                            "radius": s.radial_menu.radius,
+                            "selected_slice": s.radial_menu.selected_slice,
+                            "slices": s.radial_menu.slices,
+                        },
+                        "osk": {
+                            "visible": s.osk.visible,
+                            "geometry": s.osk.geometry,
+                            "selected_key": s.osk.selected_key,
+                        },
                     },
                 }),
             ))
@@ -611,9 +636,55 @@ fn dispatch_request(
             }
         }
 
-        method::INJECT_KEY | method::INJECT_GAMEPAD | method::INJECT_TABLET => {
+        method::INJECT_KEY => {
             warn!("Input injection stub: method={} params={:?}", req.method, req.params);
             Ok(Response::ok(id, json!({"success": true, "note": "M1 stub"})))
+        }
+
+        method::INJECT_GAMEPAD => {
+            let button_or_axis = req.params.get("button_or_axis")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let value = req.params.get("value")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+
+            crate::input::process_gamepad_event(&mut s, observer, &button_or_axis, value)
+                .map_err(|e| ErrorResponse::err(id.clone(), -32602, e))?;
+
+            Ok(Response::ok(id, json!({
+                "success": true,
+                "gamepad_mode": s.gamepad_mode,
+                "button_or_axis": button_or_axis,
+                "value": value,
+            })))
+        }
+
+        method::INJECT_TABLET => {
+            let x = req.params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = req.params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let pressure = req.params.get("pressure").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let tilt_x = req.params.get("tilt_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let tilt_y = req.params.get("tilt_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+
+            let mapped_cursor = crate::input::process_tablet_event(&mut s, x, y, pressure, tilt_x, tilt_y);
+
+            Ok(Response::ok(id, json!({
+                "success": true,
+                "tablet_confined": s.tablet_confined,
+                "cursor": mapped_cursor,
+                "pressure": pressure,
+                "tilt": [tilt_x, tilt_y],
+            })))
         }
 
         method::INJECT_POINTER => {
@@ -733,7 +804,101 @@ fn dispatch_request(
         }
 
         method::RADIAL_MENU => {
-            Ok(Response::ok(id, json!({"success": true, "note": "Radial menu in M5"})))
+            let op = req.params.get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            match op {
+                "show" => {
+                    let center = if let Some(w) = s.windows.iter().find(|w| w.id == s.focused_id) {
+                        let [wx, wy, ww, wh] = w.geometry;
+                        [wx.saturating_add(ww / 2), wy.saturating_add(wh / 2)]
+                    } else {
+                        [960, 540]
+                    };
+                    s.radial_menu.show(center);
+                    Ok(Response::ok(id, json!({
+                        "success": true,
+                        "visible": true,
+                        "center": center,
+                    })))
+                }
+                "hide" => {
+                    s.radial_menu.hide();
+                    Ok(Response::ok(id, json!({"success": true, "visible": false})))
+                }
+                "select" => {
+                    let slice = req.params.get("slice")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32)
+                        .unwrap_or(0);
+                    let res = crate::ui::radial::execute_radial_slice(&mut s, slice, observer)
+                        .map_err(|e| ErrorResponse::err(id.clone(), -32602, e))?;
+                    Ok(Response::ok(id, json!({
+                        "success": true,
+                        "selected_slice": slice,
+                        "action": res,
+                    })))
+                }
+                _ => {
+                    Ok(Response::ok(id, json!({
+                        "success": true,
+                        "visible": s.radial_menu.visible,
+                        "center": s.radial_menu.center,
+                        "radius": s.radial_menu.radius,
+                        "selected_slice": s.radial_menu.selected_slice,
+                        "slices": s.radial_menu.slices,
+                    })))
+                }
+            }
+        }
+
+        method::OSK => {
+            let op = req.params.get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            match op {
+                "show" => {
+                    s.osk.show();
+                    Ok(Response::ok(id, json!({"success": true, "visible": true})))
+                }
+                "hide" => {
+                    s.osk.hide();
+                    Ok(Response::ok(id, json!({"success": true, "visible": false})))
+                }
+                "toggle" => {
+                    s.osk.toggle();
+                    Ok(Response::ok(id, json!({"success": true, "visible": s.osk.visible})))
+                }
+                "navigate" => {
+                    let d_row = req.params.get("d_row").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let d_col = req.params.get("d_col").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    s.osk.navigate(d_row, d_col);
+                    Ok(Response::ok(id, json!({
+                        "success": true,
+                        "selected_key": s.osk.selected_key,
+                        "key": s.osk.current_key(),
+                    })))
+                }
+                "press" => {
+                    let key = crate::ui::osk::press_osk_key(&mut s);
+                    Ok(Response::ok(id, json!({"success": true, "pressed_key": key})))
+                }
+                _ => {
+                    Ok(Response::ok(id, json!({
+                        "success": true,
+                        "visible": s.osk.visible,
+                        "geometry": s.osk.geometry,
+                        "selected_key": s.osk.selected_key,
+                        "key": s.osk.current_key(),
+                    })))
+                }
+            }
         }
 
         unknown => {
@@ -931,6 +1096,50 @@ fn handle_dispatch(
                 }
                 unknown => Err(format!("Unknown tag op: '{unknown}'")),
             }
+        }
+
+        "toggle_tablet_confinement" => {
+            s.tablet_confined = !s.tablet_confined;
+            observer.broadcast(TwmEvent::TabletConfinementChanged {
+                confined: s.tablet_confined,
+            });
+            info!("Tablet confinement toggled: {}", s.tablet_confined);
+            Ok(json!({"success": true, "tablet_confined": s.tablet_confined}))
+        }
+
+        "set_geometry" => {
+            let target_id = params
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+
+            let geom = params.get("geometry").and_then(|v| v.as_array());
+            if let (Some(id), Some(g_arr)) = (target_id, geom) {
+                if g_arr.len() == 4 {
+                    let w_dim = g_arr[2].as_i64().unwrap_or(0) as i32;
+                    let h_dim = g_arr[3].as_i64().unwrap_or(0) as i32;
+                    if w_dim <= 0 || h_dim <= 0 {
+                        return Err("Geometry width and height must be positive".to_string());
+                    }
+                    let g = [
+                        g_arr[0].as_i64().unwrap_or(0) as i32,
+                        g_arr[1].as_i64().unwrap_or(0) as i32,
+                        w_dim,
+                        h_dim,
+                    ];
+                    if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                        w.geometry = g;
+                        w.floating_geometry = Some(g);
+                        w.floating = true;
+                        s.pending_configures = true;
+                        return Ok(json!({"success": true, "id": id, "geometry": g}));
+                    } else {
+                        return Err(format!("Window #{id} not found"));
+                    }
+                }
+            }
+            Err("Missing id or geometry [x, y, w, h]".to_string())
         }
 
         unknown => Err(format!("Unknown dispatch action: '{unknown}'")),

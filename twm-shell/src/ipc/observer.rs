@@ -46,6 +46,12 @@ pub enum TwmEvent {
         duration_ms: u64,
         clients_preserved: u32,
     },
+    GamepadModeChanged {
+        mode: String,
+    },
+    TabletConfinementChanged {
+        confined: bool,
+    },
 }
 
 impl TwmEvent {
@@ -59,6 +65,8 @@ impl TwmEvent {
             TwmEvent::GameModeChanged { .. } => "game_mode_changed",
             TwmEvent::BatteryAlert { .. } => "battery_alert",
             TwmEvent::HotReload { .. } => "hot_reload",
+            TwmEvent::GamepadModeChanged { .. } => "gamepad_mode_changed",
+            TwmEvent::TabletConfinementChanged { .. } => "tablet_confinement_changed",
         }
     }
 }

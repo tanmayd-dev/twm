@@ -82,6 +82,15 @@ impl DockState {
         self.manual_override = Some(false);
     }
 
+    /// Toggle dock visibility.
+    pub fn toggle(&mut self, visible_windows_count: usize) {
+        if self.is_visible(visible_windows_count) {
+            self.hide();
+        } else {
+            self.show();
+        }
+    }
+
     /// Reset to automatic visibility based on window count.
     pub fn reset_auto(&mut self) {
         self.manual_override = None;

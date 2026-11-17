@@ -107,6 +107,22 @@ impl SpotlightState {
         self.visible = !self.visible;
     }
 
+    pub fn input_char(&mut self, c: char, windows: &[crate::WindowEntry]) {
+        self.query.push(c);
+        let q = self.query.clone();
+        self.query(&q, windows);
+    }
+
+    pub fn backspace(&mut self, windows: &[crate::WindowEntry]) {
+        self.query.pop();
+        let q = self.query.clone();
+        self.query(&q, windows);
+    }
+
+    pub fn execute_selected(&mut self) {
+        self.hide();
+    }
+
     /// Process search query and return matching candidates.
     pub fn query(&mut self, text: &str, windows: &[crate::WindowEntry]) -> Vec<SpotlightCandidate> {
         self.query = text.to_string();

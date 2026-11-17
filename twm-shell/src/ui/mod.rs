@@ -5,15 +5,21 @@
 //! - `dock`: Empty-workspace application dock
 //! - `spotlight`: Fuzzel/KRunner-style modal application/command/calculator HUD
 //! - `battery`: Low-battery perimeter red border overlay (#FF2020)
+//! - `radial`: 8-slice circular pie menu overlay
+//! - `osk`: Gamepad-navigable virtual on-screen keyboard overlay
 //! - `render`: In-memory framebuffer compositing and PNG screenshot capture
 
 pub mod bar;
 pub mod battery;
 pub mod dock;
+pub mod osk;
+pub mod radial;
 pub mod render;
 pub mod spotlight;
 
 pub use bar::BarState;
 pub use battery::BatteryState;
 pub use dock::DockState;
+pub use osk::OskState;
+pub use radial::RadialMenuState;
 pub use spotlight::SpotlightState;
