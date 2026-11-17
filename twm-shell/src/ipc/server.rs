@@ -814,7 +814,7 @@ fn dispatch_request(
                 "show" => {
                     let center = if let Some(w) = s.windows.iter().find(|w| w.id == s.focused_id) {
                         let [wx, wy, ww, wh] = w.geometry;
-                        [wx + ww / 2, wy + wh / 2]
+                        [wx.saturating_add(ww / 2), wy.saturating_add(wh / 2)]
                     } else {
                         [960, 540]
                     };

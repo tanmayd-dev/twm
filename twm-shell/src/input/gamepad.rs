@@ -198,10 +198,14 @@ pub fn process_gamepad_event(
                         .filter(|w| is_window_visible(w.tag, state.active_tags))
                         .find(|w| {
                             let [wx, wy, ww, wh] = w.geometry;
-                            cx >= wx as f64
-                                && cx <= (wx + ww) as f64
-                                && cy >= wy as f64
-                                && cy <= (wy + wh) as f64
+                            let wx_f = wx as f64;
+                            let wy_f = wy as f64;
+                            let ww_f = ww as f64;
+                            let wh_f = wh as f64;
+                            cx >= wx_f
+                                && cx <= wx_f + ww_f
+                                && cy >= wy_f
+                                && cy <= wy_f + wh_f
                         })
                         .map(|w| w.id);
                     if let Some(id) = target_id {
