@@ -50,8 +50,14 @@ pub fn process_tablet_event(
         // Find focused window
         if let Some(w) = state.windows.iter().find(|w| w.id == state.focused_id) {
             let [wx, wy, ww, wh] = w.geometry;
-            let mapped_x = (wx as f64 + x * ww as f64).clamp(wx as f64, (wx + ww) as f64);
-            let mapped_y = (wy as f64 + y * wh as f64).clamp(wy as f64, (wy + wh) as f64);
+            let ww = ww.max(1);
+            let wh = wh.max(1);
+            let min_x = wx as f64;
+            let max_x = (wx + ww) as f64;
+            let min_y = wy as f64;
+            let max_y = (wy + wh) as f64;
+            let mapped_x = (min_x + x * ww as f64).clamp(min_x, max_x);
+            let mapped_y = (min_y + y * wh as f64).clamp(min_y, max_y);
             (mapped_x, mapped_y)
         } else {
             let mapped_x = (x * 1920.0).clamp(0.0, 1920.0);
@@ -109,5 +115,11 @@ mod tests {
         state.tablet_confined = false;
         let [ux, uy] = process_tablet_event(&mut state, 0.5, 0.5, 0.5, 0.0, 0.0);
         assert_eq!([ux, uy], [960.0, 540.0]);
+
+        // Degenerate/zero window geometry does not panic
+        state.tablet_confined = true;
+        state.windows[0].geometry = [50, 50, 0, -10];
+        let [dx, dy] = process_tablet_event(&mut state, 0.5, 0.5, 0.5, 0.0, 0.0);
+        assert!(dx >= 50.0 && dy >= 50.0);
     }
 }

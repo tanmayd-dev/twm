@@ -1117,19 +1117,26 @@ fn handle_dispatch(
             let geom = params.get("geometry").and_then(|v| v.as_array());
             if let (Some(id), Some(g_arr)) = (target_id, geom) {
                 if g_arr.len() == 4 {
+                    let w_dim = g_arr[2].as_i64().unwrap_or(0) as i32;
+                    let h_dim = g_arr[3].as_i64().unwrap_or(0) as i32;
+                    if w_dim <= 0 || h_dim <= 0 {
+                        return Err("Geometry width and height must be positive".to_string());
+                    }
                     let g = [
                         g_arr[0].as_i64().unwrap_or(0) as i32,
                         g_arr[1].as_i64().unwrap_or(0) as i32,
-                        g_arr[2].as_i64().unwrap_or(0) as i32,
-                        g_arr[3].as_i64().unwrap_or(0) as i32,
+                        w_dim,
+                        h_dim,
                     ];
                     if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
                         w.geometry = g;
                         w.floating_geometry = Some(g);
                         w.floating = true;
+                        s.pending_configures = true;
+                        return Ok(json!({"success": true, "id": id, "geometry": g}));
+                    } else {
+                        return Err(format!("Window #{id} not found"));
                     }
-                    s.pending_configures = true;
-                    return Ok(json!({"success": true, "id": id, "geometry": g}));
                 }
             }
             Err("Missing id or geometry [x, y, w, h]".to_string())
