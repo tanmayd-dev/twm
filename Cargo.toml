@@ -1,0 +1,19 @@
+[workspace]
+members = [
+    "twm-host",
+    "twm-shell",
+    "twm-ctl",
+    "tests",
+]
+resolver = "2"
+
+[workspace.dependencies]
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+nix = { version = "0.29", features = ["signal", "process", "user"] }
+libloading = "0.8"
+libc = "0.2"

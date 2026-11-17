@@ -1,0 +1,15 @@
+[package]
+name = "twm-ctl"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "twmctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+log = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

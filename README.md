@@ -1,5 +1,68 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# twm
+# twm — Suckless, High-Performance Wayland Compositor in Rust
 
-Created in [T3 Code](https://t3.codes).
+`twm` is a suckless, modular Wayland compositor written in Rust inspired by `dwl`, featuring zero-downtime hot-reloading, an IPC controlling interface (`twmctl`), and planned features including an integrated status bar, empty-workspace dock, Spotlight HUD launcher, native PS3 controller navigation mode, creative Wacom tablet support, and hardware-safe gaming power mode.
+
+## Architecture
+
+The project is structured as a Cargo workspace with separation between the static supervisor and the hot-reloadable shell:
+
+```
+twm/
+├── twm-host/       # Static Host Supervisor (~800 LOC)
+│                   # Manages Wayland display socket, DRM/headless backend,
+│                   # and dynamically loads libtwm_shell.so via libloading.
+├── twm-shell/      # Hot-Reloadable Compositor Shell (cdylib + rlib)
+│                   # Implements WM logic, tiling, internal UI, and UNIX domain socket IPC.
+├── twm-ctl/        # CLI Control & Observability Tool (twmctl)
+│                   # Talk to the compositor via line-delimited JSON-RPC 2.0.
+└── tests/          # Autonomous Integration Test Suite
+```
+
+## Milestone 1: Workspace Skeleton, IPC Protocol & Hot-Reload Harness
+
+- **Zero-Downtime Hot Reloading**: `twm-host` intercepts `SIGUSR1`, serialises shell state via C ABI `twm_shell_handoff`, cleanly drops the old shell, loads the new generation library, and restores state via `twm_shell_resume`.
+- **UNIX Domain Socket IPC**: High-performance NDJSON / JSON-RPC 2.0 server at `$XDG_RUNTIME_DIR/twm-ipc.sock`.
+- **Observer Hub**: Multi-subscriber live event streaming (`twmctl subscribe`) with name filtering.
+- **`twmctl` CLI**: Full CLI tool supporting state queries, action dispatch, Spotlight/Dock control, input injection, and mock telemetry.
+
+## Building & Testing
+
+### Requirements
+- Rust 1.75+ (stable toolchain)
+- `libc` & POSIX development libraries
+
+### Build Workspace
+```bash
+cargo build --workspace
+```
+
+### Run Integration Tests
+```bash
+cargo test --workspace
+```
+
+## Usage
+
+### Starting the Host Supervisor (Headless Mode for Testing)
+```bash
+cargo run -p twm-host -- --headless --shell-lib ./target/debug/libtwm_shell.so
+```
+
+### Inspecting State with `twmctl`
+```bash
+# Query full compositor state
+cargo run -p twm-ctl -- get state
+
+# Query workspace tags 1-9
+cargo run -p twm-ctl -- get tags
+
+# Trigger a zero-downtime hot reload
+cargo run -p twm-ctl -- reload
+# or send SIGUSR1 directly to twm-host:
+kill -USR1 $(pidof twm-host)
+
+# Subscribe to real-time events
+cargo run -p twm-ctl -- subscribe battery_alert tag_changed
+```
