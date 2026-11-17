@@ -4,21 +4,7 @@
 // All tests run in-process without dlopen so they work in CI.
 
 use std::sync::{Arc, Mutex};
-use twm_shell::{
-    ipc::observer::ObserverHub,
-    ShellHandle, ShellState,
-};
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Create a ShellHandle via the safe Rust API (not via FFI raw pointer).
-fn make_handle() -> Box<ShellHandle> {
-    let state = Arc::new(Mutex::new(ShellState::new()));
-    let observer = Arc::new(ObserverHub::new());
-    Box::new(ShellHandle::new(state, observer))
-}
+use twm_shell::ShellState;
 
 // ---------------------------------------------------------------------------
 // Tests

@@ -40,10 +40,12 @@ pub fn init(mode: BackendMode) -> Result<()> {
 /// A type-erased handle to whatever backend is active.
 ///
 /// Extended in M2 when real Smithay types are introduced.
+#[allow(dead_code)]
 pub struct BackendHandle {
     pub mode: BackendMode,
 }
 
+#[allow(dead_code)]
 impl BackendHandle {
     pub fn new(mode: BackendMode) -> Self {
         BackendHandle { mode }

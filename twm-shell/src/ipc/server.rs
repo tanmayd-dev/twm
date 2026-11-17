@@ -37,13 +37,20 @@ pub struct IpcServer {
 }
 
 impl IpcServer {
-    /// Start the IPC server on a background thread.
+    /// Start the IPC server on a background thread at default socket path.
     pub fn start(
         state: Arc<Mutex<ShellState>>,
         observer: Arc<ObserverHub>,
     ) -> Result<Self> {
-        let socket_path = ipc_socket_path();
+        Self::start_at(ipc_socket_path(), state, observer)
+    }
 
+    /// Start the IPC server at a specified socket path.
+    pub fn start_at(
+        socket_path: PathBuf,
+        state: Arc<Mutex<ShellState>>,
+        observer: Arc<ObserverHub>,
+    ) -> Result<Self> {
         // Remove stale socket
         if socket_path.exists() {
             std::fs::remove_file(&socket_path)

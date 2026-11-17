@@ -7,23 +7,22 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // Pull in the shell library as an rlib
 use twm_shell::{
-    ipc::server::{ipc_socket_path, IpcServer},
     ipc::observer::ObserverHub,
+    ipc::server::IpcServer,
     ShellState,
 };
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_sock_path(test_name: &str) -> PathBuf {
-    // Use /tmp so tests don't depend on XDG_RUNTIME_DIR being set
-    PathBuf::from(format!("/tmp/twm-test-{}-{}.sock", test_name, std::process::id()))
+    let count = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    PathBuf::from(format!("/tmp/twm-test-{}-{}-{}.sock", test_name, std::process::id(), count))
 }
 
 struct TestServer {
@@ -34,27 +33,17 @@ struct TestServer {
 impl TestServer {
     fn start(test_name: &str) -> anyhow::Result<Self> {
         let sock_path = unique_sock_path(test_name);
-        // Override the env var so IpcServer picks up our path
-        std::env::set_var("XDG_RUNTIME_DIR", "/tmp");
-        // But we cannot control the filename that IpcServer picks, so we
-        // need to override it differently. We'll set a custom env var and
-        // rely on IpcServer using XDG_RUNTIME_DIR/twm-ipc.sock convention.
-        // For tests, we give each test a unique XDG_RUNTIME_DIR sub-path.
-        let test_dir = format!("/tmp/twm-test-{}-{}", test_name, std::process::id());
-        std::fs::create_dir_all(&test_dir)?;
-        std::env::set_var("XDG_RUNTIME_DIR", &test_dir);
 
         let state = Arc::new(Mutex::new(ShellState::new()));
         let observer = Arc::new(ObserverHub::new());
-        let server = IpcServer::start(Arc::clone(&state), Arc::clone(&observer))?;
+        let server = IpcServer::start_at(sock_path.clone(), Arc::clone(&state), Arc::clone(&observer))?;
 
-        let sock = PathBuf::from(&test_dir).join("twm-ipc.sock");
         // Give the thread a moment to bind
         std::thread::sleep(Duration::from_millis(50));
 
         Ok(TestServer {
             _server: server,
-            sock_path: sock,
+            sock_path,
         })
     }
 
