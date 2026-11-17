@@ -230,6 +230,19 @@ impl ShellHandle {
     }
 }
 
+impl Drop for ShellHandle {
+    fn drop(&mut self) {
+        if !self.reloading {
+            if let Ok(mut s) = self.state.lock() {
+                if !s.paused_pids.is_empty() {
+                    crate::power::resume_clients(&s.paused_pids);
+                    s.paused_pids.clear();
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HandoffState — serialised across a reload boundary (C ABI)
 // ---------------------------------------------------------------------------
@@ -552,6 +565,12 @@ pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
 
     // If this is a final shutdown (not in the middle of a hot-reload), drop the Wayland server
     if !handle_box.reloading {
+        if let Ok(mut s) = handle_box.state.lock() {
+            if !s.paused_pids.is_empty() {
+                crate::power::resume_clients(&s.paused_pids);
+                s.paused_pids.clear();
+            }
+        }
         if let Some(srv_ptr) = handle_box.wayland_server.take() {
             if !srv_ptr.is_null() {
                 let _ = unsafe { Box::from_raw(srv_ptr) };
