@@ -37,4 +37,8 @@ path = "src/test_ui_and_battery.rs"
 name = "test_gamepad_and_tablet"
 path = "src/test_gamepad_and_tablet.rs"
 
+[[test]]
+name = "test_game_mode_and_zen"
+path = "src/test_game_mode_and_zen.rs"
+
 

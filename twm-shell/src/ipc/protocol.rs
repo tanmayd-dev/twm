@@ -91,6 +91,9 @@ pub mod method {
     pub const INJECT_TABLET: &str = "inject_tablet";
     pub const MOCK_BATTERY: &str = "mock_battery";
     pub const MOCK_GAME_START: &str = "mock_game_start";
+    pub const MOCK_GAME_STOP: &str = "mock_game_stop";
+    pub const GAMEMODE: &str = "gamemode";
+    pub const SCRATCHPAD: &str = "scratchpad";
     pub const METRICS: &str = "metrics";
     pub const INSPECT_SCENE: &str = "inspect_scene";
     pub const SCREENSHOT: &str = "screenshot";
