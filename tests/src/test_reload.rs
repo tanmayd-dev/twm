@@ -82,10 +82,9 @@ fn test_ffi_init_returns_valid_handle() {
 fn test_ffi_init_null_host_ptr() {
     use twm_shell::twm_shell_init;
 
-    // Should not crash even with null host ptr (shell isolates in temp dir gracefully)
+    // Should return null pointer safely without crashing
     let handle = unsafe { twm_shell_init(std::ptr::null_mut()) };
-    assert!(!handle.is_null(), "should handle null host ptr gracefully");
-    unsafe { twm_shell::twm_shell_drop(handle) };
+    assert!(handle.is_null(), "null host ptr should return null handle");
 }
 
 #[test]

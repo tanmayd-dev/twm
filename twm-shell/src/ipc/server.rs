@@ -29,13 +29,16 @@ use std::{
 pub struct IpcServer {
     /// Thread join handle (kept so we can join on shutdown)
     listener_thread: Option<thread::JoinHandle<()>>,
-    /// Setting this to true causes the listener thread to stop after the
-    /// next accept() times out.
+    /// Setting this to true causes the listener thread to stop after the next loop check
     stop_flag: Arc<AtomicBool>,
     /// Socket path — removed when the server drops
     socket_path: PathBuf,
     /// Inode of the socket file when bound, to prevent unlinking replacement sockets
     bound_ino: u64,
+    /// Active connection streams (to shut down on stop)
+    active_streams: Arc<Mutex<Vec<UnixStream>>>,
+    /// Spawned connection worker threads (joined on stop)
+    connection_threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
 
 impl IpcServer {
@@ -67,21 +70,31 @@ impl IpcServer {
         use std::os::unix::fs::MetadataExt;
         let bound_ino = std::fs::metadata(&socket_path).map(|m| m.ino()).unwrap_or(0);
 
-        // Set a timeout so the listener thread can poll stop_flag
+        // Non-blocking so listener thread can poll stop_flag without hanging
         listener
-            .set_nonblocking(false)
+            .set_nonblocking(true)
             .context("set_nonblocking failed")?;
 
         info!("IPC server listening at {} (ino={})", socket_path.display(), bound_ino);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_clone = Arc::clone(&stop_flag);
-        let path_clone = socket_path.clone();
+        let active_streams = Arc::new(Mutex::new(Vec::new()));
+        let active_streams_clone = Arc::clone(&active_streams);
+        let connection_threads = Arc::new(Mutex::new(Vec::new()));
+        let connection_threads_clone = Arc::clone(&connection_threads);
 
         let handle = thread::Builder::new()
             .name("twm-ipc-listener".to_string())
             .spawn(move || {
-                listener_loop(listener, state, observer, stop_flag_clone, path_clone);
+                listener_loop(
+                    listener,
+                    state,
+                    observer,
+                    stop_flag_clone,
+                    active_streams_clone,
+                    connection_threads_clone,
+                );
             })
             .context("spawning IPC listener thread")?;
 
@@ -90,16 +103,32 @@ impl IpcServer {
             stop_flag,
             socket_path,
             bound_ino,
+            active_streams,
+            connection_threads,
         })
     }
 
-    /// Signal the listener thread to shut down and join it.
+    /// Signal the listener thread to shut down, terminate client streams, and join all threads.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        // Wake the blocking accept() by connecting briefly
-        let _ = UnixStream::connect(&self.socket_path);
+
+        // Shut down all active client streams so blocked readers/writers return immediately
+        if let Ok(streams) = self.active_streams.lock() {
+            for s in streams.iter() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+
+        // Join listener thread
         if let Some(h) = self.listener_thread.take() {
             let _ = h.join();
+        }
+
+        // Join all connection threads
+        if let Ok(mut threads) = self.connection_threads.lock() {
+            for h in threads.drain(..) {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -126,28 +155,41 @@ fn listener_loop(
     state: Arc<Mutex<ShellState>>,
     observer: Arc<ObserverHub>,
     stop_flag: Arc<AtomicBool>,
-    _path: PathBuf,
+    active_streams: Arc<Mutex<Vec<UnixStream>>>,
+    conn_threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) {
-    for stream in listener.incoming() {
-        if stop_flag.load(Ordering::SeqCst) {
-            break;
-        }
-        match stream {
-            Ok(stream) => {
+    while !stop_flag.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if let Ok(s_clone) = stream.try_clone() {
+                    if let Ok(mut streams) = active_streams.lock() {
+                        streams.retain(|s| s.peer_addr().is_ok());
+                        streams.push(s_clone);
+                    }
+                }
                 let state = Arc::clone(&state);
                 let observer = Arc::clone(&observer);
                 let stop = Arc::clone(&stop_flag);
-                thread::Builder::new()
+                if let Ok(handle) = thread::Builder::new()
                     .name("twm-ipc-conn".to_string())
                     .spawn(move || {
                         handle_connection(stream, state, observer, stop);
                     })
-                    .ok();
+                {
+                    if let Ok(mut threads) = conn_threads.lock() {
+                        threads.retain(|h| !h.is_finished());
+                        threads.push(handle);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
                 if !stop_flag.load(Ordering::SeqCst) {
                     error!("IPC accept error: {e}");
                 }
+                break;
             }
         }
     }
@@ -162,7 +204,7 @@ fn handle_connection(
     stream: UnixStream,
     state: Arc<Mutex<ShellState>>,
     observer: Arc<ObserverHub>,
-    _stop_flag: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
 ) {
     let write_stream = match stream.try_clone() {
         Ok(s) => s,
@@ -213,7 +255,7 @@ fn handle_connection(
             }
 
             // S7: stream filtered events
-            handle_subscribe(&mut writer, sub, events_filter);
+            handle_subscribe(&mut writer, sub, events_filter, &stop_flag);
             return; // connection is now event-only
         }
 
@@ -254,27 +296,38 @@ fn handle_subscribe(
     writer: &mut impl Write,
     sub: crate::ipc::observer::Subscription,
     events_filter: Vec<String>,
+    stop_flag: &Arc<AtomicBool>,
 ) {
-    // Send events until the receiver is closed or write fails
-    for event in &sub.rx {
-        let name = event.name();
-        if !events_filter.is_empty() && !events_filter.iter().any(|f| f == name) {
-            continue;
+    // Poll events with timeout so server shutdown unblocks and joins promptly
+    while !stop_flag.load(Ordering::SeqCst) {
+        match sub.rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(event) => {
+                let name = event.name();
+                if !events_filter.is_empty() && !events_filter.iter().any(|f| f == name) {
+                    continue;
+                }
+                // Emit as a plain NDJSON object (not JSON-RPC envelope, per PLAN.md)
+                let mut json = match serde_json::to_string(&json!({
+                    "event": name,
+                    "timestamp": timestamp_ms(),
+                    "data": serde_json::to_value(&event).unwrap_or(json!(null)),
+                })) {
+                    Ok(j) => j,
+                    Err(_) => continue,
+                };
+                json.push('\n');
+                if writer.write_all(json.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Check stop_flag in loop condition
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
         }
-        // Emit as a plain NDJSON object (not JSON-RPC envelope, per PLAN.md)
-        let mut json = match serde_json::to_string(&json!({
-            "event": name,
-            "timestamp": timestamp_ms(),
-            "data": serde_json::to_value(&event).unwrap_or(json!(null)),
-        })) {
-            Ok(j) => j,
-            Err(_) => continue,
-        };
-        json.push('\n');
-        if writer.write_all(json.as_bytes()).is_err() {
-            break;
-        }
-        let _ = writer.flush();
     }
 }
 

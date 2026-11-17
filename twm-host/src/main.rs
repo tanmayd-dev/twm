@@ -177,7 +177,9 @@ struct Supervisor {
 impl Supervisor {
     fn new(lib_path: PathBuf, backend_mode: u32) -> Result<Self> {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
-            format!("/tmp/twm-{}", unsafe { libc::getuid() })
+            let fallback = format!("/tmp/twm-{}", unsafe { libc::getuid() });
+            let _ = std::fs::create_dir_all(&fallback);
+            fallback
         });
         let wayland_sock = format!("{}/wayland-twm-host", xdg);
         let ipc_sock = env::var("TWM_IPC_SOCKET")
@@ -266,9 +268,13 @@ impl Supervisor {
                     Err(e) => {
                         error!("Hot-reload failed: {e}; re-initialising fresh shell.");
                         let fresh_lib = self.load_shell()?;
-                        handle = unsafe {
+                        let fresh_handle = unsafe {
                             (fresh_lib.init)(self.host_state.as_mut() as *mut HostState)
                         };
+                        if fresh_handle.is_null() {
+                            return Err(anyhow!("Failed to initialize fresh shell after reload failure"));
+                        }
+                        handle = fresh_handle;
                         shell_lib = Some(fresh_lib);
                     }
                 }

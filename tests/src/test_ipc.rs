@@ -227,3 +227,37 @@ fn test_subscribe_ack_and_filtering() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_subscriber_clean_eof_on_server_stop() -> anyhow::Result<()> {
+    let srv = TestServer::start("sub-stop")?;
+    let mut sub_conn = srv.connect()?;
+
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "subscribe",
+        "params": {"events": []},
+    });
+    let mut line = serde_json::to_string(&req)?;
+    line.push('\n');
+    sub_conn.write_all(line.as_bytes())?;
+    sub_conn.flush()?;
+
+    let mut reader = BufReader::new(sub_conn.try_clone()?);
+    let mut ack_line = String::new();
+    reader.read_line(&mut ack_line)?;
+
+    // Now drop the server (which calls stop())
+    let start = std::time::Instant::now();
+    drop(srv);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(2), "server drop took too long: {elapsed:?}");
+
+    // The subscriber stream should hit EOF promptly
+    let mut eof_line = String::new();
+    let n = reader.read_line(&mut eof_line)?;
+    assert_eq!(n, 0, "expected EOF on subscriber stream after server stop");
+
+    Ok(())
+}

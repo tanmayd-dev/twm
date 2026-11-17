@@ -130,20 +130,18 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
     // Initialise logger (best-effort; ignore if already set)
     let _ = env_logger::try_init();
 
+    if host_ptr.is_null() {
+        error!("twm_shell_init called with null host_ptr");
+        return std::ptr::null_mut();
+    }
+
     info!("twm_shell_init called");
 
-    let _backend_mode = if host_ptr.is_null() {
-        0u32
-    } else {
-        unsafe { (*host_ptr).backend_mode }
-    };
+    let _backend_mode = unsafe { (*host_ptr).backend_mode };
 
-    let explicit_ipc_path: Option<std::path::PathBuf> = if !host_ptr.is_null() && !unsafe { (*host_ptr).ipc_socket }.is_null() {
+    let explicit_ipc_path: Option<std::path::PathBuf> = if !unsafe { (*host_ptr).ipc_socket }.is_null() {
         let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).ipc_socket) };
         cstr.to_str().ok().map(std::path::PathBuf::from)
-    } else if host_ptr.is_null() {
-        // Direct test call with null host_ptr: isolate in tempdir
-        Some(std::env::temp_dir().join(format!("twm-nullhost-{}.sock", std::process::id())))
     } else {
         None
     };
