@@ -83,6 +83,16 @@ enum Command {
         #[command(subcommand)]
         kind: MockSubcommand,
     },
+    /// Inspect or control hardware-safe game mode
+    Gamemode {
+        #[command(subcommand)]
+        action: Option<GameModeSubcommand>,
+    },
+    /// Inspect or toggle the Zen browser scratchpad
+    Scratchpad {
+        #[command(subcommand)]
+        action: Option<ScratchpadSubcommand>,
+    },
     /// Show compositor performance metrics
     Metrics,
     /// Dump the compositor scene graph
@@ -173,7 +183,9 @@ enum SpotlightSubcommand {
     Hide,
     Toggle,
     /// Send a search query
-    Query { text: String },
+    Query {
+        text: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -187,7 +199,9 @@ enum RadialMenuSubcommand {
     Show,
     Hide,
     /// Select a slice by index
-    Select { slice: u32 },
+    Select {
+        slice: u32,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -247,6 +261,20 @@ enum MockSubcommand {
     },
     /// Mock game launch
     GameStart { app_id: String },
+    /// Mock game exit
+    GameStop,
+}
+
+#[derive(Subcommand, Debug)]
+enum GameModeSubcommand {
+    Status,
+    Enable,
+    Disable,
+}
+#[derive(Subcommand, Debug)]
+enum ScratchpadSubcommand {
+    Status,
+    Toggle,
 }
 
 #[derive(Subcommand, Debug)]
@@ -302,13 +330,16 @@ fn send_request(sock_path: &PathBuf, method: &str, params: Value) -> Result<Valu
         response_line = l;
     }
 
-    let response: Value = serde_json::from_str(&response_line)
-        .context("parsing server response")?;
+    let response: Value =
+        serde_json::from_str(&response_line).context("parsing server response")?;
     Ok(response)
 }
 
 fn pretty_print(value: &Value) {
-    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -490,14 +521,12 @@ fn main() -> Result<()> {
         // ---- Inject ----
         Command::Inject { kind } => {
             let (method, params) = match kind {
-                InjectSubcommand::Key { keysym, state } => (
-                    "inject_key",
-                    json!({"keysym": keysym, "state": state}),
-                ),
-                InjectSubcommand::Pointer { x, y, click } => (
-                    "inject_pointer",
-                    json!({"x": x, "y": y, "click": click}),
-                ),
+                InjectSubcommand::Key { keysym, state } => {
+                    ("inject_key", json!({"keysym": keysym, "state": state}))
+                }
+                InjectSubcommand::Pointer { x, y, click } => {
+                    ("inject_pointer", json!({"x": x, "y": y, "click": click}))
+                }
                 InjectSubcommand::Gamepad {
                     button_or_axis,
                     value,
@@ -523,17 +552,36 @@ fn main() -> Result<()> {
         // ---- Mock ----
         Command::Mock { kind } => {
             let (method, params) = match kind {
-                MockSubcommand::Battery { percent, state } => (
-                    "mock_battery",
-                    json!({"percent": percent, "state": state}),
-                ),
-                MockSubcommand::GameStart { app_id } => (
-                    "mock_game_start",
-                    json!({"app_id": app_id}),
-                ),
+                MockSubcommand::Battery { percent, state } => {
+                    ("mock_battery", json!({"percent": percent, "state": state}))
+                }
+                MockSubcommand::GameStart { app_id } => {
+                    ("mock_game_start", json!({"app_id": app_id}))
+                }
+                MockSubcommand::GameStop => ("mock_game_stop", json!({})),
             };
             let resp = send_request(&sock, method, params)?;
             pretty_print(&resp);
+        }
+
+        Command::Gamemode { action } => {
+            let action = match action {
+                Some(GameModeSubcommand::Enable) => "enable",
+                Some(GameModeSubcommand::Disable) => "disable",
+                _ => "status",
+            };
+            pretty_print(&send_request(&sock, "gamemode", json!({"action": action}))?);
+        }
+        Command::Scratchpad { action } => {
+            let action = match action {
+                Some(ScratchpadSubcommand::Toggle) => "toggle",
+                _ => "status",
+            };
+            pretty_print(&send_request(
+                &sock,
+                "scratchpad",
+                json!({"action": action}),
+            )?);
         }
 
         // ---- Observability ----
@@ -546,8 +594,7 @@ fn main() -> Result<()> {
             pretty_print(&resp);
         }
         Command::Screenshot { output } => {
-            let resp =
-                send_request(&sock, "screenshot", json!({"output": output.to_str()}))?;
+            let resp = send_request(&sock, "screenshot", json!({"output": output.to_str()}))?;
             pretty_print(&resp);
         }
 

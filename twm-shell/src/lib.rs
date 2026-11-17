@@ -16,6 +16,7 @@
 pub mod config;
 pub mod input;
 pub mod ipc;
+pub mod power;
 pub mod ui;
 pub mod wayland;
 pub mod wm;
@@ -49,6 +50,21 @@ pub struct ShellState {
     pub layout: String,
     /// Current power mode
     pub power_mode: String,
+    /// True only while game mode is active; this is a compositor request/state marker.
+    #[serde(default)]
+    pub direct_scanout: bool,
+    /// Candidate app id and timestamp are used to debounce game detection.
+    #[serde(default)]
+    pub game_candidate: Option<String>,
+    #[serde(skip)]
+    pub game_candidate_since: Option<std::time::Instant>,
+    /// Tracked non-critical clients are only signaled when explicitly registered.
+    #[serde(default)]
+    pub background_pids: Vec<i32>,
+    #[serde(default)]
+    pub paused_pids: Vec<i32>,
+    #[serde(default)]
+    pub scratchpad: crate::power::scratchpad::ScratchpadState,
     /// Total number of hot-reloads performed
     pub reload_count: u32,
     /// IPC socket path used by this shell instance
@@ -139,6 +155,12 @@ impl ShellState {
             focused_id: 0,
             layout: "tile".to_string(),
             power_mode: "desktop".to_string(),
+            direct_scanout: false,
+            game_candidate: None,
+            game_candidate_since: None,
+            background_pids: Vec::new(),
+            paused_pids: Vec::new(),
+            scratchpad: crate::power::scratchpad::ScratchpadState::new(),
             reload_count: 0,
             socket_path: None,
             wayland_socket: None,
@@ -254,12 +276,13 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
 
     let _backend_mode = unsafe { (*host_ptr).backend_mode };
 
-    let explicit_ipc_path: Option<std::path::PathBuf> = if !unsafe { (*host_ptr).ipc_socket }.is_null() {
-        let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).ipc_socket) };
-        cstr.to_str().ok().map(std::path::PathBuf::from)
-    } else {
-        None
-    };
+    let explicit_ipc_path: Option<std::path::PathBuf> =
+        if !unsafe { (*host_ptr).ipc_socket }.is_null() {
+            let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).ipc_socket) };
+            cstr.to_str().ok().map(std::path::PathBuf::from)
+        } else {
+            None
+        };
     let socket_path = explicit_ipc_path.unwrap_or_else(crate::ipc::server::ipc_socket_path);
 
     let explicit_wl_sock: Option<String> = if !unsafe { (*host_ptr).wayland_socket }.is_null() {
@@ -272,8 +295,6 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
         let count = WL_SOCK_COUNTER.fetch_add(1, Ordering::SeqCst);
         format!("wayland-twm-{}-{}", std::process::id(), count)
     });
-
-
 
     let mut initial_state = ShellState::new();
     initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
@@ -462,7 +483,9 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
     shell_state.reload_count += 1;
     info!(
         "Resumed after hot-reload #{} (prev active_tags={:b}, windows={})",
-        shell_state.reload_count, shell_state.active_tags, shell_state.windows.len()
+        shell_state.reload_count,
+        shell_state.active_tags,
+        shell_state.windows.len()
     );
 
     let socket_path = shell_state
@@ -476,7 +499,10 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
     let state_arc = Arc::new(Mutex::new(shell_state));
     let observer = Arc::new(ObserverHub::new());
 
-    let mut handle = Box::new(ShellHandle::new(Arc::clone(&state_arc), Arc::clone(&observer)));
+    let mut handle = Box::new(ShellHandle::new(
+        Arc::clone(&state_arc),
+        Arc::clone(&observer),
+    ));
 
     // Reattach live WaylandServer if preserved across reload
     if wayland_server_ptr != 0 {
@@ -499,7 +525,10 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
     }
 
     // Notify subscribers
-    let clients_preserved = state_arc.lock().map(|s| s.windows.len() as u32).unwrap_or(0);
+    let clients_preserved = state_arc
+        .lock()
+        .map(|s| s.windows.len() as u32)
+        .unwrap_or(0);
     observer.broadcast(TwmEvent::HotReload {
         status: "success".to_string(),
         duration_ms: 0,

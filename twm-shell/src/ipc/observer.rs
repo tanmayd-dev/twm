@@ -36,6 +36,7 @@ pub enum TwmEvent {
         active: bool,
         reason: String,
         scanout: String,
+        direct_scanout: bool,
     },
     BatteryAlert {
         capacity: u32,
@@ -109,11 +110,9 @@ impl ObserverHub {
     /// Drops events for slow subscribers whose queues are full without removing them.
     pub fn broadcast(&self, event: TwmEvent) {
         let mut senders = self.senders.lock().unwrap();
-        senders.retain(|tx| {
-            match tx.try_send(event.clone()) {
-                Ok(_) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-            }
+        senders.retain(|tx| match tx.try_send(event.clone()) {
+            Ok(_) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
         });
     }
 }

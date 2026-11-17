@@ -60,10 +60,7 @@ pub struct IpcServer {
 
 impl IpcServer {
     /// Start the IPC server on a background thread at default socket path.
-    pub fn start(
-        state: Arc<Mutex<ShellState>>,
-        observer: Arc<ObserverHub>,
-    ) -> Result<Self> {
+    pub fn start(state: Arc<Mutex<ShellState>>, observer: Arc<ObserverHub>) -> Result<Self> {
         Self::start_at(ipc_socket_path(), state, observer)
     }
 
@@ -79,20 +76,24 @@ impl IpcServer {
                 .with_context(|| format!("removing stale socket {}", socket_path.display()))?;
         }
 
-        let listener =
-            UnixListener::bind(&socket_path).with_context(|| {
-                format!("binding IPC socket at {}", socket_path.display())
-            })?;
+        let listener = UnixListener::bind(&socket_path)
+            .with_context(|| format!("binding IPC socket at {}", socket_path.display()))?;
 
         use std::os::unix::fs::MetadataExt;
-        let bound_ino = std::fs::metadata(&socket_path).map(|m| m.ino()).unwrap_or(0);
+        let bound_ino = std::fs::metadata(&socket_path)
+            .map(|m| m.ino())
+            .unwrap_or(0);
 
         // Non-blocking so listener thread can poll stop_flag without hanging
         listener
             .set_nonblocking(true)
             .context("set_nonblocking failed")?;
 
-        info!("IPC server listening at {} (ino={})", socket_path.display(), bound_ino);
+        info!(
+            "IPC server listening at {} (ino={})",
+            socket_path.display(),
+            bound_ino
+        );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_clone = Arc::clone(&stop_flag);
@@ -227,7 +228,10 @@ fn handle_connection(
     observer: Arc<ObserverHub>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let _guard = ConnGuard { conn_id, active_streams };
+    let _guard = ConnGuard {
+        conn_id,
+        active_streams,
+    };
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
 
     let write_stream = match stream.try_clone() {
@@ -246,7 +250,10 @@ fn handle_connection(
         }
         let line = match line {
             Ok(l) => l,
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
+            {
                 // Timeout elapsed, check stop_flag and continue
                 continue;
             }
@@ -271,9 +278,15 @@ fn handle_connection(
 
         // Handle subscribe separately — it blocks until connection drops
         if method == method::SUBSCRIBE {
-            let events_filter: Vec<String> = request.params.get("events")
+            let events_filter: Vec<String> = request
+                .params
+                .get("events")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| s.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
 
             // Subscribe before acknowledging so no events are missed in the transition
@@ -307,10 +320,7 @@ fn handle_connection(
     }
 }
 
-fn write_response<T: serde::Serialize>(
-    writer: &mut impl Write,
-    value: &T,
-) -> Result<()> {
+fn write_response<T: serde::Serialize>(writer: &mut impl Write, value: &T) -> Result<()> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
     writer.write_all(line.as_bytes())?;
@@ -381,9 +391,7 @@ fn dispatch_request(
     let id = req.id.clone();
 
     match req.method.as_str() {
-        method::PING => {
-            Ok(Response::ok(id, json!({"result": "pong"})))
-        }
+        method::PING => Ok(Response::ok(id, json!({"result": "pong"}))),
 
         method::GET_STATE => {
             let s = state.lock().map_err(|_| {
@@ -443,17 +451,15 @@ fn dispatch_request(
                 id,
                 json!({
                     "power_mode": s.power_mode,
-                    "direct_scanout": false,
+                    "direct_scanout": s.direct_scanout,
                 }),
             ))
         }
 
-        method::DISPATCH => {
-            match handle_dispatch(req.params, state, observer) {
-                Ok(val) => Ok(Response::ok(id, val)),
-                Err(err_msg) => Err(ErrorResponse::err(id, -32602, err_msg)),
-            }
-        }
+        method::DISPATCH => match handle_dispatch(req.params, state, observer) {
+            Ok(val) => Ok(Response::ok(id, val)),
+            Err(err_msg) => Err(ErrorResponse::err(id, -32602, err_msg)),
+        },
 
         method::RELOAD => {
             info!("IPC reload request received — sending SIGUSR1 to self.");
@@ -470,13 +476,18 @@ fn dispatch_request(
         }
 
         method::MOCK_BATTERY => {
-            let percent = req.params.get("percent")
+            let percent = req
+                .params
+                .get("percent")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(100) as u32;
-            let state_str = req.params.get("state")
+            let state_str = req
+                .params
+                .get("state")
                 .and_then(|v| v.as_str())
                 .unwrap_or("discharging");
-            let charge_state = state_str.parse::<crate::ui::battery::BatteryChargeState>()
+            let charge_state = state_str
+                .parse::<crate::ui::battery::BatteryChargeState>()
                 .unwrap_or(crate::ui::battery::BatteryChargeState::Discharging);
 
             let perimeter = {
@@ -504,22 +515,111 @@ fn dispatch_request(
         }
 
         method::MOCK_GAME_START => {
-            let app_id = req.params.get("app_id")
+            let app_id = req
+                .params
+                .get("app_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            {
+            let start_timer = {
                 let mut s = state.lock().map_err(|_| {
                     ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
                 })?;
-                s.power_mode = "game".to_string();
+                if !crate::power::is_game_app(&app_id) {
+                    false
+                } else {
+                    s.game_candidate = Some(app_id.clone());
+                    s.game_candidate_since = Some(std::time::Instant::now());
+                    true
+                }
+            };
+            if start_timer {
+                let state = Arc::clone(state);
+                let observer = Arc::clone(observer);
+                let reason = app_id.clone();
+                thread::spawn(move || {
+                    thread::sleep(crate::power::GAME_DEBOUNCE);
+                    let changed = if let Ok(mut s) = state.lock() {
+                        if s.game_candidate.as_deref() == Some(&reason)
+                            && s.game_candidate_since
+                                .map(|t| t.elapsed() >= crate::power::GAME_DEBOUNCE)
+                                .unwrap_or(false)
+                        {
+                            s.power_mode = "game".to_string();
+                            s.direct_scanout = true;
+                            s.paused_pids = crate::power::pause_clients(&s.background_pids.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        observer.broadcast(TwmEvent::GameModeChanged {
+                            active: true,
+                            reason,
+                            scanout: "direct_kms".into(),
+                            direct_scanout: true,
+                        });
+                    }
+                });
             }
-            observer.broadcast(TwmEvent::GameModeChanged {
-                active: true,
-                reason: app_id.clone(),
-                scanout: "direct_kms".to_string(),
-            });
-            Ok(Response::ok(id, json!({"success": true, "app_id": app_id})))
+            Ok(Response::ok(
+                id,
+                json!({"success": start_timer, "app_id": app_id, "debounce_ms": 3000}),
+            ))
+        }
+
+        method::MOCK_GAME_STOP | method::GAMEMODE | method::SCRATCHPAD => {
+            let operation = req
+                .params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            match req.method.as_str() {
+                method::MOCK_GAME_STOP => {
+                    set_game_mode(false, "mock_game_stop", state, observer, id)
+                }
+                method::GAMEMODE if operation == "enable" => {
+                    set_game_mode(true, "manual", state, observer, id)
+                }
+                method::GAMEMODE if operation == "disable" => {
+                    set_game_mode(false, "manual", state, observer, id)
+                }
+                method::GAMEMODE => {
+                    let s = state.lock().map_err(|_| {
+                        ErrorResponse::err(id.clone(), -32603, "state lock poisoned")
+                    })?;
+                    Ok(Response::ok(
+                        id,
+                        json!({"active": s.power_mode == "game", "direct_scanout": s.direct_scanout, "power_mode": s.power_mode}),
+                    ))
+                }
+                method::SCRATCHPAD if operation == "toggle" => {
+                    let mut s = state.lock().map_err(|_| {
+                        ErrorResponse::err(id.clone(), -32603, "state lock poisoned")
+                    })?;
+                    if s.scratchpad.available_memory_kib.is_none() {
+                        s.scratchpad
+                            .prewarm(crate::power::scratchpad::available_memory_kib());
+                    }
+                    let visible = s.scratchpad.toggle();
+                    Ok(Response::ok(
+                        id,
+                        json!({"prewarmed": s.scratchpad.prewarmed, "visible": visible, "app_id": s.scratchpad.app_id}),
+                    ))
+                }
+                _ => {
+                    let s = state.lock().map_err(|_| {
+                        ErrorResponse::err(id.clone(), -32603, "state lock poisoned")
+                    })?;
+                    Ok(Response::ok(
+                        id,
+                        json!({"prewarmed": s.scratchpad.prewarmed, "visible": s.scratchpad.visible, "app_id": s.scratchpad.app_id, "available_memory_kib": s.scratchpad.available_memory_kib}),
+                    ))
+                }
+            }
         }
 
         method::METRICS => {
@@ -612,7 +712,9 @@ fn dispatch_request(
         }
 
         method::SCREENSHOT => {
-            let output_path = req.params.get("output")
+            let output_path = req
+                .params
+                .get("output")
                 .and_then(|v| v.as_str())
                 .unwrap_or("/tmp/twm-screenshot.png");
             let s = state.lock().map_err(|_| {
@@ -637,16 +739,26 @@ fn dispatch_request(
         }
 
         method::INJECT_KEY => {
-            warn!("Input injection stub: method={} params={:?}", req.method, req.params);
-            Ok(Response::ok(id, json!({"success": true, "note": "M1 stub"})))
+            warn!(
+                "Input injection stub: method={} params={:?}",
+                req.method, req.params
+            );
+            Ok(Response::ok(
+                id,
+                json!({"success": true, "note": "M1 stub"}),
+            ))
         }
 
         method::INJECT_GAMEPAD => {
-            let button_or_axis = req.params.get("button_or_axis")
+            let button_or_axis = req
+                .params
+                .get("button_or_axis")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let value = req.params.get("value")
+            let value = req
+                .params
+                .get("value")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
 
@@ -657,34 +769,53 @@ fn dispatch_request(
             crate::input::process_gamepad_event(&mut s, observer, &button_or_axis, value)
                 .map_err(|e| ErrorResponse::err(id.clone(), -32602, e))?;
 
-            Ok(Response::ok(id, json!({
-                "success": true,
-                "gamepad_mode": s.gamepad_mode,
-                "button_or_axis": button_or_axis,
-                "value": value,
-            })))
+            Ok(Response::ok(
+                id,
+                json!({
+                    "success": true,
+                    "gamepad_mode": s.gamepad_mode,
+                    "button_or_axis": button_or_axis,
+                    "value": value,
+                }),
+            ))
         }
 
         method::INJECT_TABLET => {
             let x = req.params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = req.params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let pressure = req.params.get("pressure").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let tilt_x = req.params.get("tilt_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let tilt_y = req.params.get("tilt_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let pressure = req
+                .params
+                .get("pressure")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let tilt_x = req
+                .params
+                .get("tilt_x")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let tilt_y = req
+                .params
+                .get("tilt_y")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
 
             let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
 
-            let mapped_cursor = crate::input::process_tablet_event(&mut s, x, y, pressure, tilt_x, tilt_y);
+            let mapped_cursor =
+                crate::input::process_tablet_event(&mut s, x, y, pressure, tilt_x, tilt_y);
 
-            Ok(Response::ok(id, json!({
-                "success": true,
-                "tablet_confined": s.tablet_confined,
-                "cursor": mapped_cursor,
-                "pressure": pressure,
-                "tilt": [tilt_x, tilt_y],
-            })))
+            Ok(Response::ok(
+                id,
+                json!({
+                    "success": true,
+                    "tablet_confined": s.tablet_confined,
+                    "cursor": mapped_cursor,
+                    "pressure": pressure,
+                    "tilt": [tilt_x, tilt_y],
+                }),
+            ))
         }
 
         method::INJECT_POINTER => {
@@ -702,22 +833,33 @@ fn dispatch_request(
                     s.pending_configures = true;
                 }
             }
-            Ok(Response::ok(id, json!({"success": true, "x": x, "y": y, "click": click})))
+            Ok(Response::ok(
+                id,
+                json!({"success": true, "x": x, "y": y, "click": click}),
+            ))
         }
 
         method::BAR_PUSH_WIDGET => {
-            let id_str = req.params.get("id")
+            let id_str = req
+                .params
+                .get("id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ErrorResponse::err(id.clone(), -32602, "Missing parameter 'id'"))?
                 .to_string();
-            let text = req.params.get("text")
+            let text = req
+                .params
+                .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ErrorResponse::err(id.clone(), -32602, "Missing parameter 'text'"))?
                 .to_string();
-            let icon = req.params.get("icon")
+            let icon = req
+                .params
+                .get("icon")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            let click = req.params.get("click")
+            let click = req
+                .params
+                .get("click")
                 .and_then(|v| v.as_str())
                 .map(String::from);
 
@@ -743,13 +885,15 @@ fn dispatch_request(
         }
 
         method::DOCK => {
-            let op = req.params.get("op")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let op = req.params.get("op").and_then(|v| v.as_str()).unwrap_or("");
             let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
-            let visible_windows_count = s.windows.iter().filter(|w| is_window_visible(w.tag, s.active_tags)).count();
+            let visible_windows_count = s
+                .windows
+                .iter()
+                .filter(|w| is_window_visible(w.tag, s.active_tags))
+                .count();
             match op {
                 "show" => {
                     s.dock.show();
@@ -767,9 +911,7 @@ fn dispatch_request(
         }
 
         method::SPOTLIGHT => {
-            let op = req.params.get("op")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let op = req.params.get("op").and_then(|v| v.as_str()).unwrap_or("");
             let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
@@ -784,29 +926,39 @@ fn dispatch_request(
                 }
                 "toggle" => {
                     s.spotlight.toggle();
-                    Ok(Response::ok(id, json!({"success": true, "visible": s.spotlight.visible})))
+                    Ok(Response::ok(
+                        id,
+                        json!({"success": true, "visible": s.spotlight.visible}),
+                    ))
                 }
                 "query" => {
-                    let text = req.params.get("text")
+                    let text = req
+                        .params
+                        .get("text")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
                     let windows = s.windows.clone();
                     let candidates = s.spotlight.query(&text, &windows);
-                    Ok(Response::ok(id, json!({
-                        "success": true,
-                        "query": text,
-                        "candidates": candidates,
-                    })))
+                    Ok(Response::ok(
+                        id,
+                        json!({
+                            "success": true,
+                            "query": text,
+                            "candidates": candidates,
+                        }),
+                    ))
                 }
-                other => Err(ErrorResponse::err(id, -32602, format!("Unknown spotlight op: {other}"))),
+                other => Err(ErrorResponse::err(
+                    id,
+                    -32602,
+                    format!("Unknown spotlight op: {other}"),
+                )),
             }
         }
 
         method::RADIAL_MENU => {
-            let op = req.params.get("op")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let op = req.params.get("op").and_then(|v| v.as_str()).unwrap_or("");
             let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
@@ -819,46 +971,53 @@ fn dispatch_request(
                         [960, 540]
                     };
                     s.radial_menu.show(center);
-                    Ok(Response::ok(id, json!({
-                        "success": true,
-                        "visible": true,
-                        "center": center,
-                    })))
+                    Ok(Response::ok(
+                        id,
+                        json!({
+                            "success": true,
+                            "visible": true,
+                            "center": center,
+                        }),
+                    ))
                 }
                 "hide" => {
                     s.radial_menu.hide();
                     Ok(Response::ok(id, json!({"success": true, "visible": false})))
                 }
                 "select" => {
-                    let slice = req.params.get("slice")
+                    let slice = req
+                        .params
+                        .get("slice")
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u32)
                         .unwrap_or(0);
                     let res = crate::ui::radial::execute_radial_slice(&mut s, slice, observer)
                         .map_err(|e| ErrorResponse::err(id.clone(), -32602, e))?;
-                    Ok(Response::ok(id, json!({
-                        "success": true,
-                        "selected_slice": slice,
-                        "action": res,
-                    })))
+                    Ok(Response::ok(
+                        id,
+                        json!({
+                            "success": true,
+                            "selected_slice": slice,
+                            "action": res,
+                        }),
+                    ))
                 }
-                _ => {
-                    Ok(Response::ok(id, json!({
+                _ => Ok(Response::ok(
+                    id,
+                    json!({
                         "success": true,
                         "visible": s.radial_menu.visible,
                         "center": s.radial_menu.center,
                         "radius": s.radial_menu.radius,
                         "selected_slice": s.radial_menu.selected_slice,
                         "slices": s.radial_menu.slices,
-                    })))
-                }
+                    }),
+                )),
             }
         }
 
         method::OSK => {
-            let op = req.params.get("op")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let op = req.params.get("op").and_then(|v| v.as_str()).unwrap_or("");
             let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
@@ -873,42 +1032,97 @@ fn dispatch_request(
                 }
                 "toggle" => {
                     s.osk.toggle();
-                    Ok(Response::ok(id, json!({"success": true, "visible": s.osk.visible})))
+                    Ok(Response::ok(
+                        id,
+                        json!({"success": true, "visible": s.osk.visible}),
+                    ))
                 }
                 "navigate" => {
-                    let d_row = req.params.get("d_row").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    let d_col = req.params.get("d_col").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let d_row = req
+                        .params
+                        .get("d_row")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let d_col = req
+                        .params
+                        .get("d_col")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
                     s.osk.navigate(d_row, d_col);
-                    Ok(Response::ok(id, json!({
-                        "success": true,
-                        "selected_key": s.osk.selected_key,
-                        "key": s.osk.current_key(),
-                    })))
+                    Ok(Response::ok(
+                        id,
+                        json!({
+                            "success": true,
+                            "selected_key": s.osk.selected_key,
+                            "key": s.osk.current_key(),
+                        }),
+                    ))
                 }
                 "press" => {
                     let key = crate::ui::osk::press_osk_key(&mut s);
-                    Ok(Response::ok(id, json!({"success": true, "pressed_key": key})))
+                    Ok(Response::ok(
+                        id,
+                        json!({"success": true, "pressed_key": key}),
+                    ))
                 }
-                _ => {
-                    Ok(Response::ok(id, json!({
+                _ => Ok(Response::ok(
+                    id,
+                    json!({
                         "success": true,
                         "visible": s.osk.visible,
                         "geometry": s.osk.geometry,
                         "selected_key": s.osk.selected_key,
                         "key": s.osk.current_key(),
-                    })))
-                }
+                    }),
+                )),
             }
         }
 
-        unknown => {
-            Err(ErrorResponse::err(
-                id,
-                -32601,
-                format!("Method not found: {unknown}"),
-            ))
-        }
+        unknown => Err(ErrorResponse::err(
+            id,
+            -32601,
+            format!("Method not found: {unknown}"),
+        )),
     }
+}
+
+fn set_game_mode(
+    active: bool,
+    reason: &str,
+    state: &Arc<Mutex<ShellState>>,
+    observer: &Arc<ObserverHub>,
+    id: serde_json::Value,
+) -> std::result::Result<Response, ErrorResponse> {
+    let mut s = state
+        .lock()
+        .map_err(|_| ErrorResponse::err(id.clone(), -32603, "state lock poisoned"))?;
+    s.game_candidate = if active {
+        Some(reason.to_owned())
+    } else {
+        None
+    };
+    s.game_candidate_since = None;
+    if active {
+        s.power_mode = "game".into();
+        s.direct_scanout = true;
+        s.paused_pids = crate::power::pause_clients(&s.background_pids.clone());
+    } else {
+        s.power_mode = "desktop".into();
+        s.direct_scanout = false;
+        crate::power::resume_clients(&s.paused_pids);
+        s.paused_pids.clear();
+    }
+    drop(s);
+    observer.broadcast(TwmEvent::GameModeChanged {
+        active,
+        reason: reason.to_owned(),
+        scanout: if active { "direct_kms" } else { "composited" }.into(),
+        direct_scanout: active,
+    });
+    Ok(Response::ok(
+        id,
+        json!({"success": true, "active": active, "direct_scanout": active}),
+    ))
 }
 
 fn handle_dispatch(
@@ -917,7 +1131,9 @@ fn handle_dispatch(
     observer: &Arc<ObserverHub>,
 ) -> std::result::Result<serde_json::Value, String> {
     let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    let mut s = state.lock().map_err(|e| format!("State lock poisoned: {e}"))?;
+    let mut s = state
+        .lock()
+        .map_err(|e| format!("State lock poisoned: {e}"))?;
 
     match action {
         "focus" => {
@@ -940,12 +1156,18 @@ fn handle_dispatch(
 
             match target_str.to_lowercase().as_str() {
                 "next" => {
-                    let curr_idx = visible.iter().position(|&id| id == s.focused_id).unwrap_or(0);
+                    let curr_idx = visible
+                        .iter()
+                        .position(|&id| id == s.focused_id)
+                        .unwrap_or(0);
                     let next_id = visible[(curr_idx + 1) % visible.len()];
                     update_focus(&mut s, observer, Some(next_id));
                 }
                 "prev" => {
-                    let curr_idx = visible.iter().position(|&id| id == s.focused_id).unwrap_or(0);
+                    let curr_idx = visible
+                        .iter()
+                        .position(|&id| id == s.focused_id)
+                        .unwrap_or(0);
                     let prev_id = visible[(curr_idx + visible.len() - 1) % visible.len()];
                     update_focus(&mut s, observer, Some(prev_id));
                 }
@@ -965,7 +1187,13 @@ fn handle_dispatch(
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+                .or_else(|| {
+                    if s.focused_id != 0 {
+                        Some(s.focused_id)
+                    } else {
+                        None
+                    }
+                });
 
             if let Some(id) = target_id {
                 s.pending_closes.push(id);
@@ -980,7 +1208,13 @@ fn handle_dispatch(
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+                .or_else(|| {
+                    if s.focused_id != 0 {
+                        Some(s.focused_id)
+                    } else {
+                        None
+                    }
+                });
 
             if let Some(id) = target_id {
                 if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
@@ -998,7 +1232,13 @@ fn handle_dispatch(
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+                .or_else(|| {
+                    if s.focused_id != 0 {
+                        Some(s.focused_id)
+                    } else {
+                        None
+                    }
+                });
 
             if let Some(id) = target_id {
                 if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
@@ -1016,7 +1256,13 @@ fn handle_dispatch(
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+                .or_else(|| {
+                    if s.focused_id != 0 {
+                        Some(s.focused_id)
+                    } else {
+                        None
+                    }
+                });
 
             if let Some(id) = target_id {
                 if let Some(pos) = s.windows.iter().position(|w| w.id == id) {
@@ -1032,7 +1278,10 @@ fn handle_dispatch(
         }
 
         "set_layout" => {
-            let layout_str = params.get("layout").and_then(|v| v.as_str()).unwrap_or("tile");
+            let layout_str = params
+                .get("layout")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tile");
             let kind: LayoutKind = layout_str.parse()?;
             s.layout = kind.name().to_string();
             recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
@@ -1053,7 +1302,9 @@ fn handle_dispatch(
                     });
                     update_focus(&mut s, observer, None);
                     recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
-                    Ok(json!({"success": true, "active_tags": s.active_tags, "active_tag": tag_num}))
+                    Ok(
+                        json!({"success": true, "active_tags": s.active_tags, "active_tag": tag_num}),
+                    )
                 }
                 "toggle" => {
                     let tag_num = params.get("tag").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
@@ -1076,7 +1327,13 @@ fn handle_dispatch(
                         .get("id")
                         .and_then(|v| v.as_u64())
                         .map(|v| v as u32)
-                        .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+                        .or_else(|| {
+                            if s.focused_id != 0 {
+                                Some(s.focused_id)
+                            } else {
+                                None
+                            }
+                        });
 
                     let tag_num = params.get("tag").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                     let new_tag_mask = tag_to_mask(tag_num);
@@ -1112,7 +1369,13 @@ fn handle_dispatch(
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32)
-                .or_else(|| if s.focused_id != 0 { Some(s.focused_id) } else { None });
+                .or_else(|| {
+                    if s.focused_id != 0 {
+                        Some(s.focused_id)
+                    } else {
+                        None
+                    }
+                });
 
             let geom = params.get("geometry").and_then(|v| v.as_array());
             if let (Some(id), Some(g_arr)) = (target_id, geom) {
