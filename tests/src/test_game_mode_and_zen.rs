@@ -25,8 +25,40 @@ fn game_mode_debounces_and_can_be_disabled() -> Result<()> {
     let active = host.twmctl(&["gamemode", "status"])?;
     assert_eq!(active["active"], true);
     assert_eq!(active["direct_scanout"], true);
+    let metrics = host.twmctl(&["metrics"])?;
+    assert_eq!(metrics["direct_scanout"], true);
     host.twmctl(&["mock", "game-stop"])?;
     assert_eq!(host.twmctl(&["gamemode", "status"])?["active"], false);
+    assert_eq!(host.twmctl(&["metrics"])?["direct_scanout"], false);
+    Ok(())
+}
+
+#[test]
+fn game_mode_wayland_lifecycle_and_background_pids() -> Result<()> {
+    let host = HostProcess::spawn()?;
+    let _background =
+        SyntheticClient::connect_and_map(&host.wayland_sock_path, "terminal", "foot")?;
+    std::thread::sleep(Duration::from_millis(200));
+    let status = host.twmctl(&["gamemode", "status"])?;
+    let bg_pids = status["background_pids"].as_array().cloned().unwrap_or_default();
+    assert!(!bg_pids.is_empty(), "expected background client pid to be tracked");
+
+    let game_client =
+        SyntheticClient::connect_and_map(&host.wayland_sock_path, "game", "PineconeMC")?;
+    assert_eq!(host.twmctl(&["gamemode", "status"])?["active"], false);
+
+    std::thread::sleep(Duration::from_millis(3200));
+    let active = host.twmctl(&["gamemode", "status"])?;
+    assert_eq!(active["active"], true);
+    assert_eq!(active["direct_scanout"], true);
+    assert_eq!(host.twmctl(&["metrics"])?["direct_scanout"], true);
+
+    drop(game_client);
+    std::thread::sleep(Duration::from_millis(500));
+    let deactivated = host.twmctl(&["gamemode", "status"])?;
+    assert_eq!(deactivated["active"], false);
+    assert_eq!(deactivated["direct_scanout"], false);
+    assert_eq!(host.twmctl(&["metrics"])?["direct_scanout"], false);
     Ok(())
 }
 
@@ -44,5 +76,21 @@ fn scratchpad_toggle_and_memory_gate() -> Result<()> {
     } else {
         assert_eq!(toggled["visible"], false);
     }
+    Ok(())
+}
+
+#[test]
+fn shutdown_resumes_paused_pids() -> Result<()> {
+    let host = HostProcess::spawn()?;
+    let _bg = SyntheticClient::connect_and_map(&host.wayland_sock_path, "bg", "foot")?;
+    std::thread::sleep(Duration::from_millis(200));
+    let status = host.twmctl(&["gamemode", "status"])?;
+    let bg_pids = status["background_pids"].as_array().cloned().unwrap_or_default();
+    assert!(!bg_pids.is_empty());
+    host.twmctl(&["gamemode", "enable"])?;
+    let active = host.twmctl(&["gamemode", "status"])?;
+    assert_eq!(active["active"], true);
+    let quit_resp = host.twmctl(&["quit"])?;
+    assert_eq!(quit_resp["success"], true);
     Ok(())
 }

@@ -270,6 +270,7 @@ enum GameModeSubcommand {
     Status,
     Enable,
     Disable,
+    TrackPid { pid: i32 },
 }
 #[derive(Subcommand, Debug)]
 enum ScratchpadSubcommand {
@@ -565,12 +566,15 @@ fn main() -> Result<()> {
         }
 
         Command::Gamemode { action } => {
-            let action = match action {
-                Some(GameModeSubcommand::Enable) => "enable",
-                Some(GameModeSubcommand::Disable) => "disable",
-                _ => "status",
+            let params = match action {
+                Some(GameModeSubcommand::Enable) => json!({"action": "enable"}),
+                Some(GameModeSubcommand::Disable) => json!({"action": "disable"}),
+                Some(GameModeSubcommand::TrackPid { pid }) => {
+                    json!({"action": "track_pid", "pid": pid})
+                }
+                _ => json!({"action": "status"}),
             };
-            pretty_print(&send_request(&sock, "gamemode", json!({"action": action}))?);
+            pretty_print(&send_request(&sock, "gamemode", params)?);
         }
         Command::Scratchpad { action } => {
             let action = match action {

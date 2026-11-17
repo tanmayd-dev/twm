@@ -23,7 +23,7 @@ use smithay::{
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
-            Client, Display, ListeningSocket,
+            Client, Display, ListeningSocket, Resource,
         },
     },
     utils::{Serial, Size, Transform},
@@ -56,9 +56,20 @@ use crate::{ShellState, WindowEntry};
 // Client State
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    pub pid: std::sync::atomic::AtomicI32,
+    pub shell_state: Option<Arc<Mutex<ShellState>>>,
+}
+
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            pid: std::sync::atomic::AtomicI32::new(0),
+            shell_state: None,
+        }
+    }
 }
 
 impl ClientData for ClientState {
@@ -68,6 +79,15 @@ impl ClientData for ClientState {
 
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
         debug!("Wayland client {client_id:?} disconnected: {reason:?}");
+        let pid = self.pid.load(std::sync::atomic::Ordering::Relaxed);
+        if pid > 0 {
+            if let Some(ref state) = self.shell_state {
+                if let Ok(mut s) = state.lock() {
+                    s.background_pids.retain(|&p| p != pid);
+                    s.paused_pids.retain(|&p| p != pid);
+                }
+            }
+        }
     }
 }
 
@@ -132,6 +152,20 @@ impl WaylandState {
 
         info!("Mapped window #{id}: title='{title_str}', app_id='{app_id_str}'");
 
+        let client_pid = wl_surface.client().and_then(|c| {
+            c.get_data::<ClientState>()
+                .map(|cs| cs.pid.load(std::sync::atomic::Ordering::Relaxed))
+        }).filter(|&pid| pid > 0);
+
+        if crate::power::is_game_app(&app_id_str) {
+            if let Some(pid) = client_pid {
+                if let Ok(mut s) = self.shell_state.lock() {
+                    s.background_pids.retain(|&p| p != pid);
+                }
+            }
+            crate::power::start_game_detection(&app_id_str, &self.shell_state, &self.observer);
+        }
+
         self.observer.broadcast(TwmEvent::WindowMapped {
             id,
             title: entry.title,
@@ -186,7 +220,12 @@ impl WaylandState {
             })
             .unwrap_or((None, None));
 
+            let client_pid = surface.client().and_then(|c| {
+                c.get_data::<ClientState>()
+                    .map(|cs| cs.pid.load(std::sync::atomic::Ordering::Relaxed))
+            }).filter(|&pid| pid > 0);
 
+            let mut detected_game = None;
             if let Ok(mut s) = self.shell_state.lock() {
                 if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
                     let mut changed = false;
@@ -198,14 +237,25 @@ impl WaylandState {
                     }
                     if let Some(a) = app_id {
                         if w.app_id != a {
-                            w.app_id = a;
+                            w.app_id = a.clone();
                             changed = true;
+                            if crate::power::is_game_app(&a) {
+                                detected_game = Some(a);
+                            }
                         }
                     }
                     if changed {
                         debug!("Updated window #{id}: title='{}', app_id='{}'", w.title, w.app_id);
                     }
                 }
+                if detected_game.is_some() {
+                    if let Some(pid) = client_pid {
+                        s.background_pids.retain(|&p| p != pid);
+                    }
+                }
+            }
+            if let Some(ref a) = detected_game {
+                crate::power::start_game_detection(a, &self.shell_state, &self.observer);
             }
         }
     }
@@ -213,13 +263,29 @@ impl WaylandState {
     fn unregister_toplevel(&mut self, surface: &WlSurface) {
         if let Some(id) = self.window_map.remove(surface) {
             info!("Unmapped window #{id}");
+            let mut unmapped_game = false;
             if let Ok(mut s) = self.shell_state.lock() {
+                if let Some(w) = s.windows.iter().find(|w| w.id == id) {
+                    if crate::power::is_game_app(&w.app_id) {
+                        unmapped_game = true;
+                    }
+                }
                 s.windows.retain(|w| w.id != id);
                 crate::wm::remove_focus(&mut s.focus_stack, id);
                 if s.focused_id == id {
                     crate::wm::update_focus(&mut s, &self.observer, None);
                 }
                 crate::wm::recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            }
+            if unmapped_game {
+                let remaining_games = if let Ok(s) = self.shell_state.lock() {
+                    s.windows.iter().any(|w| crate::power::is_game_app(&w.app_id))
+                } else {
+                    false
+                };
+                if !remaining_games {
+                    crate::power::stop_game_mode(&self.shell_state, &self.observer, "game_window_closed");
+                }
             }
             self.observer.broadcast(TwmEvent::WindowUnmapped { id });
             self.reconfigure_windows();
@@ -465,9 +531,28 @@ impl WaylandServer {
         if let Some(ref socket) = self.listening_socket {
             while let Ok(Some(stream)) = socket.accept() {
                 debug!("Accepted new Wayland client stream");
-                let client_state = Arc::new(ClientState::default());
-                if let Err(e) = self.display.handle().insert_client(stream, client_state) {
-                    error!("Failed to insert client into Wayland display: {e}");
+                let client_state = Arc::new(ClientState {
+                    compositor_state: CompositorClientState::default(),
+                    pid: std::sync::atomic::AtomicI32::new(0),
+                    shell_state: Some(Arc::clone(&self.state.shell_state)),
+                });
+                match self.display.handle().insert_client(stream, client_state.clone()) {
+                    Ok(client) => {
+                        if let Ok(cred) = client.get_credentials(&self.display.handle()) {
+                            let pid = cred.pid;
+                            client_state.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
+                            if pid > 1 && pid != std::process::id() as i32 {
+                                if let Ok(mut s) = self.state.shell_state.lock() {
+                                    if !s.background_pids.contains(&pid) {
+                                        s.background_pids.push(pid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("Failed to insert client into Wayland display: {e}");
+                    }
                 }
             }
         }
@@ -513,6 +598,12 @@ impl WaylandServer {
 impl Drop for WaylandServer {
     fn drop(&mut self) {
         info!("Dropping WaylandServer (cleaning up {})", self.socket_path.display());
+        if let Ok(mut s) = self.state.shell_state.lock() {
+            if !s.paused_pids.is_empty() {
+                crate::power::resume_clients(&s.paused_pids);
+                s.paused_pids.clear();
+            }
+        }
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }

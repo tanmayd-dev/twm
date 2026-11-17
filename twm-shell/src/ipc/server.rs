@@ -470,6 +470,12 @@ fn dispatch_request(
 
         method::QUIT => {
             info!("IPC quit request received — sending SIGTERM to self.");
+            if let Ok(mut s) = state.lock() {
+                if !s.paused_pids.is_empty() {
+                    crate::power::resume_clients(&s.paused_pids);
+                    s.paused_pids.clear();
+                }
+            }
             let pid = nix::unistd::getpid();
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
             Ok(Response::ok(id, json!({"success": true})))
@@ -521,50 +527,7 @@ fn dispatch_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let start_timer = {
-                let mut s = state.lock().map_err(|_| {
-                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
-                })?;
-                if !crate::power::is_game_app(&app_id) {
-                    false
-                } else {
-                    s.game_candidate = Some(app_id.clone());
-                    s.game_candidate_since = Some(std::time::Instant::now());
-                    true
-                }
-            };
-            if start_timer {
-                let state = Arc::clone(state);
-                let observer = Arc::clone(observer);
-                let reason = app_id.clone();
-                thread::spawn(move || {
-                    thread::sleep(crate::power::GAME_DEBOUNCE);
-                    let changed = if let Ok(mut s) = state.lock() {
-                        if s.game_candidate.as_deref() == Some(&reason)
-                            && s.game_candidate_since
-                                .map(|t| t.elapsed() >= crate::power::GAME_DEBOUNCE)
-                                .unwrap_or(false)
-                        {
-                            s.power_mode = "game".to_string();
-                            s.direct_scanout = true;
-                            s.paused_pids = crate::power::pause_clients(&s.background_pids.clone());
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if changed {
-                        observer.broadcast(TwmEvent::GameModeChanged {
-                            active: true,
-                            reason,
-                            scanout: "direct_kms".into(),
-                            direct_scanout: true,
-                        });
-                    }
-                });
-            }
+            let start_timer = crate::power::start_game_detection(&app_id, state, observer);
             Ok(Response::ok(
                 id,
                 json!({"success": start_timer, "app_id": app_id, "debounce_ms": 3000}),
@@ -587,13 +550,40 @@ fn dispatch_request(
                 method::GAMEMODE if operation == "disable" => {
                     set_game_mode(false, "manual", state, observer, id)
                 }
+                method::GAMEMODE if operation == "track-pid" || operation == "track_pid" => {
+                    let pid = req
+                        .params
+                        .get("pid")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                        .unwrap_or(0);
+                    let mut s = state.lock().map_err(|_| {
+                        ErrorResponse::err(id.clone(), -32603, "state lock poisoned")
+                    })?;
+                    if pid > 1
+                        && pid != std::process::id() as i32
+                        && !s.background_pids.contains(&pid)
+                    {
+                        s.background_pids.push(pid);
+                    }
+                    Ok(Response::ok(
+                        id,
+                        json!({"success": true, "background_pids": s.background_pids}),
+                    ))
+                }
                 method::GAMEMODE => {
                     let s = state.lock().map_err(|_| {
                         ErrorResponse::err(id.clone(), -32603, "state lock poisoned")
                     })?;
                     Ok(Response::ok(
                         id,
-                        json!({"active": s.power_mode == "game", "direct_scanout": s.direct_scanout, "power_mode": s.power_mode}),
+                        json!({
+                            "active": s.power_mode == "game",
+                            "direct_scanout": s.direct_scanout,
+                            "power_mode": s.power_mode,
+                            "background_pids": s.background_pids,
+                            "paused_pids": s.paused_pids,
+                        }),
                     ))
                 }
                 method::SCRATCHPAD if operation == "toggle" => {
@@ -630,7 +620,7 @@ fn dispatch_request(
                 id,
                 json!({
                     "render_latency_us": {"min": 0, "avg": 0, "p99": 0},
-                    "direct_scanout": false,
+                    "direct_scanout": s.direct_scanout,
                     "frame_drops": 0,
                     "tablet": {
                         "confined": s.tablet_confined,
