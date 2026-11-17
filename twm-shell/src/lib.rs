@@ -316,6 +316,23 @@ pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut Han
     handoff
 }
 
+/// Cancel a handoff and restore the normal shutdown state.
+///
+/// Called by twm-host if loading the replacement library fails during hot-reload.
+///
+/// # Safety
+/// `handle` must be a valid non-null pointer returned by `twm_shell_init` or
+/// `twm_shell_resume`.
+#[no_mangle]
+pub unsafe extern "C" fn twm_shell_cancel_handoff(handle: *mut ShellHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let handle_ref = unsafe { &mut *handle };
+    handle_ref.reloading = false;
+    info!("Handoff cancelled; restored normal shutdown state on shell handle.");
+}
+
 /// Deserialise handoff state and return a live handle.
 ///
 /// Consumes `state` — frees the C-allocated HandoffState and its buffer.

@@ -108,6 +108,7 @@ type FnHandoff = unsafe extern "C" fn(handle: *mut ShellHandle) -> *mut HandoffS
 type FnResume = unsafe extern "C" fn(state: *mut HandoffState) -> *mut ShellHandle;
 type FnDrop = unsafe extern "C" fn(handle: *mut ShellHandle);
 type FnDropHandoff = unsafe extern "C" fn(state: *mut HandoffState);
+type FnCancelHandoff = unsafe extern "C" fn(handle: *mut ShellHandle);
 
 // ---------------------------------------------------------------------------
 // Shell library wrapper
@@ -122,6 +123,7 @@ struct ShellLib {
     resume: FnResume,
     drop_shell: FnDrop,
     drop_handoff: FnDropHandoff,
+    cancel_handoff: FnCancelHandoff,
 }
 
 impl ShellLib {
@@ -163,6 +165,10 @@ impl ShellLib {
             *lib.get::<FnDropHandoff>(b"twm_shell_drop_handoff\0")
                 .context("symbol twm_shell_drop_handoff not found")?
         };
+        let cancel_handoff: FnCancelHandoff = unsafe {
+            *lib.get::<FnCancelHandoff>(b"twm_shell_cancel_handoff\0")
+                .context("symbol twm_shell_cancel_handoff not found")?
+        };
 
         Ok(ShellLib {
             _lib: lib,
@@ -172,6 +178,7 @@ impl ShellLib {
             resume,
             drop_shell,
             drop_handoff,
+            cancel_handoff,
         })
     }
 }
@@ -205,9 +212,39 @@ impl Supervisor {
         });
         let stage_dir = {
             let dir = PathBuf::from(format!("/tmp/twm-stage-{}", unsafe { libc::getuid() }));
-            let _ = std::fs::create_dir_all(&dir);
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        .with_context(|| format!("failed to set permissions on {}", dir.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&dir)
+                        .with_context(|| format!("failed to inspect staging directory {}", dir.display()))?;
+                    if !meta.file_type().is_dir() {
+                        return Err(anyhow!(
+                            "staging path exists and is not a directory: {}",
+                            dir.display()
+                        ));
+                    }
+                    if meta.uid() != unsafe { libc::getuid() } {
+                        return Err(anyhow!(
+                            "staging directory {} is not owned by current user",
+                            dir.display()
+                        ));
+                    }
+                    if (meta.permissions().mode() & 0o077) != 0 {
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                            .with_context(|| {
+                                format!(
+                                    "failed to secure staging directory permissions on {}",
+                                    dir.display()
+                                )
+                            })?;
+                    }
+                }
+                Err(e) => return Err(anyhow!("failed to create staging directory {}: {e}", dir.display())),
+            }
             dir
         };
         let wayland_sock = if let Some(ref s) = socket {
@@ -382,8 +419,9 @@ impl Supervisor {
             Ok(l) => l,
             Err(e) => {
                 error!("Failed to load new shell library: {e}; keeping old shell.");
-                // Drop handoff via old lib then return old handle + old lib (preserving state)
+                // S2: Drop handoff and restore old handle's normal shutdown state
                 unsafe { (old_lib.drop_handoff)(handoff) };
+                unsafe { (old_lib.cancel_handoff)(old_handle) };
                 return Ok((old_lib, old_handle));
             }
         };
