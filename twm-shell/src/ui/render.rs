@@ -73,6 +73,25 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         draw_border(&mut buffer, (width, height), [0, 0, width as i32, height as i32], thickness, red);
     }
 
+    // 7. Radial Pie Menu
+    if state.radial_menu.visible {
+        let [cx, cy] = state.radial_menu.center;
+        let r = state.radial_menu.radius as i32;
+        let rx = cx - r;
+        let ry = cy - r;
+        let rw = r * 2;
+        let rh = r * 2;
+        fill_rect(&mut buffer, (width, height), [rx, ry, rw, rh], [0x18, 0x18, 0x25, 0xe0]);
+        draw_border(&mut buffer, (width, height), [rx, ry, rw, rh], 3, [0x89, 0xb4, 0xfa, 0xff]);
+    }
+
+    // 8. Virtual On-Screen Keyboard
+    if state.osk.visible {
+        let [ox, oy, ow, oh] = state.osk.geometry;
+        fill_rect(&mut buffer, (width, height), [ox, oy, ow, oh], [0x1e, 0x1e, 0x2e, 0xf0]);
+        draw_border(&mut buffer, (width, height), [ox, oy, ow, oh], 2, [0xf5, 0xc2, 0xe7, 0xff]);
+    }
+
     buffer
 }
 

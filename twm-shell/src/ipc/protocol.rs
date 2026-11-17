@@ -98,6 +98,7 @@ pub mod method {
     pub const SPOTLIGHT: &str = "spotlight";
     pub const DOCK: &str = "dock";
     pub const RADIAL_MENU: &str = "radial_menu";
+    pub const OSK: &str = "osk";
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +115,8 @@ pub enum DispatchAction {
     SetMaster { id: Option<u32> },
     SetLayout { layout: LayoutKind },
     Tag(TagAction),
+    ToggleTabletConfinement,
+    SetGeometry { id: Option<u32>, geometry: [i32; 4] },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -163,6 +166,16 @@ pub enum RadialMenuAction {
     Show,
     Hide,
     Select { slice: u32 },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OskAction {
+    Show,
+    Hide,
+    Toggle,
+    Navigate { d_row: i32, d_col: i32 },
+    Press,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

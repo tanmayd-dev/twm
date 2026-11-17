@@ -245,6 +245,17 @@ impl Supervisor {
                 }
                 Err(e) => return Err(anyhow!("failed to create staging directory {}: {e}", dir.display())),
             }
+            // Clean up stale files from previous dead processes to prevent disk quota exhaustion
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
+                        if n.starts_with("libtwm_shell_") && n.ends_with(".so") {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+            }
             dir
         };
         let wayland_sock = if let Some(ref s) = socket {

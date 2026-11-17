@@ -1,0 +1,11 @@
+//! Input Subsystem (`twm-shell/src/input`)
+//!
+//! Includes:
+//! - `gamepad`: PS3 Controller / Gamepad WM navigation mode & analog mouse/scroll emulation
+//! - `tablet`: Wacom tablet-v2 high-precision events & surface confinement
+
+pub mod gamepad;
+pub mod tablet;
+
+pub use gamepad::{process_gamepad_event, GamepadState};
+pub use tablet::{process_tablet_event, TabletState};

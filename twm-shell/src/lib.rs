@@ -14,6 +14,7 @@
 //! - `twm_shell_drop_handoff` — free a HandoffState that was not consumed
 
 pub mod config;
+pub mod input;
 pub mod ipc;
 pub mod ui;
 pub mod wayland;
@@ -84,6 +85,24 @@ pub struct ShellState {
     /// Battery & perimeter alert state
     #[serde(default)]
     pub battery: crate::ui::battery::BatteryState,
+    /// Gamepad navigation mode ("app" vs "wm")
+    #[serde(default = "default_gamepad_mode")]
+    pub gamepad_mode: String,
+    /// Wacom tablet surface confinement state
+    #[serde(default)]
+    pub tablet_confined: bool,
+    /// Radial pie menu overlay state
+    #[serde(default)]
+    pub radial_menu: crate::ui::radial::RadialMenuState,
+    /// Virtual on-screen keyboard overlay state
+    #[serde(default)]
+    pub osk: crate::ui::osk::OskState,
+    /// Gamepad state
+    #[serde(default)]
+    pub gamepad: crate::input::gamepad::GamepadState,
+    /// Tablet state
+    #[serde(default)]
+    pub tablet: crate::input::tablet::TabletState,
     /// Window IDs queued for close requests by IPC/WM
     #[serde(skip)]
     pub pending_closes: Vec<u32>,
@@ -108,6 +127,10 @@ fn default_nmaster() -> u32 {
     crate::config::MASTER_COUNT
 }
 
+fn default_gamepad_mode() -> String {
+    "app".to_string()
+}
+
 impl ShellState {
     pub fn new() -> Self {
         ShellState {
@@ -129,6 +152,12 @@ impl ShellState {
             dock: crate::ui::dock::DockState::new(1920, 1080),
             spotlight: crate::ui::spotlight::SpotlightState::new(1920, 1080),
             battery: crate::ui::battery::BatteryState::new(),
+            gamepad_mode: default_gamepad_mode(),
+            tablet_confined: false,
+            radial_menu: crate::ui::radial::RadialMenuState::new(),
+            osk: crate::ui::osk::OskState::new(1920, 1080),
+            gamepad: crate::input::gamepad::GamepadState::new(),
+            tablet: crate::input::tablet::TabletState::new(),
             pending_closes: Vec::new(),
             pending_configures: false,
         }

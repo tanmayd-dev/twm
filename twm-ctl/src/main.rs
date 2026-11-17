@@ -57,7 +57,12 @@ enum Command {
     /// Radial menu control
     RadialMenu {
         #[command(subcommand)]
-        action: RadialMenuSubcommand,
+        action: Option<RadialMenuSubcommand>,
+    },
+    /// On-screen keyboard control
+    Osk {
+        #[command(subcommand)]
+        action: Option<OskSubcommand>,
     },
     /// Trigger a zero-downtime hot reload
     Reload,
@@ -138,6 +143,15 @@ enum DispatchSubcommand {
         #[command(subcommand)]
         op: TagSubcommand,
     },
+    /// Toggle tablet surface confinement to focused window
+    ToggleTabletConfinement,
+    /// Set window geometry [x, y, w, h]
+    SetGeometry {
+        #[arg(long)]
+        id: Option<u32>,
+        #[arg(num_args = 4)]
+        geometry: Vec<i32>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -177,6 +191,15 @@ enum RadialMenuSubcommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum OskSubcommand {
+    Show,
+    Hide,
+    Toggle,
+    Navigate { d_row: i32, d_col: i32 },
+    Press,
+}
+
+#[derive(Subcommand, Debug)]
 enum InjectSubcommand {
     /// Inject a keyboard event
     Key {
@@ -195,14 +218,20 @@ enum InjectSubcommand {
     /// Inject gamepad input
     Gamepad {
         button_or_axis: String,
+        #[arg(allow_hyphen_values = true)]
         value: f64,
     },
     /// Inject tablet stylus input
     Tablet {
+        #[arg(allow_hyphen_values = true)]
         x: f64,
+        #[arg(allow_hyphen_values = true)]
         y: f64,
+        #[arg(allow_hyphen_values = true)]
         pressure: f64,
+        #[arg(allow_hyphen_values = true)]
         tilt_x: f64,
+        #[arg(allow_hyphen_values = true)]
         tilt_y: f64,
     },
 }
@@ -380,6 +409,12 @@ fn main() -> Result<()> {
                         json!({"action": "tag", "op": "move_window", "id": id, "tag": tag})
                     }
                 },
+                DispatchSubcommand::ToggleTabletConfinement => {
+                    json!({"action": "toggle_tablet_confinement"})
+                }
+                DispatchSubcommand::SetGeometry { id, geometry } => {
+                    json!({"action": "set_geometry", "id": id, "geometry": geometry})
+                }
             };
             let resp = send_request(&sock, "dispatch", params)?;
             pretty_print(&resp);
@@ -410,13 +445,30 @@ fn main() -> Result<()> {
         // ---- Radial menu ----
         Command::RadialMenu { action } => {
             let params = match action {
-                RadialMenuSubcommand::Show => json!({"op": "show"}),
-                RadialMenuSubcommand::Hide => json!({"op": "hide"}),
-                RadialMenuSubcommand::Select { slice } => {
+                Some(RadialMenuSubcommand::Show) => json!({"op": "show"}),
+                Some(RadialMenuSubcommand::Hide) => json!({"op": "hide"}),
+                Some(RadialMenuSubcommand::Select { slice }) => {
                     json!({"op": "select", "slice": slice})
                 }
+                None => json!({"op": "status"}),
             };
             let resp = send_request(&sock, "radial_menu", params)?;
+            pretty_print(&resp);
+        }
+
+        // ---- On-screen keyboard ----
+        Command::Osk { action } => {
+            let params = match action {
+                Some(OskSubcommand::Show) => json!({"op": "show"}),
+                Some(OskSubcommand::Hide) => json!({"op": "hide"}),
+                Some(OskSubcommand::Toggle) => json!({"op": "toggle"}),
+                Some(OskSubcommand::Navigate { d_row, d_col }) => {
+                    json!({"op": "navigate", "d_row": d_row, "d_col": d_col})
+                }
+                Some(OskSubcommand::Press) => json!({"op": "press"}),
+                None => json!({"op": "status"}),
+            };
+            let resp = send_request(&sock, "osk", params)?;
             pretty_print(&resp);
         }
 
