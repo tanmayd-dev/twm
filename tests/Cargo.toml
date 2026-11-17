@@ -8,6 +8,11 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 twm-shell = { path = "../twm-shell" }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+tempfile = { workspace = true }
+nix = { workspace = true }
+
 
 [[test]]
 name = "test_ipc"
@@ -16,3 +21,8 @@ path = "src/test_ipc.rs"
 [[test]]
 name = "test_reload"
 path = "src/test_reload.rs"
+
+[[test]]
+name = "test_headless_clients"
+path = "src/test_headless_clients.rs"
+

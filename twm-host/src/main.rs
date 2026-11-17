@@ -39,6 +39,14 @@ struct Args {
     #[arg(long, default_value_t = false)]
     winit: bool,
 
+    /// Wayland socket name (e.g. wayland-1 or custom test socket name)
+    #[arg(long, short = 's')]
+    socket: Option<String>,
+
+    /// IPC socket path (overrides $XDG_RUNTIME_DIR/twm-ipc.sock)
+    #[arg(long)]
+    ipc_socket: Option<PathBuf>,
+
     /// Path to libtwm_shell.so (overrides $TWM_SHELL_LIB)
     #[arg(long)]
     shell_lib: Option<PathBuf>,
@@ -120,9 +128,15 @@ impl ShellLib {
     fn load(path: &PathBuf) -> Result<Self> {
         info!("Loading shell library: {}", path.display());
         // SAFETY: We control the library and its ABI.
+        // We open with RTLD_NODELETE so that existing callbacks and heap allocations
+        // in previous generations remain safe while reloading.
         let lib = unsafe {
-            Library::new(path)
-                .with_context(|| format!("Failed to open {}", path.display()))?
+            libloading::os::unix::Library::open(
+                Some(path),
+                libc::RTLD_LAZY | libc::RTLD_NODELETE,
+            )
+            .map(libloading::Library::from)
+            .with_context(|| format!("Failed to open {}", path.display()))?
         };
         // SAFETY: symbols are looked up by exact name and cast to matching fn types.
         let init: FnInit = unsafe {
@@ -176,7 +190,12 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(lib_path: PathBuf, backend_mode: u32) -> Result<Self> {
+    fn new(
+        lib_path: PathBuf,
+        backend_mode: u32,
+        socket: Option<String>,
+        ipc_socket: Option<PathBuf>,
+    ) -> Result<Self> {
         let xdg = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {
             let fallback = format!("/tmp/twm-{}", unsafe { libc::getuid() });
             let _ = std::fs::create_dir_all(&fallback);
@@ -185,9 +204,28 @@ impl Supervisor {
             fallback
         });
         let stage_dir = PathBuf::from(&xdg);
-        let wayland_sock = format!("{}/wayland-twm-host", xdg);
-        let ipc_sock = env::var("TWM_IPC_SOCKET")
-            .unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg));
+        let wayland_sock = if let Some(ref s) = socket {
+            if s.contains('/') {
+                s.clone()
+            } else {
+                format!("{}/{}", xdg, s)
+            }
+        } else {
+            env::var("WAYLAND_DISPLAY")
+                .map(|s| if s.contains('/') { s } else { format!("{}/{}", xdg, s) })
+                .unwrap_or_else(|_| format!("{}/wayland-1", xdg))
+        };
+        let ipc_sock = if let Some(ref p) = ipc_socket {
+            p.to_string_lossy().to_string()
+        } else {
+            env::var("TWM_IPC_SOCKET").unwrap_or_else(|_| format!("{}/twm-ipc.sock", xdg))
+        };
+
+        // Export WAYLAND_DISPLAY and TWM_IPC_SOCKET so child processes can connect
+        if let Some(sock_name) = std::path::Path::new(&wayland_sock).file_name().and_then(|f| f.to_str()) {
+            env::set_var("WAYLAND_DISPLAY", sock_name);
+        }
+        env::set_var("TWM_IPC_SOCKET", &ipc_sock);
 
         let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
             .context("wayland socket path contains null byte")?;
@@ -234,7 +272,7 @@ impl Supervisor {
     }
 
     /// Run the main event loop.
-    fn run(&mut self) -> Result<()> {
+    fn run(&mut self, mut backend: backend::BackendHandle) -> Result<()> {
         // Keep socket pointer stable
         self.host_state.wayland_socket = self.wayland_socket_cstr.as_ptr();
         self.host_state.ipc_socket = self.ipc_socket_cstr.as_ptr();
@@ -281,6 +319,9 @@ impl Supervisor {
                     }
                 }
             }
+
+            // Drive backend frame
+            backend.tick();
 
             // Tick the shell
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
@@ -408,10 +449,15 @@ fn main() -> Result<()> {
 
     info!("Shell library path: {}", lib_path.display());
 
-    // Initialise backend (stubbed in M1)
-    backend::init(backend_mode).context("backend init failed")?;
+    // Initialise backend
+    let backend = backend::init(backend_mode).context("backend init failed")?;
 
     // Run supervisor loop
-    let mut supervisor = Supervisor::new(lib_path, backend_mode as u32)?;
-    supervisor.run()
+    let mut supervisor = Supervisor::new(
+        lib_path,
+        backend_mode as u32,
+        args.socket,
+        args.ipc_socket,
+    )?;
+    supervisor.run(backend)
 }
