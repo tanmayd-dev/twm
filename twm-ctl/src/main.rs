@@ -146,8 +146,11 @@ enum TagSubcommand {
     View { tag: u32 },
     /// Toggle multi-tag view
     Toggle { tag: u32 },
-    /// Move a window to a tag
-    MoveWindow { id: Option<u32>, tag: u32 },
+    /// Move a window to a tag (e.g. `move-window 2` or `move-window <id> 2`)
+    MoveWindow {
+        #[arg(num_args = 1..=2)]
+        args: Vec<u32>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -368,7 +371,12 @@ fn main() -> Result<()> {
                     TagSubcommand::Toggle { tag } => {
                         json!({"action": "tag", "op": "toggle", "tag": tag})
                     }
-                    TagSubcommand::MoveWindow { id, tag } => {
+                    TagSubcommand::MoveWindow { args } => {
+                        let (id, tag) = match args.as_slice() {
+                            [t] => (None, *t),
+                            [i, t] => (Some(*i), *t),
+                            _ => (None, 1),
+                        };
                         json!({"action": "tag", "op": "move_window", "id": id, "tag": tag})
                     }
                 },

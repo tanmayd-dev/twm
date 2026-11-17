@@ -3,7 +3,7 @@ name = "twm-tests"
 version = "0.1.0"
 edition = "2021"
 
-[dev-dependencies]
+[dependencies]
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -12,7 +12,6 @@ wayland-client = { workspace = true }
 wayland-protocols = { workspace = true }
 tempfile = { workspace = true }
 nix = { workspace = true }
-
 
 [[test]]
 name = "test_ipc"
@@ -25,4 +24,8 @@ path = "src/test_reload.rs"
 [[test]]
 name = "test_headless_clients"
 path = "src/test_headless_clients.rs"
+
+[[test]]
+name = "test_layout"
+path = "src/test_layout.rs"
 
