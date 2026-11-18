@@ -15,8 +15,8 @@ use log::{debug, error, info};
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
-            PointerMotionEvent,
+            AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         libinput::LibinputInputBackend,
         renderer::{
@@ -30,7 +30,7 @@ use smithay::{
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
         keyboard::{keysyms, FilterResult},
-        pointer::{ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -153,19 +153,21 @@ impl WaylandState {
                         );
                     }
                     if let Err(error) = device.config_tap_set_drag_enabled(true) {
-                        log::debug!(
+                        log::warn!(
                             "Could not enable tap-and-drag for {}: {error:?}",
                             device.name()
                         );
+                    } else {
+                        info!("Enabled tap-and-drag for {}", device.name());
                     }
                     if let Err(error) = device.config_tap_set_drag_lock_enabled(true) {
-                        log::debug!(
+                        log::warn!(
                             "Could not enable tap drag lock for {}: {error:?}",
                             device.name()
                         );
                     }
                     if let Err(error) = device.config_tap_set_enabled(true) {
-                        log::debug!(
+                        log::warn!(
                             "Could not enable tap-to-click for {}: {error:?}",
                             device.name()
                         );
@@ -192,10 +194,22 @@ impl WaylandState {
                 self.route_pointer(event.time() as u32);
             }
             InputEvent::PointerButton { event } => {
-                if event.state() == smithay::backend::input::ButtonState::Pressed
-                    && self.handle_ui_click(self.pointer_location.x, self.pointer_location.y)
-                {
-                    return;
+                if event.state() == smithay::backend::input::ButtonState::Pressed {
+                    // Tap-to-click may generate a button event without a new
+                    // motion event. Refresh the Wayland pointer focus first so
+                    // the click reaches the surface under the current cursor.
+                    self.route_pointer(event.time() as u32);
+                    let target = surface_under_pointer(self, self.pointer_location)
+                        .and_then(|(surface, _)| self.window_map.get(&surface).copied());
+                    let handled =
+                        self.handle_ui_click(self.pointer_location.x, self.pointer_location.y);
+                    info!(
+                        "Pointer press at ({:.1}, {:.1}) target_window={target:?} ui_handled={handled}",
+                        self.pointer_location.x, self.pointer_location.y
+                    );
+                    if handled {
+                        return;
+                    }
                 }
                 if let Some(pointer) = self.seat.get_pointer() {
                     pointer.button(
@@ -209,6 +223,9 @@ impl WaylandState {
                     );
                     pointer.frame(self);
                 }
+            }
+            InputEvent::PointerAxis { event } => {
+                forward_pointer_axis::<LibinputInputBackend>(self, event);
             }
             _ => {}
         }
@@ -1058,9 +1075,13 @@ impl WaylandServer {
                     state.route_pointer(event.time() as u32);
                 }
                 WinitEvent::Input(InputEvent::PointerButton { event }) => {
-                    let handled = event.state() == smithay::backend::input::ButtonState::Pressed
-                        && state
-                            .handle_ui_click(state.pointer_location.x, state.pointer_location.y);
+                    let handled = if event.state() == smithay::backend::input::ButtonState::Pressed
+                    {
+                        state.route_pointer(event.time() as u32);
+                        state.handle_ui_click(state.pointer_location.x, state.pointer_location.y)
+                    } else {
+                        false
+                    };
                     if !handled {
                         if let Some(pointer) = state.seat.get_pointer() {
                             pointer.button(
@@ -1074,6 +1095,29 @@ impl WaylandServer {
                             );
                             pointer.frame(state);
                         }
+                    }
+                }
+                WinitEvent::Input(InputEvent::PointerAxis { event }) => {
+                    let time = event.time_msec();
+                    state.route_pointer(time);
+                    let source = event.source();
+                    let mut frame = AxisFrame::new(time).source(source);
+                    for axis in [Axis::Horizontal, Axis::Vertical] {
+                        if let Some(amount) = event.amount(axis) {
+                            frame = frame.relative_direction(axis, event.relative_direction(axis));
+                            if source == AxisSource::Finger && amount == 0.0 {
+                                frame = frame.stop(axis);
+                            } else {
+                                frame = frame.value(axis, amount);
+                            }
+                        }
+                        if let Some(v120) = event.amount_v120(axis) {
+                            frame = frame.v120(axis, v120.round() as i32);
+                        }
+                    }
+                    if let Some(pointer) = state.seat.get_pointer() {
+                        pointer.axis(state, frame);
+                        pointer.frame(state);
                     }
                 }
                 _ => {}
@@ -1534,6 +1578,33 @@ fn surface_under_pointer(
                 .into(),
         ))
     })
+}
+
+fn forward_pointer_axis<B: InputBackend>(state: &mut WaylandState, event: B::PointerAxisEvent)
+where
+    B::PointerAxisEvent: PointerAxisEvent<B>,
+{
+    let time = event.time_msec();
+    state.route_pointer(time);
+    let source = event.source();
+    let mut frame = AxisFrame::new(time).source(source);
+    for axis in [Axis::Horizontal, Axis::Vertical] {
+        if let Some(amount) = event.amount(axis) {
+            frame = frame.relative_direction(axis, event.relative_direction(axis));
+            if source == AxisSource::Finger && amount == 0.0 {
+                frame = frame.stop(axis);
+            } else {
+                frame = frame.value(axis, amount);
+            }
+        }
+        if let Some(v120) = event.amount_v120(axis) {
+            frame = frame.v120(axis, v120.round() as i32);
+        }
+    }
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.axis(state, frame);
+        pointer.frame(state);
+    }
 }
 
 fn surface_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
