@@ -223,6 +223,7 @@ pub struct ShellHandle {
     pub ipc_server: Option<IpcServer>,
     pub wayland_server: Option<*mut WaylandServer>,
     pub reloading: bool,
+    pub request_quit: Option<extern "C" fn()>,
 }
 
 impl ShellHandle {
@@ -233,6 +234,7 @@ impl ShellHandle {
             ipc_server: None,
             wayland_server: None,
             reloading: false,
+            request_quit: None,
         }
     }
 }
@@ -260,6 +262,7 @@ pub struct HandoffState {
     pub data: *mut libc::c_char,
     /// Length of UTF-8 JSON bytes (excluding null terminator)
     pub len: usize,
+    pub request_quit: Option<extern "C" fn()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +274,7 @@ pub struct HostState {
     pub backend_mode: u32,
     pub wayland_socket: *const std::os::raw::c_char,
     pub ipc_socket: *const std::os::raw::c_char,
+    pub request_quit: Option<extern "C" fn()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +328,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
     let observer = Arc::new(ObserverHub::new());
 
     let mut handle = Box::new(ShellHandle::new(Arc::clone(&state), Arc::clone(&observer)));
+    handle.request_quit = unsafe { (*host_ptr).request_quit };
 
     // Start IPC server at resolved socket path
     match IpcServer::start_at(socket_path, Arc::clone(&state), Arc::clone(&observer)) {
@@ -337,7 +342,12 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
     }
 
     // Initialize WaylandServer
-    match WaylandServer::new(&wl_sock_name, Arc::clone(&state), Arc::clone(&observer)) {
+    match WaylandServer::new(
+        &wl_sock_name,
+        Arc::clone(&state),
+        Arc::clone(&observer),
+        _backend_mode == 2,
+    ) {
         Ok(srv) => {
             let srv_ptr = Box::into_raw(Box::new(srv));
             handle.wayland_server = Some(srv_ptr);
@@ -348,6 +358,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
         }
         Err(e) => {
             error!("Failed to initialize Wayland compositor: {e}");
+            return std::ptr::null_mut();
         }
     }
 
@@ -375,7 +386,12 @@ pub unsafe extern "C" fn twm_shell_tick(handle: *mut ShellHandle) {
     if let Some(srv_ptr) = handle_ref.wayland_server {
         if !srv_ptr.is_null() {
             let srv = unsafe { &mut *srv_ptr };
-            let _ = srv.dispatch();
+            if let Err(e) = srv.dispatch() {
+                error!("Wayland server stopped: {e}");
+                if let Some(request_quit) = handle_ref.request_quit {
+                    request_quit();
+                }
+            }
         }
     }
 }
@@ -436,6 +452,7 @@ pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut Han
     unsafe {
         (*handoff).data = ptr as *mut libc::c_char;
         (*handoff).len = len;
+        (*handoff).request_quit = handle_ref.request_quit;
     }
     handoff
 }
@@ -473,11 +490,11 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         return std::ptr::null_mut();
     }
 
-    let (json_str, data_ptr) = unsafe {
+    let (json_str, data_ptr, request_quit) = unsafe {
         let handoff = &*state;
         let slice = std::slice::from_raw_parts(handoff.data as *const u8, handoff.len);
         let s = std::str::from_utf8(slice).map(String::from);
-        (s, handoff.data)
+        (s, handoff.data, handoff.request_quit)
     };
 
     unsafe {
@@ -523,6 +540,7 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         Arc::clone(&state_arc),
         Arc::clone(&observer),
     ));
+    handle.request_quit = request_quit;
 
     // Reattach live WaylandServer if preserved across reload
     if wayland_server_ptr != 0 {

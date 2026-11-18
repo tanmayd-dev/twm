@@ -11,7 +11,7 @@ The project is structured as a Cargo workspace with separation between the stati
 ```
 twm/
 ├── twm-host/       # Static Host Supervisor (~800 LOC)
-│                   # Manages Wayland display socket, DRM/headless backend,
+│                   # Manages Wayland display socket, nested/headless backend,
 │                   # and dynamically loads libtwm_shell.so via libloading.
 ├── twm-shell/      # Hot-Reloadable Compositor Shell (cdylib + rlib)
 │                   # Implements WM logic, tiling, internal UI, and UNIX domain socket IPC.
@@ -38,6 +38,17 @@ twm/
 cargo build --workspace
 ```
 
+### Install a user session launcher
+```bash
+./scripts/install.sh
+```
+
+This builds the release binaries and shell library, installs them under
+`~/.local`, and installs `~/.local/bin/starttwm`. Set `PREFIX` to install to a
+different prefix. `starttwm` runs the nested backend by default and starts
+`foot` when it is installed. Pass `--headless` or `--winit` to choose a backend,
+or `--startup 'command'` to replace the default terminal command.
+
 ### Run Integration Tests
 ```bash
 cargo test --workspace
@@ -49,6 +60,12 @@ cargo test --workspace
 ```bash
 cargo run -p twm-host -- --headless --shell-lib ./target/debug/libtwm_shell.so
 ```
+
+The nested Winit backend creates a Wayland server, presents client surface
+buffers, and forwards keyboard and pointer events. It runs in a window inside
+an existing Wayland or X11 desktop. Direct DRM/KMS remains a scaffold and is
+not yet suitable as a standalone display-manager session. Headless mode remains
+intended for tests and development.
 
 ### Inspecting State with `twmctl`
 ```bash

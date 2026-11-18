@@ -46,16 +46,14 @@ impl HeadlessBackend {
 
 /// Winit nested backend (renders inside an existing Wayland or X11 window).
 #[allow(dead_code)]
-pub struct WinitBackend {
-    pub window_size: Size<i32, Physical>,
-}
+pub struct WinitBackend {}
 
 impl WinitBackend {
     pub fn new() -> Result<Self> {
-        info!("Initializing WinitBackend skeleton");
-        Ok(WinitBackend {
-            window_size: Size::from((1280, 720)),
-        })
+        // The shell owns the nested graphics backend alongside Wayland surfaces,
+        // so the host supervisor does not create a second window here.
+        info!("Selecting Winit nested backend; graphics are initialized by the shell");
+        Ok(WinitBackend {})
     }
 
     pub fn tick(&mut self) {}
