@@ -1544,11 +1544,7 @@ fn surface_under_pointer(
         {
             return Some((
                 surface.wl_surface().clone(),
-                (
-                    location.x - popup_geometry.loc.x as f64,
-                    location.y - popup_geometry.loc.y as f64,
-                )
-                    .into(),
+                (popup_geometry.loc.x as f64, popup_geometry.loc.y as f64).into(),
             ));
         }
     }
@@ -1571,11 +1567,7 @@ fn surface_under_pointer(
         let offset = surface_geometry_offset(&surface);
         Some((
             surface,
-            (
-                location.x - x as f64 + offset.x as f64,
-                location.y - y as f64 + offset.y as f64,
-            )
-                .into(),
+            ((x - offset.x) as f64, (y - offset.y) as f64).into(),
         ))
     })
 }
