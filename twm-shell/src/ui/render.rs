@@ -12,11 +12,18 @@ use smithay::{
     },
     utils::Rectangle,
 };
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
 use crate::wayland::drm::SurfaceElement;
+
+thread_local! {
+    /// Keep synthetic UI element identities stable across frames so Smithay's
+    /// damage tracker can redraw only elements whose geometry or color changed.
+    static UI_ELEMENT_IDS: RefCell<(usize, Vec<Id>)> = const { RefCell::new((0, Vec::new())) };
+}
 
 /// Build real compositor render elements for the status bar, dock, and overlays.
 pub(crate) fn render_ui_elements(
@@ -25,6 +32,7 @@ pub(crate) fn render_ui_elements(
     height: i32,
     pointer: [f64; 2],
 ) -> Vec<SurfaceElement> {
+    UI_ELEMENT_IDS.with(|ids| ids.borrow_mut().0 = 0);
     let mut elements = Vec::new();
     for window in state.windows.iter().filter(|window| window.visible) {
         let [x, y, w, h] = state.animated_geometry(window, std::time::Instant::now());
@@ -200,8 +208,17 @@ fn rect(elements: &mut Vec<SurfaceElement>, rect: [i32; 4], color: [f32; 4]) {
     if rect[2] <= 0 || rect[3] <= 0 {
         return;
     }
+    let id = UI_ELEMENT_IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        let index = ids.0;
+        ids.0 += 1;
+        if index == ids.1.len() {
+            ids.1.push(Id::new());
+        }
+        ids.1[index].clone()
+    });
     let element = SolidColorRenderElement::new(
-        Id::new(),
+        id,
         Rectangle::new((rect[0], rect[1]).into(), (rect[2], rect[3]).into()),
         CommitCounter::default(),
         Color32F::new(color[0], color[1], color[2], color[3]),

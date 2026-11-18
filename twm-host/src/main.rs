@@ -667,9 +667,9 @@ impl Supervisor {
         }
 
         let tick_interval = Duration::from_millis(16); // ~60 fps budget
-        let mut last_tick = Instant::now();
 
         loop {
+            let tick_started = Instant::now();
             self.foot.tick();
             if let Some(ref mut child) = startup_child {
                 if let Ok(Some(_)) = child.try_wait() {
@@ -715,13 +715,12 @@ impl Supervisor {
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
 
             // Rate-limit
-            let elapsed = last_tick.elapsed();
+            let elapsed = tick_started.elapsed();
             if elapsed < tick_interval {
                 std::thread::sleep(tick_interval - elapsed);
             } else {
                 self.foot.record_frame_deadline_miss();
             }
-            last_tick = Instant::now();
         }
 
         if let Some(mut child) = startup_child.take() {
