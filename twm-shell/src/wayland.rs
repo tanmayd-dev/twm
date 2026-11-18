@@ -1134,8 +1134,27 @@ impl WaylandServer {
         let (renderer, mut framebuffer) = backend
             .bind()
             .map_err(|e| anyhow!("Failed to bind nested framebuffer: {e}"))?;
+        // Smithay's draw_render_elements takes elements front-to-back, while
+        // the UI builder emits them in paint order (background to foreground).
+        // Reverse UI before adding surfaces so labels and controls aren't
+        // culled behind their opaque panel backgrounds.
+        let mut elements: Vec<drm::SurfaceElement> = self
+            .state
+            .shell_state
+            .lock()
+            .ok()
+            .map(|shell| {
+                let mut ui = crate::ui::render::render_ui_elements(
+                    &shell,
+                    size.w,
+                    size.h,
+                    [self.state.pointer_location.x, self.state.pointer_location.y],
+                );
+                ui.reverse();
+                ui
+            })
+            .unwrap_or_default();
         let toplevels = self.state.xdg_shell_state.toplevel_surfaces();
-        let mut elements: Vec<drm::SurfaceElement> = Vec::new();
         for surface in toplevels {
             let location = self
                 .state
@@ -1181,15 +1200,6 @@ impl WaylandServer {
                 Kind::Unspecified,
             ));
         }
-        if let Ok(shell) = self.state.shell_state.lock() {
-            elements.extend(crate::ui::render::render_ui_elements(
-                &shell,
-                size.w,
-                size.h,
-                [self.state.pointer_location.x, self.state.pointer_location.y],
-            ));
-        }
-
         let mut frame = renderer
             .render(&mut framebuffer, size, Transform::Flipped180)
             .map_err(|e| anyhow!("Failed to start nested render frame: {e}"))?;
@@ -1229,8 +1239,21 @@ impl WaylandServer {
         let Some(physical) = physical.as_mut() else {
             return Ok(());
         };
-        let mut elements = Vec::new();
         let (output_width, output_height) = physical.size();
+        let mut elements: Vec<drm::SurfaceElement> = shell_state
+            .lock()
+            .ok()
+            .map(|shell| {
+                let mut ui = crate::ui::render::render_ui_elements(
+                    &shell,
+                    output_width,
+                    output_height,
+                    [pointer_location.x, pointer_location.y],
+                );
+                ui.reverse();
+                ui
+            })
+            .unwrap_or_default();
         for surface in xdg_shell_state.toplevel_surfaces() {
             let location = window_map.get(surface.wl_surface()).and_then(|id| {
                 shell_state.lock().ok().and_then(|shell| {
@@ -1270,14 +1293,6 @@ impl WaylandServer {
                 1.0,
                 1.0,
                 Kind::Unspecified,
-            ));
-        }
-        if let Ok(shell) = shell_state.lock() {
-            elements.extend(crate::ui::render::render_ui_elements(
-                &shell,
-                output_width,
-                output_height,
-                [pointer_location.x, pointer_location.y],
             ));
         }
         if physical.present(&elements)? {

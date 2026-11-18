@@ -43,17 +43,17 @@ impl DockState {
             DockItem {
                 name: "Foot Terminal".to_string(),
                 icon: "💻".to_string(),
-                exec: "foot".to_string(),
+                exec: "footclient".to_string(),
             },
             DockItem {
                 name: "Zen Browser".to_string(),
                 icon: "🌐".to_string(),
-                exec: "zen".to_string(),
+                exec: "zen-browser".to_string(),
             },
             DockItem {
                 name: "Files".to_string(),
                 icon: "📁".to_string(),
-                exec: "files".to_string(),
+                exec: "nautilus".to_string(),
             },
         ];
 
