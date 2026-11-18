@@ -260,6 +260,21 @@ impl PhysicalBackend {
     }
 }
 
+impl Drop for PhysicalBackend {
+    fn drop(&mut self) {
+        if self.output_manager.device().is_active() {
+            log::info!(
+                "Releasing active DRM output without replaying Smithay's saved KMS state"
+            );
+            // Smithay 0.7 replays every saved property in AtomicDrmDevice::drop.
+            // The kernel rejects immutable properties from that snapshot with EINVAL.
+            // Pausing makes surface/device teardown skip those ioctls; the DRM
+            // device performs its normal cleanup when the final fd is closed.
+            self.pause();
+        }
+    }
+}
+
 fn choose_output(
     device: &DrmDevice,
 ) -> Result<(connector::Info, control::Mode, control::crtc::Handle)> {
