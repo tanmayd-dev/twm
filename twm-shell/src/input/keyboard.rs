@@ -104,9 +104,11 @@ pub fn process_key_event(
         "w" if exact(KeyModifiers::LOGO) => run_shell("zen-browser"),
         "backspace" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/sysmenu\""),
         "return" | "enter" if exact(KeyModifiers::LOGO) => {
-            spawn(&["footclient", "foot"]);
+            log::info!("Keybinding Super+Return: launching terminal");
+            spawn(&["footclient"]);
         }
         "return" | "enter" if exact(KeyModifiers::LOGO_SHIFT) => {
+            log::info!("Keybinding Super+Shift+Return: launching application menu");
             spawn(&["fuzzel", "wofi", "bemenu-run"]);
         }
         "j" if exact(KeyModifiers::LOGO) => focus_step(state, observer, 1),
@@ -305,8 +307,17 @@ fn cycle_layout(state: &mut ShellState) {
 
 fn spawn(candidates: &[&str]) {
     for candidate in candidates {
-        if Command::new(candidate).spawn().is_ok() {
-            return;
+        match Command::new(candidate).spawn() {
+            Ok(child) => {
+                log::info!(
+                    "Started keybinding command {candidate:?} (pid {})",
+                    child.id()
+                );
+                return;
+            }
+            Err(error) => {
+                log::debug!("Could not start keybinding command {candidate:?}: {error}");
+            }
         }
     }
     log::warn!("No executable found for binding candidates: {candidates:?}");

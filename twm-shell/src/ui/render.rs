@@ -221,14 +221,26 @@ fn text(
     for character in value.chars() {
         let rows = glyph(character.to_ascii_uppercase());
         for (row, bits) in rows.iter().enumerate() {
-            for col in 0..5 {
-                if bits & (1 << (4 - col)) != 0 {
-                    rect(
-                        elements,
-                        [x + col * scale, y + row as i32 * scale, scale, scale],
-                        color,
-                    );
+            let mut col = 0;
+            while col < 5 {
+                if bits & (1 << (4 - col)) == 0 {
+                    col += 1;
+                    continue;
                 }
+                let start = col;
+                while col < 5 && bits & (1 << (4 - col)) != 0 {
+                    col += 1;
+                }
+                rect(
+                    elements,
+                    [
+                        x + start * scale,
+                        y + row as i32 * scale,
+                        (col - start) * scale,
+                        scale,
+                    ],
+                    color,
+                );
             }
         }
         x += 6 * scale;

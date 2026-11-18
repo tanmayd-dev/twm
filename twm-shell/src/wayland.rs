@@ -1324,6 +1324,9 @@ impl WaylandServer {
         let Some(physical) = physical.as_mut() else {
             return Ok(());
         };
+        if !physical.frame_ready() {
+            return Ok(());
+        }
         let (output_width, output_height) = physical.size();
         let mut elements: Vec<drm::SurfaceElement> = shell_state
             .lock()
