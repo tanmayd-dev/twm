@@ -84,9 +84,9 @@ pub fn process_key_event(
     let exact = |wanted| modifiers == wanted;
     match key.as_str() {
         "e" if exact(KeyModifiers::LOGO) => run_shell("emacsclient -c -a ''"),
-        "i" if exact(KeyModifiers::LOGO) => run_shell("footclient nmtui"),
+        "i" if exact(KeyModifiers::LOGO) => run_shell("foot nmtui"),
         "o" if exact(KeyModifiers::LOGO) => {
-            run_shell("footclient --working-directory \"$HOME/.local/src\" t3code")
+            run_shell("foot --working-directory \"$HOME/.local/src\" t3code")
         }
         "o" if exact(KeyModifiers::LOGO_SHIFT) => run_shell("\"$HOME/.local/bin/oc-select\""),
         "p" if exact(KeyModifiers::LOGO) => run_shell("playerctl play-pause"),
@@ -105,7 +105,7 @@ pub fn process_key_event(
         "backspace" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/sysmenu\""),
         "return" | "enter" if exact(KeyModifiers::LOGO) => {
             log::info!("Keybinding Super+Return: launching terminal");
-            spawn(&["footclient"]);
+            spawn(&["foot"]);
         }
         "return" | "enter" if exact(KeyModifiers::LOGO_SHIFT) => {
             log::info!("Keybinding Super+Shift+Return: launching application menu");

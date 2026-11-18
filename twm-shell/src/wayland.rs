@@ -141,6 +141,16 @@ impl WaylandState {
     fn handle_libinput_event(&mut self, event: InputEvent<LibinputInputBackend>) {
         match event {
             InputEvent::DeviceAdded { mut device } => {
+                if device.config_scroll_has_natural_scroll() {
+                    if let Err(error) = device.config_scroll_set_natural_scroll_enabled(true) {
+                        log::warn!(
+                            "Could not enable natural scrolling for {}: {error:?}",
+                            device.name()
+                        );
+                    } else {
+                        info!("Enabled natural scrolling for {}", device.name());
+                    }
+                }
                 if device.config_tap_finger_count() > 0 {
                     // Match ~/.local/src/dwl/config.h: tapping enabled, with
                     // one/two/three fingers mapped to left/right/middle.

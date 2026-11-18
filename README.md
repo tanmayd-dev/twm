@@ -107,7 +107,7 @@ left, right, and middle click; tap-and-drag and drag lock are enabled as well.
 
 | Binding | Action |
 | --- | --- |
-| `Super+Return` | Open `footclient`, falling back to `foot` |
+| `Super+Return` | Open `foot` |
 | `Super+Shift+Return` | Open `fuzzel`, falling back to `wofi` or `bemenu-run` |
 | `Super+j` / `Super+k` | Focus next / previous visible window |
 | `Super+Shift+j` / `Super+Shift+k` | Move focused window through the visible stack |
