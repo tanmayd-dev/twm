@@ -298,7 +298,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
 
     info!("twm_shell_init called");
 
-    let _backend_mode = unsafe { (*host_ptr).backend_mode };
+    let backend_mode = unsafe { (*host_ptr).backend_mode };
 
     let explicit_ipc_path: Option<std::path::PathBuf> =
         if !unsafe { (*host_ptr).ipc_socket }.is_null() {
@@ -346,7 +346,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
         &wl_sock_name,
         Arc::clone(&state),
         Arc::clone(&observer),
-        _backend_mode == 2,
+        backend_mode,
     ) {
         Ok(srv) => {
             let srv_ptr = Box::into_raw(Box::new(srv));

@@ -1,12 +1,5 @@
-//! twm-host backend abstraction
-//!
-//! Provides backend initialization for:
-//! - `HeadlessBackend`: Smithay headless renderer / Pixman software renderer for testing & CI
-//! - `WinitBackend`: Nested backend inside existing Wayland/X11 window
-//! - `DrmBackend`: Skeleton/struct for DRM/KMS session (using `libseat`)
-
 use anyhow::{anyhow, Result};
-use log::{info, warn};
+use log::info;
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::utils::{Physical, Size};
 
@@ -59,29 +52,19 @@ impl WinitBackend {
     pub fn tick(&mut self) {}
 }
 
-/// DRM/KMS backend skeleton using libseat session management.
+/// Marker for the DRM/KMS backend, whose device lifecycle lives with the shell renderer.
 #[allow(dead_code)]
-pub struct DrmBackend {
-    pub session_active: bool,
-}
+pub struct DrmBackend;
 
 impl DrmBackend {
     pub fn new() -> Result<Self> {
-        info!("Initializing DrmBackend skeleton");
-        let session_active = match smithay::backend::session::libseat::LibSeatSession::new() {
-            Ok(_) => {
-                info!("libseat session successfully created");
-                true
-            }
-            Err(e) => {
-                warn!("libseat session unavailable ({e}); running DRM skeleton");
-                false
-            }
-        };
-        Ok(DrmBackend { session_active })
+        info!("Selecting DRM/KMS backend; the shell initializes libseat and output rendering");
+        Ok(DrmBackend)
     }
 
-    pub fn tick(&mut self) {}
+    pub fn tick(&mut self) {
+        // Events are handled via the notifier if needed
+    }
 }
 
 /// A type-erased handle to whatever backend is active.

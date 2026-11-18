@@ -44,10 +44,13 @@ cargo build --workspace
 ```
 
 This builds the release binaries and shell library, installs them under
-`~/.local`, and installs `~/.local/bin/starttwm`. Set `PREFIX` to install to a
-different prefix. `starttwm` runs the nested backend by default and starts
-`foot` when it is installed. Pass `--headless` or `--winit` to choose a backend,
-or `--startup 'command'` to replace the default terminal command.
+`~/.local`, installs `~/.local/bin/starttwm`, and installs a Wayland session
+entry at `~/.local/share/wayland-sessions/twm.desktop`. Set `PREFIX` to install
+to a different prefix. `starttwm` selects DRM/KMS from a TTY and nested Winit
+when launched without a TTY; it starts `foot` when installed. Pass `--drm`,
+`--headless`, or `--winit` to choose a backend, or `--startup 'command'` to
+replace the default terminal command. The installed desktop entry uses
+`Exec=starttwm --drm` so display managers start a physical session.
 
 ### Run Integration Tests
 ```bash
@@ -63,9 +66,20 @@ cargo run -p twm-host -- --headless --shell-lib ./target/debug/libtwm_shell.so
 
 The nested Winit backend creates a Wayland server, presents client surface
 buffers, and forwards keyboard and pointer events. It runs in a window inside
-an existing Wayland or X11 desktop. Direct DRM/KMS remains a scaffold and is
-not yet suitable as a standalone display-manager session. Headless mode remains
-intended for tests and development.
+an existing Wayland or X11 desktop. For a standalone session, run `starttwm`
+from a TTY or select the installed "twm" Wayland session in your display
+manager. Headless mode remains intended for tests and development.
+
+### Session startup
+
+- **TTY/manual start:** log in on a virtual terminal and run `starttwm` (or
+  `$PREFIX/bin/starttwm`). The launcher sets up a private `XDG_RUNTIME_DIR`
+  when needed, selects DRM/KMS, and starts `foot` unless
+  `--startup` is given.
+- **Display manager:** after installation, select the "twm" entry in your
+  display manager. The session desktop entry invokes `starttwm --drm`.
+  Display managers normally provide `XDG_RUNTIME_DIR` and other session
+  environment variables.
 
 ### Inspecting State with `twmctl`
 ```bash

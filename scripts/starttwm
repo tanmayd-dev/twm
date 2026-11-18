@@ -36,13 +36,13 @@ if [[ ! -r "$TWM_SHELL_LIB" ]]; then
     exit 127
 fi
 
-# Direct DRM/KMS support is still under development. Default to a nested
-# compositor so `starttwm` opens a usable desktop inside the current session.
+# TTY launches use the physical DRM/KMS backend. From an existing graphical
+# session, select --winit (or let a non-TTY launch select it automatically).
 backend_selected=0
 startup_selected=0
 for arg in "$@"; do
     case "$arg" in
-        --winit|--headless) backend_selected=1 ;;
+        --drm|--winit|--headless) backend_selected=1 ;;
         --startup|-s|--startup=*) startup_selected=1 ;;
     esac
 done
@@ -54,5 +54,10 @@ fi
 if (( backend_selected )); then
     exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"
 else
-    exec "$host" --winit --shell-lib "$TWM_SHELL_LIB" "$@"
+    # Keep redirected starts inside an existing graphical session by default.
+    if [ -t 0 ]; then
+        exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"
+    else
+        exec "$host" --winit --shell-lib "$TWM_SHELL_LIB" "$@"
+    fi
 fi

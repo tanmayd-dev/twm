@@ -14,7 +14,11 @@ use anyhow::{anyhow, Result};
 use log::{debug, error, info};
 use smithay::{
     backend::{
-        input::{AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent},
+        input::{
+            AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
+            PointerMotionEvent,
+        },
+        libinput::LibinputInputBackend,
         renderer::{
             element::{
                 surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
@@ -42,7 +46,7 @@ use smithay::{
             Client, Display, ListeningSocket, Resource,
         },
     },
-    utils::{Logical, Physical, Point, Rectangle, Serial, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -72,6 +76,8 @@ use std::{
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::{ShellState, WindowEntry};
+
+pub mod drm;
 
 // ---------------------------------------------------------------------------
 // Client State
@@ -130,9 +136,91 @@ pub struct WaylandState {
     pub window_map: HashMap<WlSurface, u32>,
     pub known_toplevels: HashMap<WlSurface, ToplevelSurface>,
     pub popup_locations: Vec<(PopupSurface, Rectangle<i32, Logical>)>,
+    physical: Option<drm::PhysicalBackend>,
+    pointer_location: Point<f64, Logical>,
 }
 
 impl WaylandState {
+    fn handle_libinput_event(&mut self, event: InputEvent<LibinputInputBackend>) {
+        match event {
+            InputEvent::Keyboard { event } => {
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.input::<(), _>(
+                        self,
+                        event.key_code(),
+                        event.state(),
+                        0.into(),
+                        event.time() as u32,
+                        |_, _, _| FilterResult::Forward,
+                    );
+                }
+            }
+            InputEvent::PointerMotion { event } => {
+                let delta = event.delta();
+                self.pointer_location.x += delta.x;
+                self.pointer_location.y += delta.y;
+                self.route_pointer(event.time() as u32);
+            }
+            InputEvent::PointerMotionAbsolute { event } => {
+                let mode = self.output.current_mode();
+                let size: Size<i32, Logical> = mode
+                    .map(|mode| (mode.size.w, mode.size.h).into())
+                    .unwrap_or_default();
+                self.pointer_location = event.position_transformed(size);
+                self.route_pointer(event.time() as u32);
+            }
+            InputEvent::PointerButton { event } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time() as u32,
+                            button: event.button_code(),
+                            state: event.state(),
+                        },
+                    );
+                    pointer.frame(self);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn route_pointer(&mut self, time: u32) {
+        let size: Size<i32, Logical> = self
+            .output
+            .current_mode()
+            .map(|mode| (mode.size.w, mode.size.h).into())
+            .unwrap_or((1920, 1080).into());
+        self.pointer_location.x = self
+            .pointer_location
+            .x
+            .clamp(0.0, size.w.saturating_sub(1) as f64);
+        self.pointer_location.y = self
+            .pointer_location
+            .y
+            .clamp(0.0, size.h.saturating_sub(1) as f64);
+        let focused = surface_under_pointer(self, self.pointer_location);
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.motion(
+                self,
+                focused
+                    .as_ref()
+                    .map(|(surface, local)| (surface.clone(), *local)),
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            pointer.frame(self);
+        }
+        if let (Some((surface, _)), Some(keyboard)) = (focused, self.seat.get_keyboard()) {
+            keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+        }
+    }
+
     fn popup_rect(
         &self,
         parent: Option<&WlSurface>,
@@ -580,9 +668,16 @@ impl WaylandServer {
         socket_name_or_path: &str,
         shell_state: Arc<Mutex<ShellState>>,
         observer: Arc<ObserverHub>,
-        nested: bool,
+        backend_mode: u32,
     ) -> Result<Self> {
         info!("Creating WaylandServer with socket target: '{socket_name_or_path}'");
+
+        let nested = backend_mode == 2;
+        let physical = if backend_mode == 0 {
+            Some(drm::PhysicalBackend::new()?)
+        } else {
+            None
+        };
 
         let event_loop = EventLoop::try_new()
             .map_err(|e| anyhow!("Failed to create calloop event loop: {e}"))?;
@@ -602,30 +697,38 @@ impl WaylandServer {
         seat.add_pointer();
 
         // Output global
-        let output_name = if nested { "twm-nested-1" } else { "HEADLESS-1" };
-        let output = Output::new(
-            output_name.to_string(),
-            PhysicalProperties {
-                size: Size::from((1920, 1080)),
-                subpixel: Subpixel::HorizontalRgb,
-                make: "twm".to_string(),
-                model: if nested { "Nested" } else { "Headless" }.to_string(),
-            },
-        );
+        let output_name;
+        let output = if let Some(physical) = physical.as_ref() {
+            output_name = physical.output().name().to_string();
+            physical.output().clone()
+        } else {
+            output_name = if nested { "twm-nested-1" } else { "HEADLESS-1" }.to_string();
+            Output::new(
+                output_name.clone(),
+                PhysicalProperties {
+                    size: Size::from((1920, 1080)),
+                    subpixel: Subpixel::HorizontalRgb,
+                    make: "twm".to_string(),
+                    model: if nested { "Nested" } else { "Headless" }.to_string(),
+                },
+            )
+        };
         let _output_global = output.create_global::<WaylandState>(&dh);
-        output.change_current_state(
-            Some(Mode {
+        if physical.is_none() {
+            output.change_current_state(
+                Some(Mode {
+                    size: Size::from((1920, 1080)),
+                    refresh: 60000,
+                }),
+                Some(Transform::Normal),
+                Some(Scale::Integer(1)),
+                Some((0, 0).into()),
+            );
+            output.set_preferred(Mode {
                 size: Size::from((1920, 1080)),
                 refresh: 60000,
-            }),
-            Some(Transform::Normal),
-            Some(Scale::Integer(1)),
-            Some((0, 0).into()),
-        );
-        output.set_preferred(Mode {
-            size: Size::from((1920, 1080)),
-            refresh: 60000,
-        });
+            });
+        }
 
         // Bind Wayland listening socket
         let (listening_socket, socket_path) = if socket_name_or_path.contains('/') {
@@ -683,7 +786,53 @@ impl WaylandServer {
             window_map: HashMap::new(),
             known_toplevels: HashMap::new(),
             popup_locations: Vec::new(),
+            physical,
+            pointer_location: (0.0, 0.0).into(),
         };
+
+        if let Some(physical) = wayland_state.physical.as_mut() {
+            let drm_notifier = physical
+                .take_drm_notifier()
+                .ok_or_else(|| anyhow!("DRM notifier was already registered"))?;
+            event_loop
+                .handle()
+                .insert_source(drm_notifier, |event, _, state: &mut WaylandState| {
+                    if let Some(physical) = state.physical.as_mut() {
+                        if let Err(error) = physical.handle_drm_event(event) {
+                            error!("DRM event handling failed: {error:#}");
+                        }
+                    }
+                })
+                .map_err(|error| anyhow!("failed to register DRM event source: {error}"))?;
+
+            let session_notifier = physical
+                .take_session_notifier()
+                .ok_or_else(|| anyhow!("session notifier was already registered"))?;
+            event_loop
+                .handle()
+                .insert_source(session_notifier, |event, _, state| {
+                    use smithay::backend::session::Event as SessionEvent;
+                    if let Some(physical) = state.physical.as_mut() {
+                        match event {
+                            SessionEvent::PauseSession => physical.pause(),
+                            SessionEvent::ActivateSession => {
+                                if let Err(error) = physical.resume() {
+                                    error!("failed to resume DRM output: {error:#}");
+                                }
+                            }
+                        }
+                    }
+                })
+                .map_err(|error| anyhow!("failed to register session event source: {error}"))?;
+
+            let input_backend = physical.input_backend();
+            event_loop
+                .handle()
+                .insert_source(input_backend, |event, _, state: &mut WaylandState| {
+                    state.handle_libinput_event(event);
+                })
+                .map_err(|error| anyhow!("failed to register libinput event source: {error}"))?;
+        }
 
         // Update initial shell state
         if let Ok(mut s) = shell_state.lock() {
@@ -702,6 +851,16 @@ impl WaylandServer {
         };
         if let Some((backend, _)) = nested_backend.as_ref() {
             wayland_state.resize_output(backend.window_size());
+        } else if let Some(physical) = wayland_state.physical.as_ref() {
+            let size = physical.size();
+            if let Ok(mut shell) = wayland_state.shell_state.lock() {
+                crate::wm::recompute_layout(
+                    &mut shell,
+                    [0, 0, size.0, size.1],
+                    crate::config::BAR_HEIGHT,
+                );
+            }
+            wayland_state.reconfigure_windows();
         }
 
         Ok(WaylandServer {
@@ -752,7 +911,7 @@ impl WaylandServer {
                                 .map(|(surface, local)| (surface.clone(), *local)),
                             &MotionEvent {
                                 location,
-                                serial: 0.into(),
+                                serial: SERIAL_COUNTER.next_serial(),
                                 time: event.time() as u32,
                             },
                         );
@@ -761,7 +920,7 @@ impl WaylandServer {
                     if let (Some((surface, _)), Some(keyboard)) =
                         (focused, state.seat.get_keyboard())
                     {
-                        keyboard.set_focus(state, Some(surface), 0.into());
+                        keyboard.set_focus(state, Some(surface), SERIAL_COUNTER.next_serial());
                     }
                 }
                 WinitEvent::Input(InputEvent::PointerButton { event }) => {
@@ -769,7 +928,7 @@ impl WaylandServer {
                         pointer.button(
                             state,
                             &ButtonEvent {
-                                serial: 0.into(),
+                                serial: SERIAL_COUNTER.next_serial(),
                                 time: event.time() as u32,
                                 button: event.button_code(),
                                 state: event.state(),
@@ -845,7 +1004,9 @@ impl WaylandServer {
         }
 
         // Dispatch requests from connected clients
-        let _ = self.display.dispatch_clients(&mut self.state);
+        if let Err(error) = self.display.dispatch_clients(&mut self.state) {
+            error!("Wayland client dispatch failed: {error}");
+        }
 
         // Flush buffered events to clients
         let _ = self.display.flush_clients();
@@ -855,7 +1016,11 @@ impl WaylandServer {
             .event_loop
             .dispatch(Some(std::time::Duration::from_millis(0)), &mut self.state);
 
-        self.render_nested()?;
+        if self.nested.is_some() {
+            self.render_nested()?;
+        } else {
+            self.render_physical()?;
+        }
 
         Ok(())
     }
@@ -931,6 +1096,63 @@ impl WaylandServer {
         backend
             .submit(Some(&[damage]))
             .map_err(|e| anyhow!("Failed to present nested frame: {e}"))
+    }
+
+    fn render_physical(&mut self) -> Result<()> {
+        let WaylandState {
+            physical,
+            xdg_shell_state,
+            window_map,
+            shell_state,
+            popup_locations,
+            ..
+        } = &mut self.state;
+        let Some(physical) = physical.as_mut() else {
+            return Ok(());
+        };
+        let mut elements = Vec::new();
+        for surface in xdg_shell_state.toplevel_surfaces() {
+            let location = window_map
+                .get(surface.wl_surface())
+                .and_then(|id| {
+                    shell_state.lock().ok().and_then(|shell| {
+                        shell
+                            .windows
+                            .iter()
+                            .find(|window| window.id == *id)
+                            .map(|window| (window.geometry[0], window.geometry[1]))
+                    })
+                })
+                .unwrap_or((0, 0));
+            elements.extend(render_elements_from_surface_tree(
+                &mut physical.renderer,
+                surface.wl_surface(),
+                location,
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        for (surface, geometry) in popup_locations.iter() {
+            elements.extend(render_elements_from_surface_tree(
+                &mut physical.renderer,
+                surface.wl_surface(),
+                (geometry.loc.x, geometry.loc.y),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        if physical.present(&elements)? {
+            let frame_time = self.started_at.elapsed().as_millis() as u32;
+            for surface in xdg_shell_state.toplevel_surfaces() {
+                send_frames_surface_tree(surface.wl_surface(), frame_time);
+            }
+            for (surface, _) in popup_locations.iter() {
+                send_frames_surface_tree(surface.wl_surface(), frame_time);
+            }
+        }
+        Ok(())
     }
 }
 
