@@ -40,15 +40,18 @@ pub(crate) type SurfaceElement = WaylandSurfaceRenderElement<GlesRenderer>;
 
 /// Owns the resources required to render one physical output.
 pub struct PhysicalBackend {
-    _session: LibSeatSession,
     session_notifier: Option<smithay::backend::session::libseat::LibSeatSessionNotifier>,
     drm_notifier: Option<DrmDeviceNotifier>,
     output: Output,
-    output_manager: GbmOutputManager,
     output_surface: GbmOutput,
+    output_manager: GbmOutputManager,
     pub(crate) renderer: GlesRenderer,
     frame_pending: bool,
     input_context: Libinput,
+    // Keep the seat active until the DRM output is dropped. The output manager
+    // restores the previous KMS state during its drop, and libseat must still
+    // own the DRM device for that ioctl to succeed.
+    _session: LibSeatSession,
 }
 
 impl PhysicalBackend {
