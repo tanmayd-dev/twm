@@ -140,6 +140,40 @@ pub struct WaylandState {
 impl WaylandState {
     fn handle_libinput_event(&mut self, event: InputEvent<LibinputInputBackend>) {
         match event {
+            InputEvent::DeviceAdded { mut device } => {
+                if device.config_tap_finger_count() > 0 {
+                    // Match ~/.local/src/dwl/config.h: tapping enabled, with
+                    // one/two/three fingers mapped to left/right/middle.
+                    if let Err(error) =
+                        device.config_tap_set_button_map(input::TapButtonMap::LeftRightMiddle)
+                    {
+                        log::debug!(
+                            "Could not set tap button map for {}: {error:?}",
+                            device.name()
+                        );
+                    }
+                    if let Err(error) = device.config_tap_set_drag_enabled(true) {
+                        log::debug!(
+                            "Could not enable tap-and-drag for {}: {error:?}",
+                            device.name()
+                        );
+                    }
+                    if let Err(error) = device.config_tap_set_drag_lock_enabled(true) {
+                        log::debug!(
+                            "Could not enable tap drag lock for {}: {error:?}",
+                            device.name()
+                        );
+                    }
+                    if let Err(error) = device.config_tap_set_enabled(true) {
+                        log::debug!(
+                            "Could not enable tap-to-click for {}: {error:?}",
+                            device.name()
+                        );
+                    } else {
+                        info!("Enabled tap-to-click for {}", device.name());
+                    }
+                }
+            }
             InputEvent::Keyboard { event } => {
                 process_keyboard_key(self, event.key_code(), event.state(), event.time() as u32);
             }
