@@ -112,3 +112,17 @@ impl BarState {
         x >= bx as f64 && x < (bx + bw) as f64 && y >= by as f64 && y < (by + bh) as f64
     }
 }
+
+/// The exact label shown for a bar widget.
+pub fn widget_label(widget: &BarWidget) -> String {
+    widget.icon.as_deref().unwrap_or("").to_owned() + &widget.text
+}
+
+/// Right-align bar widgets before the close button.
+pub fn widgets_start_x(width: i32, widgets: &[BarWidget]) -> i32 {
+    let total_width: i32 = widgets
+        .iter()
+        .map(|widget| (widget_label(widget).chars().count() as i32 * 6 + 12).max(30))
+        .sum();
+    (width - 190 - total_width).max(300)
+}

@@ -309,10 +309,10 @@ impl WaylandState {
                     );
                     handled = true;
                 } else {
-                    let mut widget_x = output_width - 360;
+                    let mut widget_x =
+                        crate::ui::bar::widgets_start_x(output_width, &shell.bar.widgets);
                     for widget in &shell.bar.widgets {
-                        let label_len = widget.icon.as_deref().unwrap_or("").chars().count()
-                            + widget.text.chars().take(10).count();
+                        let label_len = crate::ui::bar::widget_label(widget).chars().count();
                         let widget_width = (label_len as i32 * 6 + 12).max(30);
                         if x >= widget_x as f64 && x < (widget_x + widget_width) as f64 {
                             launch = widget.click.clone();
@@ -320,7 +320,9 @@ impl WaylandState {
                             break;
                         }
                         widget_x += widget_width;
-                        if widget_x > output_width - 190 { break; }
+                        if widget_x > output_width - 190 {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -336,13 +338,11 @@ impl WaylandState {
                     && y >= dy as f64
                     && y < (dy + dh) as f64
                 {
-                    let slots = shell.dock.items.len().max(1) as f64;
-                    let slot_width = (dw - 20).max(1) as f64 / slots;
-                    let index = (((x - dx as f64 - 10.0) / slot_width).floor() as isize)
-                        .clamp(0, shell.dock.items.len().saturating_sub(1) as isize)
-                        as usize;
-                    launch = shell.dock.items.get(index).map(|item| item.exec.clone());
-                    handled = true;
+                    if let Some(item) = shell.dock.item_at(x, y) {
+                        info!("Dock click: launching {} ({})", item.name, item.exec);
+                        launch = Some(item.exec.clone());
+                        handled = true;
+                    }
                 }
             }
         }
@@ -819,6 +819,7 @@ pub struct WaylandServer {
         winit::WinitEventLoop,
     )>,
     started_at: Instant,
+    status_refresh_at: Instant,
 }
 
 impl WaylandServer {
@@ -1022,11 +1023,16 @@ impl WaylandServer {
             socket_path,
             nested: nested_backend,
             started_at: Instant::now(),
+            status_refresh_at: Instant::now() - std::time::Duration::from_secs(2),
         })
     }
 
     /// Dispatch pending Wayland requests and event loop timers.
     pub fn dispatch(&mut self) -> Result<()> {
+        if self.status_refresh_at.elapsed() >= std::time::Duration::from_secs(1) {
+            refresh_status_widgets(&self.state.shell_state);
+            self.status_refresh_at = Instant::now();
+        }
         let nested_size = self
             .nested
             .as_ref()
@@ -1202,7 +1208,8 @@ impl WaylandServer {
                             .find(|w| w.id == *id && w.visible)
                             .map(|w| {
                                 let geometry = shell.animated_geometry(w, Instant::now());
-                                (geometry[0], geometry[1])
+                                let offset = surface_geometry_offset(surface.wl_surface());
+                                (geometry[0] - offset.x, geometry[1] - offset.y)
                             })
                     })
                 });
@@ -1297,7 +1304,8 @@ impl WaylandServer {
                         .find(|window| window.id == *id && window.visible)
                         .map(|window| {
                             let geometry = shell.animated_geometry(window, Instant::now());
-                            (geometry[0], geometry[1])
+                            let offset = surface_geometry_offset(surface.wl_surface());
+                            (geometry[0] - offset.x, geometry[1] - offset.y)
                         })
                 })
             });
@@ -1339,6 +1347,80 @@ impl WaylandServer {
             }
         }
         Ok(())
+    }
+}
+
+fn refresh_status_widgets(shell_state: &Arc<Mutex<ShellState>>) {
+    let volume = std::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| {
+            if output.contains("[MUTED]") {
+                "MUTE".to_string()
+            } else {
+                output
+                    .split_whitespace()
+                    .find_map(|part| part.parse::<f32>().ok())
+                    .map(|value| format!("VOL {:>3}%", (value * 100.0).round() as u32))
+                    .unwrap_or_else(|| "VOL --".to_string())
+            }
+        })
+        .unwrap_or_else(|| "VOL --".to_string());
+    let brightness = std::process::Command::new("brightnessctl")
+        .arg("-m")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|output| output.trim().split(',').nth(4).map(str::to_owned))
+        .map(|percent| format!("BRT {percent}"))
+        .unwrap_or_else(|| "BRT --".to_string());
+    let battery = std::fs::read_dir("/sys/class/power_supply")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            (std::fs::read_to_string(path.join("type")).ok()?.trim() == "Battery")
+                .then(|| {
+                    let capacity = std::fs::read_to_string(path.join("capacity")).ok()?;
+                    let status = std::fs::read_to_string(path.join("status")).ok()?;
+                    Some(format!(
+                        "BAT {}%{}",
+                        capacity.trim(),
+                        if status.trim() == "Charging" { "+" } else { "" }
+                    ))
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| "BAT --".to_string());
+    let clock = std::process::Command::new("date")
+        .args(["+%H:%M %a %d %b"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| output.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| "--:--".to_string());
+
+    if let Ok(mut shell) = shell_state.lock() {
+        for (id, text, click) in [
+            ("waybar-volume", volume, Some("pavucontrol")),
+            ("waybar-backlight", brightness, None),
+            ("waybar-battery", battery, None),
+            ("waybar-clock", clock, None),
+        ] {
+            shell.bar.push_widget(crate::ui::bar::BarWidget {
+                id: id.to_string(),
+                icon: None,
+                text,
+                click: click.map(str::to_string),
+            });
+        }
     }
 }
 
@@ -1389,6 +1471,14 @@ fn process_keyboard_key(
             let consumed = state.shell_state.lock().ok().is_some_and(|mut shell| {
                 crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
             });
+            info!(
+                "TTY keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
+                key,
+                symbol.raw(),
+                name,
+                modifiers,
+                consumed
+            );
             if consumed {
                 FilterResult::Intercept(())
             } else {
@@ -1434,10 +1524,27 @@ fn surface_under_pointer(
             .iter()
             .find(|(_, id)| **id == window.id)
             .map(|(surface, _)| surface.clone())?;
+        let offset = surface_geometry_offset(&surface);
         Some((
             surface,
-            (location.x - x as f64, location.y - y as f64).into(),
+            (
+                location.x - x as f64 + offset.x as f64,
+                location.y - y as f64 + offset.y as f64,
+            )
+                .into(),
         ))
+    })
+}
+
+fn surface_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
+    compositor::with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .map(|geometry| geometry.loc)
+            .unwrap_or_default()
     })
 }
 

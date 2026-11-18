@@ -92,30 +92,16 @@ pub(crate) fn render_ui_elements(
         {
             text(
                 &mut elements,
-                &focused.title.chars().take(48).collect::<String>(),
+                &focused.title.chars().take(60).collect::<String>(),
                 300,
                 8,
                 1,
                 [0.88, 0.89, 0.94, 1.0],
             );
         }
-        let status = format!(
-            "{}% {}",
-            state.battery.percent,
-            state.power_mode.to_ascii_uppercase()
-        );
-        text(
-            &mut elements,
-            &status,
-            width - 180,
-            8,
-            1,
-            [0.72, 0.75, 0.84, 1.0],
-        );
-        let mut widget_x = width - 360;
+        let mut widget_x = crate::ui::bar::widgets_start_x(width, &state.bar.widgets);
         for widget in &state.bar.widgets {
-            let label = widget.icon.as_deref().unwrap_or("").to_owned() + &widget.text;
-            let label = label.chars().take(10).collect::<String>();
+            let label = crate::ui::bar::widget_label(widget);
             text(
                 &mut elements,
                 &label,
@@ -150,23 +136,18 @@ pub(crate) fn render_ui_elements(
         let [x, y, w, h] = state.dock.geometry;
         rect(&mut elements, [x, y, w, h], [0.13, 0.15, 0.22, 0.96]);
         rect(&mut elements, [x, y, w, 2], [0.40, 0.43, 0.56, 1.0]);
-        let slots = state.dock.items.len().max(1) as i32;
-        let slot_width = (w - 20) / slots;
         for (index, item) in state.dock.items.iter().enumerate() {
-            let sx = x + 10 + index as i32 * slot_width;
-            rect(
-                &mut elements,
-                [sx + 4, y + 10, slot_width - 8, h - 20],
-                [0.19, 0.21, 0.30, 1.0],
-            );
-            text(
-                &mut elements,
-                &item.name.chars().take(12).collect::<String>(),
-                sx + 8,
-                y + h / 2 - 3,
-                1,
-                [0.88, 0.89, 0.94, 1.0],
-            );
+            if let Some(item_rect) = state.dock.item_rect(index) {
+                rect(&mut elements, item_rect, [0.19, 0.21, 0.30, 1.0]);
+                text(
+                    &mut elements,
+                    &item.name.chars().take(12).collect::<String>(),
+                    item_rect[0] + 4,
+                    y + h / 2 - 3,
+                    1,
+                    [0.88, 0.89, 0.94, 1.0],
+                );
+            }
         }
     }
 
