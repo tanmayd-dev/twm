@@ -213,7 +213,23 @@ impl ShellState {
             tablet: crate::input::tablet::TabletState::new(),
             pending_closes: Vec::new(),
             pending_configures: false,
+            animation_from: Vec::new(),
+            animation_started: None,
         }
+    }
+
+    pub fn animated_geometry(&self, window: &WindowEntry, now: std::time::Instant) -> [i32; 4] {
+        let Some(started) = self.animation_started else {
+            return window.geometry;
+        };
+        let Some((_, from)) = self.animation_from.iter().find(|(id, _)| *id == window.id) else {
+            return window.geometry;
+        };
+        let progress = (now.duration_since(started).as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - progress) * (1.0 - progress);
+        std::array::from_fn(|i| {
+            (from[i] as f32 + (window.geometry[i] - from[i]) as f32 * eased).round() as i32
+        })
     }
 }
 
