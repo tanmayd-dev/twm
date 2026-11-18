@@ -48,10 +48,6 @@ pub struct PhysicalBackend {
     pub(crate) renderer: GlesRenderer,
     frame_pending: bool,
     input_context: Libinput,
-    // Keep the seat active until the DRM output is dropped. The output manager
-    // restores the previous KMS state during its drop, and libseat must still
-    // own the DRM device for that ioctl to succeed.
-    _session: LibSeatSession,
 }
 
 impl PhysicalBackend {
@@ -160,7 +156,6 @@ impl PhysicalBackend {
             mode_size.1
         );
         Ok(Self {
-            _session: session,
             session_notifier: Some(session_notifier),
             drm_notifier: Some(drm_notifier),
             output,

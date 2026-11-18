@@ -653,8 +653,10 @@ smithay::delegate_data_device!(WaylandState);
 pub struct WaylandServer {
     pub display: Display<WaylandState>,
     pub listening_socket: Option<ListeningSocket>,
-    pub event_loop: EventLoop<'static, WaylandState>,
     pub state: WaylandState,
+    // Drop the DRM state before the event loop: calloop's session notifier keeps
+    // libseat alive until the DRM output's KMS cleanup has run.
+    pub event_loop: EventLoop<'static, WaylandState>,
     pub socket_path: PathBuf,
     nested: Option<(
         winit::WinitGraphicsBackend<GlesRenderer>,
