@@ -118,6 +118,21 @@ fn test_get_state_valid_json() -> anyhow::Result<()> {
 }
 
 #[test]
+fn test_injected_wm_keybinding_changes_active_tag() -> anyhow::Result<()> {
+    let srv = TestServer::start("inject-keybinding")?;
+    let mut conn = srv.connect()?;
+    let injected = send_recv(
+        &mut conn,
+        "inject_key",
+        serde_json::json!({"keysym": "2", "state": "press", "modifiers": "super"}),
+    )?;
+    assert_eq!(injected["result"]["consumed"], true);
+    let state = send_recv(&mut conn, "get_state", serde_json::json!({}))?;
+    assert_eq!(state["result"]["active_tags"], 2);
+    Ok(())
+}
+
+#[test]
 fn test_get_windows_returns_array() -> anyhow::Result<()> {
     let srv = TestServer::start("get-windows")?;
     let mut conn = srv.connect()?;

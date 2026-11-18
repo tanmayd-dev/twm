@@ -70,9 +70,8 @@ pub fn update_focus(
     observer: &Arc<ObserverHub>,
     new_focused_id: Option<u32>,
 ) {
-    let target_id = new_focused_id.or_else(|| {
-        find_top_visible(&state.focus_stack, &state.windows, state.active_tags)
-    });
+    let target_id = new_focused_id
+        .or_else(|| find_top_visible(&state.focus_stack, &state.windows, state.active_tags));
 
     let prev_focused = state.focused_id;
 
@@ -103,6 +102,12 @@ pub fn update_focus(
 
 /// Recompute geometries and visibility for all windows in `ShellState`.
 pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_height: u32) {
+    let now = std::time::Instant::now();
+    let previous_geometries: Vec<(u32, [i32; 4])> = state
+        .windows
+        .iter()
+        .map(|window| (window.id, state.animated_geometry(window, now)))
+        .collect();
     let layout_kind: LayoutKind = state.layout.parse().unwrap_or(LayoutKind::Tile);
 
     // Update visibility flags
@@ -121,6 +126,8 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
 
     if visible_indices.is_empty() {
         state.pending_configures = true;
+        state.animation_from.clear();
+        state.animation_started = None;
         return;
     }
 
@@ -139,6 +146,19 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
     for (slot, &win_idx) in visible_indices.iter().enumerate() {
         state.windows[win_idx].geometry = computed_geometries[slot];
     }
+
+    state.animation_from = state
+        .windows
+        .iter()
+        .filter_map(|window| {
+            let from = previous_geometries
+                .iter()
+                .find(|(id, _)| *id == window.id)?
+                .1;
+            (from != window.geometry).then_some((window.id, from))
+        })
+        .collect();
+    state.animation_started = (!state.animation_from.is_empty()).then_some(now);
 
     state.pending_configures = true;
 }
@@ -204,5 +224,32 @@ mod tests {
 
         assert_eq!(s.windows[0].geometry, [0, 24, 1056, 1056]);
         assert_eq!(s.windows[1].geometry, [1056, 24, 864, 1056]);
+    }
+
+    #[test]
+    fn test_relayout_starts_eased_geometry_transition() {
+        let mut s = ShellState::new();
+        s.windows.push(WindowEntry {
+            id: 1,
+            title: "Animated".into(),
+            app_id: "animated".into(),
+            tag: 1,
+            geometry: [300, 200, 500, 400],
+            floating: false,
+            fullscreen: false,
+            focused: true,
+            visible: true,
+            floating_geometry: None,
+        });
+        recompute_layout(&mut s, [0, 0, 1920, 1080], 24);
+        let target = s.windows[0].geometry;
+        let half = s.animated_geometry(
+            &s.windows[0],
+            std::time::Instant::now() + std::time::Duration::from_millis(80),
+        );
+        assert_eq!(s.animation_from[0].1, [300, 200, 500, 400]);
+        assert_ne!(half, target);
+        assert!(half[0] > target[0] && half[0] < 300);
+        assert!(half[1] > target[1] && half[1] < 200);
     }
 }

@@ -122,8 +122,12 @@ impl HostProcess {
         if let Some(binary) = foot_binary {
             command.arg("--foot-server").arg("--foot-bin").arg(binary);
         }
-        let child = command.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        // The harness does not consume host logs while the test is running.
+        // Piped debug output can fill the OS pipe and block the compositor in
+        // the middle of an IPC request (especially across hot reloads).
+        let child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("failed to spawn {}", twm_host_bin.display()))?;
 

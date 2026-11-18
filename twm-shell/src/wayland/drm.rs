@@ -15,7 +15,14 @@ use smithay::{
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
-        renderer::{element::surface::WaylandSurfaceRenderElement, gles::GlesRenderer},
+        renderer::{
+            element::{
+                render_elements, solid::SolidColorRenderElement,
+                surface::WaylandSurfaceRenderElement,
+            },
+            gles::GlesRenderer,
+            ImportAll,
+        },
         session::{libseat::LibSeatSession, Session},
         udev::UdevBackend,
     },
@@ -36,7 +43,12 @@ type GbmOutputManager = DrmOutputManager<
     (),
     DrmDeviceFd,
 >;
-pub(crate) type SurfaceElement = WaylandSurfaceRenderElement<GlesRenderer>;
+render_elements! {
+    pub(crate) TwmRenderElement<R> where R: ImportAll;
+    Surface=WaylandSurfaceRenderElement<R>,
+    Solid=SolidColorRenderElement,
+}
+pub(crate) type SurfaceElement = TwmRenderElement<GlesRenderer>;
 
 /// Owns the resources required to render one physical output.
 pub struct PhysicalBackend {
@@ -192,7 +204,7 @@ impl PhysicalBackend {
         LibinputInputBackend::new(self.input_context.clone())
     }
 
-    pub fn present(&mut self, elements: &[SurfaceElement]) -> Result<bool> {
+    pub(crate) fn present(&mut self, elements: &[SurfaceElement]) -> Result<bool> {
         if self.frame_pending || !self.output_manager.device().is_active() {
             return Ok(false);
         }

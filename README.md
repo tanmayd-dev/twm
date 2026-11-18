@@ -97,3 +97,29 @@ kill -USR1 $(pidof twm-host)
 # Subscribe to real-time events
 cargo run -p twm-ctl -- subscribe battery_alert tag_changed
 ```
+
+### Default keyboard controls
+
+Bindings follow the Super-based layout used by `dwl` in `~/.local/src/dwl`.
+
+| Binding | Action |
+| --- | --- |
+| `Super+Return` | Open `footclient`, falling back to `foot` |
+| `Super+Shift+Return` | Open `fuzzel`, falling back to `wofi` or `bemenu-run` |
+| `Super+j` / `Super+k` | Focus next / previous visible window |
+| `Super+Shift+j` / `Super+Shift+k` | Move focused window through the visible stack |
+| `Super+1` … `Super+9` | View a tag; add `Shift` to move the focused window there |
+| `Super+Ctrl+1` … `Super+Ctrl+9` | Toggle a tag in the view |
+| `Super+Space` | Cycle tile, monocle, float, and grid layouts |
+| `Super+f` / `Super+Shift+Space` | Toggle fullscreen / floating |
+| `Super+h` / `Super+l` | Decrease / increase the master area |
+| `Super+i` / `Super+d` | Add / remove a master window |
+| `Super+Ctrl+Arrow` | Resize the focused window as a floating window |
+| `Super+b` | Toggle the status bar |
+| `Super+p` | Open Spotlight; type to search, Enter to open, Escape to close |
+| `Super+Shift+c` | Close the focused window |
+| `Super+Shift+q` | Quit the compositor |
+
+The bar's tag indicators switch workspaces, its `X` closes the focused window,
+and dock items launch their configured command. Tiling geometry transitions use
+a short ease-out animation. These controls work in nested and DRM sessions.
