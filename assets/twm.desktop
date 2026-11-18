@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=twm
+Comment=Suckless, high-performance Wayland compositor
+Exec=@STARTTWM@ --drm
+Type=Application
+DesktopNames=twm

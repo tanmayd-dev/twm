@@ -1,7 +1,7 @@
 //! twm-host — static supervisor binary (~800 LOC target)
 //!
 //! Responsibilities:
-//! - Parse CLI args (--headless, --winit)
+//! - Parse CLI args (--drm, --headless, --winit)
 //! - Install signal handler for SIGUSR1 → triggers shell hot-reload
 //! - Manage libloading lifecycle: load, tick, handoff, reload, drop
 //! - Keep the Wayland display socket alive across reloads
@@ -32,12 +32,16 @@ mod backend;
     version
 )]
 struct Args {
+    /// Run on a physical DRM/KMS output (the default backend)
+    #[arg(long, default_value_t = false, conflicts_with_all = ["headless", "winit"])]
+    drm: bool,
+
     /// Run in headless mode (no real display, for testing)
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "winit")]
     headless: bool,
 
     /// Run in winit nested mode (render into an existing window)
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "headless")]
     winit: bool,
 
     /// Wayland socket name (e.g. wayland-1 or custom test socket name)
@@ -820,10 +824,16 @@ fn find_default_shell_lib() -> PathBuf {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    // The shell is loaded as a separate cdylib and owns a separate `log`
+    // logger instance. Pass the selected level through the process environment
+    // so Smithay logs emitted from the shell use the same verbosity.
+    env::set_var("TWM_LOG_LEVEL", &args.log_level);
+
     // Set up logging
     env_logger::Builder::new()
         .filter_level(args.log_level.parse().unwrap_or(log::LevelFilter::Info))
         .init();
+    info!("Log level: {}", args.log_level);
 
     // Install signal handlers
     let sigusr1_action = SigAction::new(
@@ -845,7 +855,9 @@ fn main() -> Result<()> {
     }
 
     // Determine backend mode
-    let backend_mode = if args.headless {
+    let backend_mode = if args.drm {
+        backend::BackendMode::Drm
+    } else if args.headless {
         backend::BackendMode::Headless
     } else if args.winit {
         backend::BackendMode::Winit

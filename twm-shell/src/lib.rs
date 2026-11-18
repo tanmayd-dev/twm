@@ -31,6 +31,18 @@ use std::sync::{Arc, Mutex};
 
 static WL_SOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+fn init_shell_logger() {
+    // The shell is a cdylib loaded by twm-host, so its `log` crate has its
+    // own logger even when the host already initialized one.
+    let level = std::env::var("TWM_LOG_LEVEL")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(log::LevelFilter::Info);
+    let _ = env_logger::Builder::new()
+        .filter_level(level)
+        .try_init();
+}
+
 // ---------------------------------------------------------------------------
 // Core state
 // ---------------------------------------------------------------------------
@@ -288,8 +300,7 @@ pub struct HostState {
 /// alive for the lifetime of the returned handle.
 #[no_mangle]
 pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellHandle {
-    // Initialise logger (best-effort; ignore if already set)
-    let _ = env_logger::try_init();
+    init_shell_logger();
 
     if host_ptr.is_null() {
         error!("twm_shell_init called with null host_ptr");
@@ -298,7 +309,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
 
     info!("twm_shell_init called");
 
-    let _backend_mode = unsafe { (*host_ptr).backend_mode };
+    let backend_mode = unsafe { (*host_ptr).backend_mode };
 
     let explicit_ipc_path: Option<std::path::PathBuf> =
         if !unsafe { (*host_ptr).ipc_socket }.is_null() {
@@ -346,7 +357,7 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
         &wl_sock_name,
         Arc::clone(&state),
         Arc::clone(&observer),
-        _backend_mode == 2,
+        backend_mode,
     ) {
         Ok(srv) => {
             let srv_ptr = Box::into_raw(Box::new(srv));
@@ -482,8 +493,7 @@ pub unsafe extern "C" fn twm_shell_cancel_handoff(handle: *mut ShellHandle) {
 /// `state` must be a valid non-null `*mut HandoffState` from `twm_shell_handoff`.
 #[no_mangle]
 pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut ShellHandle {
-    // Initialise logger (best-effort)
-    let _ = env_logger::try_init();
+    init_shell_logger();
 
     if state.is_null() {
         error!("twm_shell_resume called with null state");
