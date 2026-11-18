@@ -824,10 +824,16 @@ fn find_default_shell_lib() -> PathBuf {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    // The shell is loaded as a separate cdylib and owns a separate `log`
+    // logger instance. Pass the selected level through the process environment
+    // so Smithay logs emitted from the shell use the same verbosity.
+    env::set_var("TWM_LOG_LEVEL", &args.log_level);
+
     // Set up logging
     env_logger::Builder::new()
         .filter_level(args.log_level.parse().unwrap_or(log::LevelFilter::Info))
         .init();
+    info!("Log level: {}", args.log_level);
 
     // Install signal handlers
     let sigusr1_action = SigAction::new(
