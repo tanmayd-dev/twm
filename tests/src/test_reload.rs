@@ -63,6 +63,7 @@ fn test_ffi_init_returns_valid_handle() {
         backend_mode: 1, // headless
         wayland_socket: std::ptr::null(),
         ipc_socket: sock_cstr.as_ptr(),
+        request_quit: None,
     };
 
     let handle = unsafe { twm_shell_init(&mut host as *mut HostState) };
@@ -98,6 +99,7 @@ fn test_ffi_handoff_resume_roundtrip() {
         backend_mode: 1,
         wayland_socket: std::ptr::null(),
         ipc_socket: sock_cstr.as_ptr(),
+        request_quit: None,
     };
     let handle = unsafe { twm_shell_init(&mut host as *mut HostState) };
     assert!(!handle.is_null());

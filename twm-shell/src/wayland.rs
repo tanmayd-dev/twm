@@ -13,9 +13,25 @@
 use anyhow::{anyhow, Result};
 use log::{debug, error, info};
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::{
+        input::{AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent},
+        renderer::{
+            element::{
+                surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+                Kind,
+            },
+            gles::GlesRenderer,
+            utils::{draw_render_elements, on_commit_buffer_handler},
+            Color32F, Frame, Renderer,
+        },
+        winit::{self, WinitEvent},
+    },
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
-    input::{Seat, SeatHandler, SeatState},
+    input::{
+        keyboard::FilterResult,
+        pointer::{ButtonEvent, MotionEvent},
+        Seat, SeatHandler, SeatState,
+    },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::EventLoop,
@@ -26,28 +42,33 @@ use smithay::{
             Client, Display, ListeningSocket, Resource,
         },
     },
-    utils::{Serial, Size, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Serial, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            self, CompositorClientState, CompositorHandler,
-            CompositorState,
+            self, with_surface_tree_downward, CompositorClientState, CompositorHandler,
+            CompositorState, SurfaceAttributes, TraversalAction,
         },
         output::OutputHandler,
+        selection::{
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            },
+            SelectionHandler,
+        },
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+            XdgShellState, XdgToplevelSurfaceData,
         },
         shm::{ShmHandler, ShmState},
     },
 };
+use std::time::Instant;
 use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-
-
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::{ShellState, WindowEntry};
@@ -99,6 +120,7 @@ pub struct WaylandState {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub shm_state: ShmState,
+    pub data_device_state: DataDeviceState,
     pub seat_state: SeatState<Self>,
     pub seat: Seat<Self>,
     pub output: Output,
@@ -107,9 +129,82 @@ pub struct WaylandState {
     pub window_counter: u32,
     pub window_map: HashMap<WlSurface, u32>,
     pub known_toplevels: HashMap<WlSurface, ToplevelSurface>,
+    pub popup_locations: Vec<(PopupSurface, Rectangle<i32, Logical>)>,
 }
 
 impl WaylandState {
+    fn popup_rect(
+        &self,
+        parent: Option<&WlSurface>,
+        geometry: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let parent_geometry_offset = parent
+            .map(|parent| {
+                compositor::with_states(parent, |states| {
+                    states
+                        .cached_state
+                        .get::<SurfaceCachedState>()
+                        .current()
+                        .geometry
+                        .map(|geometry| geometry.loc)
+                        .unwrap_or_default()
+                })
+            })
+            .unwrap_or_default();
+        let parent_location = parent
+            .and_then(|parent| {
+                self.popup_locations
+                    .iter()
+                    .find(|(popup, _)| popup.wl_surface() == parent)
+                    .map(|(_, rect)| rect.loc)
+            })
+            .or_else(|| {
+                parent.and_then(|parent| {
+                    self.window_map.get(parent).and_then(|id| {
+                        self.shell_state.lock().ok().and_then(|shell| {
+                            shell
+                                .windows
+                                .iter()
+                                .find(|window| window.id == *id)
+                                .map(|window| Point::from((window.geometry[0], window.geometry[1])))
+                        })
+                    })
+                })
+            })
+            .unwrap_or_default();
+
+        Rectangle::new(
+            (
+                parent_location.x + parent_geometry_offset.x + geometry.loc.x,
+                parent_location.y + parent_geometry_offset.y + geometry.loc.y,
+            )
+                .into(),
+            geometry.size,
+        )
+    }
+
+    fn resize_output(&mut self, size: Size<i32, Physical>) {
+        let mode = Mode {
+            size,
+            refresh: 60_000,
+        };
+        self.output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        self.output.set_preferred(mode);
+        if let Ok(mut shell) = self.shell_state.lock() {
+            crate::wm::recompute_layout(
+                &mut shell,
+                [0, 0, size.w, size.h],
+                crate::config::BAR_HEIGHT,
+            );
+        }
+        self.reconfigure_windows();
+    }
+
     fn register_toplevel_surface(&mut self, wl_surface: &WlSurface) {
         self.window_counter += 1;
         let id = self.window_counter;
@@ -152,10 +247,13 @@ impl WaylandState {
 
         info!("Mapped window #{id}: title='{title_str}', app_id='{app_id_str}'");
 
-        let client_pid = wl_surface.client().and_then(|c| {
-            c.get_data::<ClientState>()
-                .map(|cs| cs.pid.load(std::sync::atomic::Ordering::Relaxed))
-        }).filter(|&pid| pid > 0);
+        let client_pid = wl_surface
+            .client()
+            .and_then(|c| {
+                c.get_data::<ClientState>()
+                    .map(|cs| cs.pid.load(std::sync::atomic::Ordering::Relaxed))
+            })
+            .filter(|&pid| pid > 0);
 
         if crate::power::is_game_app(&app_id_str) {
             if let Some(pid) = client_pid {
@@ -175,6 +273,9 @@ impl WaylandState {
         });
 
         self.reconfigure_windows();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, Some(wl_surface.clone()), 0.into());
+        }
     }
 
     pub fn reconfigure_windows(&mut self) {
@@ -220,10 +321,13 @@ impl WaylandState {
             })
             .unwrap_or((None, None));
 
-            let client_pid = surface.client().and_then(|c| {
-                c.get_data::<ClientState>()
-                    .map(|cs| cs.pid.load(std::sync::atomic::Ordering::Relaxed))
-            }).filter(|&pid| pid > 0);
+            let client_pid = surface
+                .client()
+                .and_then(|c| {
+                    c.get_data::<ClientState>()
+                        .map(|cs| cs.pid.load(std::sync::atomic::Ordering::Relaxed))
+                })
+                .filter(|&pid| pid > 0);
 
             let mut detected_game = None;
             if let Ok(mut s) = self.shell_state.lock() {
@@ -245,7 +349,10 @@ impl WaylandState {
                         }
                     }
                     if changed {
-                        debug!("Updated window #{id}: title='{}', app_id='{}'", w.title, w.app_id);
+                        debug!(
+                            "Updated window #{id}: title='{}', app_id='{}'",
+                            w.title, w.app_id
+                        );
                     }
                 }
                 if detected_game.is_some() {
@@ -279,12 +386,18 @@ impl WaylandState {
             }
             if unmapped_game {
                 let remaining_games = if let Ok(s) = self.shell_state.lock() {
-                    s.windows.iter().any(|w| crate::power::is_game_app(&w.app_id))
+                    s.windows
+                        .iter()
+                        .any(|w| crate::power::is_game_app(&w.app_id))
                 } else {
                     false
                 };
                 if !remaining_games {
-                    crate::power::stop_game_mode(&self.shell_state, &self.observer, "game_window_closed");
+                    crate::power::stop_game_mode(
+                        &self.shell_state,
+                        &self.observer,
+                        "game_window_closed",
+                    );
                 }
             }
             self.observer.broadcast(TwmEvent::WindowUnmapped { id });
@@ -312,9 +425,11 @@ impl CompositorHandler for WaylandState {
         // S2 Fix: track mapped state on surface commits.
         // A toplevel is mapped when a buffer is attached, and unmapped on null buffer commit.
         if self.known_toplevels.contains_key(surface) {
-            let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
-                s.buffer().is_some()
-            }).unwrap_or(false);
+            let has_buffer =
+                smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| {
+                    s.buffer().is_some()
+                })
+                .unwrap_or(false);
 
             if has_buffer {
                 if !self.window_map.contains_key(surface) {
@@ -345,24 +460,51 @@ impl XdgShellHandler for WaylandState {
         surface.send_configure();
         // S2 Fix: store as known toplevel, but do not register into window list
         // until the client commits its first buffer.
-        self.known_toplevels.insert(surface.wl_surface().clone(), surface);
+        self.known_toplevels
+            .insert(surface.wl_surface().clone(), surface);
     }
 
-    fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let geometry = positioner.get_geometry();
+        surface.with_pending_state(|state| state.geometry = geometry);
+        if let Err(error) = surface.send_configure() {
+            debug!("Could not configure popup: {error}");
+        }
+        let rect = self.popup_rect(surface.get_parent_surface().as_ref(), geometry);
+        self.popup_locations.push((surface, rect));
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.popup_locations
+            .retain(|(popup, _)| popup.wl_surface() != surface.wl_surface());
+    }
 
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
 
     fn reposition_request(
         &mut self,
-        _surface: PopupSurface,
-        _positioner: PositionerState,
-        _token: u32,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
     ) {
+        let geometry = positioner.get_geometry();
+        surface.with_pending_state(|state| state.geometry = geometry);
+        surface.send_repositioned(token);
+        let rect = self.popup_rect(surface.get_parent_surface().as_ref(), geometry);
+        if let Some((_, current)) = self
+            .popup_locations
+            .iter_mut()
+            .find(|(popup, _)| popup.wl_surface() == surface.wl_surface())
+        {
+            *current = rect;
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.known_toplevels.remove(surface.wl_surface());
         self.unregister_toplevel(surface.wl_surface());
+        self.popup_locations
+            .retain(|(popup, _)| popup.get_parent_surface().as_ref() != Some(surface.wl_surface()));
     }
 }
 
@@ -393,11 +535,28 @@ impl SeatHandler for WaylandState {
 
 impl OutputHandler for WaylandState {}
 
+impl SelectionHandler for WaylandState {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for WaylandState {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for WaylandState {}
+
+impl ServerDndGrabHandler for WaylandState {
+    fn send(&mut self, _mime_type: String, _fd: std::os::fd::OwnedFd, _seat: Seat<Self>) {}
+}
+
 delegate_compositor!(WaylandState);
 delegate_xdg_shell!(WaylandState);
 delegate_shm!(WaylandState);
 delegate_seat!(WaylandState);
 delegate_output!(WaylandState);
+smithay::delegate_data_device!(WaylandState);
 
 // ---------------------------------------------------------------------------
 // Wayland Server Wrapper
@@ -409,6 +568,11 @@ pub struct WaylandServer {
     pub event_loop: EventLoop<'static, WaylandState>,
     pub state: WaylandState,
     pub socket_path: PathBuf,
+    nested: Option<(
+        winit::WinitGraphicsBackend<GlesRenderer>,
+        winit::WinitEventLoop,
+    )>,
+    started_at: Instant,
 }
 
 impl WaylandServer {
@@ -416,30 +580,36 @@ impl WaylandServer {
         socket_name_or_path: &str,
         shell_state: Arc<Mutex<ShellState>>,
         observer: Arc<ObserverHub>,
+        nested: bool,
     ) -> Result<Self> {
         info!("Creating WaylandServer with socket target: '{socket_name_or_path}'");
 
         let event_loop = EventLoop::try_new()
             .map_err(|e| anyhow!("Failed to create calloop event loop: {e}"))?;
-        let display = Display::new()
-            .map_err(|e| anyhow!("Failed to create wayland Display: {e}"))?;
+        let display =
+            Display::new().map_err(|e| anyhow!("Failed to create wayland Display: {e}"))?;
         let dh = display.handle();
 
         // Initialize Smithay compositor globals
         let compositor_state = CompositorState::new::<WaylandState>(&dh);
         let xdg_shell_state = XdgShellState::new::<WaylandState>(&dh);
         let shm_state = ShmState::new::<WaylandState>(&dh, vec![]);
+        let data_device_state = DataDeviceState::new::<WaylandState>(&dh);
         let mut seat_state = SeatState::new();
-        let seat = seat_state.new_wl_seat(&dh, "seat0");
+        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        seat.add_keyboard(Default::default(), 200, 25)
+            .map_err(|e| anyhow!("Failed to initialize nested keyboard: {e}"))?;
+        seat.add_pointer();
 
         // Output global
+        let output_name = if nested { "twm-nested-1" } else { "HEADLESS-1" };
         let output = Output::new(
-            "HEADLESS-1".to_string(),
+            output_name.to_string(),
             PhysicalProperties {
                 size: Size::from((1920, 1080)),
                 subpixel: Subpixel::HorizontalRgb,
                 make: "twm".to_string(),
-                model: "Headless".to_string(),
+                model: if nested { "Nested" } else { "Headless" }.to_string(),
             },
         );
         let _output_global = output.create_global::<WaylandState>(&dh);
@@ -486,19 +656,24 @@ impl WaylandServer {
                 .map_err(|e| anyhow!("Failed to bind Wayland socket at {}: {e}", path.display()))?;
             (sock, path)
         } else {
-            let sock = ListeningSocket::bind(socket_name_or_path)
-                .map_err(|e| anyhow!("Failed to bind Wayland socket '{socket_name_or_path}': {e}"))?;
+            let sock = ListeningSocket::bind(socket_name_or_path).map_err(|e| {
+                anyhow!("Failed to bind Wayland socket '{socket_name_or_path}': {e}")
+            })?;
             let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
             let path = PathBuf::from(xdg).join(socket_name_or_path);
             (sock, path)
         };
 
-        info!("Wayland listening socket bound at: {}", socket_path.display());
+        info!(
+            "Wayland listening socket bound at: {}",
+            socket_path.display()
+        );
 
-        let wayland_state = WaylandState {
+        let mut wayland_state = WaylandState {
             compositor_state,
             xdg_shell_state,
             shm_state,
+            data_device_state,
             seat_state,
             seat,
             output,
@@ -507,13 +682,26 @@ impl WaylandServer {
             window_counter: 0,
             window_map: HashMap::new(),
             known_toplevels: HashMap::new(),
+            popup_locations: Vec::new(),
         };
 
         // Update initial shell state
         if let Ok(mut s) = shell_state.lock() {
-            s.output = "HEADLESS-1".to_string();
+            s.output = output_name.to_string();
             s.status = "running".to_string();
             s.wayland_socket = Some(socket_path.to_string_lossy().to_string());
+        }
+
+        let nested_backend = if nested {
+            Some(
+                winit::init::<GlesRenderer>()
+                    .map_err(|e| anyhow!("Failed to initialize nested graphics backend: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if let Some((backend, _)) = nested_backend.as_ref() {
+            wayland_state.resize_output(backend.window_size());
         }
 
         Ok(WaylandServer {
@@ -522,11 +710,81 @@ impl WaylandServer {
             event_loop,
             state: wayland_state,
             socket_path,
+            nested: nested_backend,
+            started_at: Instant::now(),
         })
     }
 
     /// Dispatch pending Wayland requests and event loop timers.
     pub fn dispatch(&mut self) -> Result<()> {
+        let nested_size = self
+            .nested
+            .as_ref()
+            .map(|(backend, _)| backend.window_size());
+        if let Some((_, event_loop)) = self.nested.as_mut() {
+            let state = &mut self.state;
+            let mut close_requested = false;
+            event_loop.dispatch_new_events(|event| match event {
+                WinitEvent::CloseRequested => close_requested = true,
+                WinitEvent::Resized { size, .. } => state.resize_output(size),
+                WinitEvent::Input(InputEvent::Keyboard { event }) => {
+                    if let Some(keyboard) = state.seat.get_keyboard() {
+                        keyboard.input::<(), _>(
+                            state,
+                            event.key_code(),
+                            event.state(),
+                            0.into(),
+                            0,
+                            |_, _, _| FilterResult::Forward,
+                        );
+                    }
+                }
+                WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
+                    let physical_size = nested_size.unwrap_or_default();
+                    let size: Size<i32, Logical> = (physical_size.w, physical_size.h).into();
+                    let location = event.position_transformed(size);
+                    let focused = surface_under_pointer(state, location);
+                    if let Some(pointer) = state.seat.get_pointer() {
+                        pointer.motion(
+                            state,
+                            focused
+                                .as_ref()
+                                .map(|(surface, local)| (surface.clone(), *local)),
+                            &MotionEvent {
+                                location,
+                                serial: 0.into(),
+                                time: event.time() as u32,
+                            },
+                        );
+                        pointer.frame(state);
+                    }
+                    if let (Some((surface, _)), Some(keyboard)) =
+                        (focused, state.seat.get_keyboard())
+                    {
+                        keyboard.set_focus(state, Some(surface), 0.into());
+                    }
+                }
+                WinitEvent::Input(InputEvent::PointerButton { event }) => {
+                    if let Some(pointer) = state.seat.get_pointer() {
+                        pointer.button(
+                            state,
+                            &ButtonEvent {
+                                serial: 0.into(),
+                                time: event.time() as u32,
+                                button: event.button_code(),
+                                state: event.state(),
+                            },
+                        );
+                        pointer.frame(state);
+                    }
+                }
+                _ => {}
+            });
+            if close_requested {
+                return Err(anyhow!("Nested compositor window was closed"));
+            }
+        }
+
         // Accept incoming client connections
         if let Some(ref socket) = self.listening_socket {
             while let Ok(Some(stream)) = socket.accept() {
@@ -536,11 +794,17 @@ impl WaylandServer {
                     pid: std::sync::atomic::AtomicI32::new(0),
                     shell_state: Some(Arc::clone(&self.state.shell_state)),
                 });
-                match self.display.handle().insert_client(stream, client_state.clone()) {
+                match self
+                    .display
+                    .handle()
+                    .insert_client(stream, client_state.clone())
+                {
                     Ok(client) => {
                         if let Ok(cred) = client.get_credentials(&self.display.handle()) {
                             let pid = cred.pid;
-                            client_state.pid.store(pid, std::sync::atomic::Ordering::Relaxed);
+                            client_state
+                                .pid
+                                .store(pid, std::sync::atomic::Ordering::Relaxed);
                             if pid > 1 && pid != std::process::id() as i32 {
                                 if let Ok(mut s) = self.state.shell_state.lock() {
                                     if !s.background_pids.contains(&pid) {
@@ -591,13 +855,134 @@ impl WaylandServer {
             .event_loop
             .dispatch(Some(std::time::Duration::from_millis(0)), &mut self.state);
 
+        self.render_nested()?;
+
         Ok(())
     }
+
+    fn render_nested(&mut self) -> Result<()> {
+        let Some((backend, _)) = self.nested.as_mut() else {
+            return Ok(());
+        };
+
+        let size = backend.window_size();
+        let damage = Rectangle::from_size(size);
+        let (renderer, mut framebuffer) = backend
+            .bind()
+            .map_err(|e| anyhow!("Failed to bind nested framebuffer: {e}"))?;
+        let toplevels = self.state.xdg_shell_state.toplevel_surfaces();
+        let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+        for surface in toplevels {
+            let location = self
+                .state
+                .window_map
+                .get(surface.wl_surface())
+                .and_then(|id| {
+                    self.state.shell_state.lock().ok().and_then(|shell| {
+                        shell
+                            .windows
+                            .iter()
+                            .find(|w| w.id == *id)
+                            .map(|w| (w.geometry[0], w.geometry[1]))
+                    })
+                })
+                .unwrap_or((0, 0));
+            elements.extend(render_elements_from_surface_tree(
+                renderer,
+                surface.wl_surface(),
+                location,
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        for (surface, geometry) in self.state.popup_locations.iter() {
+            elements.extend(render_elements_from_surface_tree(
+                renderer,
+                surface.wl_surface(),
+                (geometry.loc.x, geometry.loc.y),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+
+        let mut frame = renderer
+            .render(&mut framebuffer, size, Transform::Flipped180)
+            .map_err(|e| anyhow!("Failed to start nested render frame: {e}"))?;
+        frame
+            .clear(Color32F::new(0.08, 0.10, 0.14, 1.0), &[damage])
+            .map_err(|e| anyhow!("Failed to clear nested frame: {e}"))?;
+        draw_render_elements(&mut frame, 1.0, &elements, &[damage])
+            .map_err(|e| anyhow!("Failed to draw nested surfaces: {e}"))?;
+        let _ = frame
+            .finish()
+            .map_err(|e| anyhow!("Failed to finish nested frame: {e}"))?;
+
+        let frame_time = self.started_at.elapsed().as_millis() as u32;
+        for surface in self.state.xdg_shell_state.toplevel_surfaces() {
+            send_frames_surface_tree(surface.wl_surface(), frame_time);
+        }
+        for (surface, _) in self.state.popup_locations.iter() {
+            send_frames_surface_tree(surface.wl_surface(), frame_time);
+        }
+
+        drop(framebuffer);
+        backend
+            .submit(Some(&[damage]))
+            .map_err(|e| anyhow!("Failed to present nested frame: {e}"))
+    }
+}
+
+fn surface_under_pointer(
+    state: &WaylandState,
+    location: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>)> {
+    for (surface, popup_geometry) in state.popup_locations.iter().rev() {
+        if location.x >= popup_geometry.loc.x as f64
+            && location.y >= popup_geometry.loc.y as f64
+            && location.x < (popup_geometry.loc.x + popup_geometry.size.w) as f64
+            && location.y < (popup_geometry.loc.y + popup_geometry.size.h) as f64
+        {
+            return Some((
+                surface.wl_surface().clone(),
+                (
+                    location.x - popup_geometry.loc.x as f64,
+                    location.y - popup_geometry.loc.y as f64,
+                )
+                    .into(),
+            ));
+        }
+    }
+    let shell = state.shell_state.lock().ok()?;
+    shell.windows.iter().rev().find_map(|window| {
+        let [x, y, width, height] = window.geometry;
+        if !window.visible
+            || location.x < x as f64
+            || location.y < y as f64
+            || location.x >= (x + width) as f64
+            || location.y >= (y + height) as f64
+        {
+            return None;
+        }
+        let surface = state
+            .window_map
+            .iter()
+            .find(|(_, id)| **id == window.id)
+            .map(|(surface, _)| surface.clone())?;
+        Some((
+            surface,
+            (location.x - x as f64, location.y - y as f64).into(),
+        ))
+    })
 }
 
 impl Drop for WaylandServer {
     fn drop(&mut self) {
-        info!("Dropping WaylandServer (cleaning up {})", self.socket_path.display());
+        info!(
+            "Dropping WaylandServer (cleaning up {})",
+            self.socket_path.display()
+        );
         if let Ok(mut s) = self.state.shell_state.lock() {
             if !s.paused_pids.is_empty() {
                 crate::power::resume_clients(&s.paused_pids);
@@ -612,4 +997,24 @@ impl Drop for WaylandServer {
             let _ = std::fs::remove_file(&lock_path);
         }
     }
+}
+
+fn send_frames_surface_tree(surface: &WlSurface, time: u32) {
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |_surface, states, &()| {
+            for callback in states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .drain(..)
+            {
+                callback.done(time);
+            }
+        },
+        |_, _, &()| true,
+    );
 }

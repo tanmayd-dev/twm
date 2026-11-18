@@ -117,7 +117,8 @@ impl HostProcess {
             .arg("--shell-lib")
             .arg(&shell_lib)
             .arg("--log-level")
-            .arg("debug");
+            .arg("debug")
+            .arg("--no-autostart");
         if let Some(binary) = foot_binary {
             command.arg("--foot-server").arg("--foot-bin").arg(binary);
         }
@@ -195,11 +196,23 @@ impl HostProcess {
     }
 
     pub fn reload(&self) -> Result<()> {
+        let before = self.twmctl(&["get", "state"])?["reload_count"]
+            .as_u64()
+            .unwrap_or(0);
         let resp = self.twmctl(&["reload"])?;
         assert_eq!(resp["success"], true, "twmctl reload returned non-success");
-        // Give the hot reload a brief moment to cycle
-        std::thread::sleep(Duration::from_millis(150));
-        Ok(())
+        // The IPC socket is rebound during reload. Wait for the new shell
+        // generation to answer instead of racing that short disconnect window.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(state) = self.twmctl(&["get", "state"]) {
+                if state["reload_count"].as_u64().unwrap_or(0) > before {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Err(anyhow!("twm-host did not resume IPC after hot-reload"))
     }
 }
 

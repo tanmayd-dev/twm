@@ -48,6 +48,10 @@ struct Args {
     #[arg(long, short = 's')]
     startup: Option<String>,
 
+    /// Do not run ~/.local/bin/twm-autostart when no startup command is given
+    #[arg(long, default_value_t = false)]
+    no_autostart: bool,
+
     /// IPC socket path (overrides $XDG_RUNTIME_DIR/twm-ipc.sock)
     #[arg(long)]
     ipc_socket: Option<PathBuf>,
@@ -75,6 +79,10 @@ struct Args {
 
 static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_quit() {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+}
 
 extern "C" fn handle_sigusr1(_: libc::c_int) {
     RELOAD_REQUESTED.store(true, Ordering::SeqCst);
@@ -109,6 +117,7 @@ pub struct HostState {
     pub wayland_socket: *const libc::c_char,
     /// IPC socket path ($XDG_RUNTIME_DIR/twm-ipc.sock)
     pub ipc_socket: *const libc::c_char,
+    pub request_quit: Option<extern "C" fn()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +215,10 @@ struct Supervisor {
     generation: u64,
     foot: FootDaemon,
     startup_cmd: Option<String>,
+    wayland_display_value: String,
+    parent_wayland_display: Option<std::ffi::OsString>,
+    parent_session_type: Option<std::ffi::OsString>,
+    run_autostart: bool,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -524,7 +537,6 @@ impl Supervisor {
         } else {
             wayland_sock.clone()
         };
-        env::set_var("WAYLAND_DISPLAY", &wayland_display_val);
         env::set_var("TWM_IPC_SOCKET", &ipc_sock);
 
         let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
@@ -536,6 +548,7 @@ impl Supervisor {
             backend_mode,
             wayland_socket: std::ptr::null(),
             ipc_socket: std::ptr::null(),
+            request_quit: Some(request_quit),
         });
         host_state.wayland_socket = wayland_socket_cstr.as_ptr();
         host_state.ipc_socket = ipc_socket_cstr.as_ptr();
@@ -550,7 +563,28 @@ impl Supervisor {
             generation: 0,
             foot,
             startup_cmd,
+            run_autostart: true,
+            wayland_display_value: wayland_display_val,
+            parent_wayland_display: env::var_os("WAYLAND_DISPLAY"),
+            parent_session_type: env::var_os("XDG_SESSION_TYPE"),
         })
+    }
+
+    fn initialize_shell(&mut self, library: &ShellLib) -> *mut ShellHandle {
+        // Initialize nested Winit while the parent display variables are still
+        // visible. Export our own socket only after Winit has connected to it.
+        match self.parent_wayland_display.as_ref() {
+            Some(value) => env::set_var("WAYLAND_DISPLAY", value),
+            None => env::remove_var("WAYLAND_DISPLAY"),
+        }
+        match self.parent_session_type.as_ref() {
+            Some(value) => env::set_var("XDG_SESSION_TYPE", value),
+            None => env::remove_var("XDG_SESSION_TYPE"),
+        }
+        let handle = unsafe { (library.init)(self.host_state.as_mut() as *mut HostState) };
+        env::set_var("WAYLAND_DISPLAY", &self.wayland_display_value);
+        env::set_var("XDG_SESSION_TYPE", "wayland");
+        handle
     }
 
     /// Load a new shell library generation.
@@ -582,9 +616,7 @@ impl Supervisor {
         self.host_state.ipc_socket = self.ipc_socket_cstr.as_ptr();
 
         let mut shell_lib = Some(self.load_shell()?);
-        let mut handle: *mut ShellHandle = unsafe {
-            (shell_lib.as_ref().unwrap().init)(self.host_state.as_mut() as *mut HostState)
-        };
+        let mut handle: *mut ShellHandle = self.initialize_shell(shell_lib.as_ref().unwrap());
         if handle.is_null() {
             return Err(anyhow!("twm_shell_init returned null"));
         }
@@ -592,13 +624,17 @@ impl Supervisor {
 
         let mut startup_child: Option<std::process::Child> = None;
         let startup_cmd = self.startup_cmd.clone().or_else(|| {
-            let home = env::var("HOME").unwrap_or_default();
-            let p = PathBuf::from(&home).join(".local/bin/twm-autostart");
-            if p.is_file() {
-                Some(format!("{} <&-", p.display()))
-            } else {
-                None
-            }
+            self.run_autostart
+                .then(|| {
+                    let home = env::var("HOME").unwrap_or_default();
+                    let p = PathBuf::from(&home).join(".local/bin/twm-autostart");
+                    if p.is_file() {
+                        Some(format!("{} <&-", p.display()))
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
         });
 
         if let Some(ref cmd) = startup_cmd {
@@ -646,8 +682,7 @@ impl Supervisor {
                     Err(e) => {
                         error!("Hot-reload failed: {e}; re-initialising fresh shell.");
                         let fresh_lib = self.load_shell()?;
-                        let fresh_handle =
-                            unsafe { (fresh_lib.init)(self.host_state.as_mut() as *mut HostState) };
+                        let fresh_handle = self.initialize_shell(&fresh_lib);
                         if fresh_handle.is_null() {
                             return Err(anyhow!(
                                 "Failed to initialize fresh shell after reload failure"
@@ -842,8 +877,9 @@ fn main() -> Result<()> {
         env::var_os("TWM_FOOT_BIN")
             .map(PathBuf::from)
             .unwrap_or(args.foot_bin),
-        args.startup
-            .or_else(|| env::var("TWM_STARTUP_CMD").ok()),
+        args.startup.or_else(|| env::var("TWM_STARTUP_CMD").ok()),
     )?;
+    supervisor.run_autostart = !args.no_autostart;
+
     supervisor.run(backend)
 }
