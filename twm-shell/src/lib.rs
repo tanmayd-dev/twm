@@ -89,6 +89,8 @@ pub struct ShellState {
     /// Active primary output name
     #[serde(default = "default_output")]
     pub output: String,
+    #[serde(default = "default_output_size")]
+    pub output_size: [i32; 2],
     /// Compositor status
     #[serde(default = "default_status")]
     pub status: String,
@@ -142,10 +144,19 @@ pub struct ShellState {
     /// Flag indicating that toplevel geometries/states need reconfiguring
     #[serde(skip)]
     pub pending_configures: bool,
+    /// Starting geometries for the current 160 ms ease-out layout transition.
+    #[serde(skip)]
+    pub animation_from: Vec<(u32, [i32; 4])>,
+    #[serde(skip)]
+    pub animation_started: Option<std::time::Instant>,
 }
 
 fn default_output() -> String {
     "HEADLESS-1".to_string()
+}
+
+fn default_output_size() -> [i32; 2] {
+    [1920, 1080]
 }
 
 fn default_status() -> String {
@@ -183,6 +194,7 @@ impl ShellState {
             wayland_socket: None,
             wayland_server_ptr: 0,
             output: default_output(),
+            output_size: default_output_size(),
             status: default_status(),
             mfact: default_mfact(),
             nmaster: default_nmaster(),
@@ -403,6 +415,15 @@ pub unsafe extern "C" fn twm_shell_tick(handle: *mut ShellHandle) {
                     request_quit();
                 }
             }
+            let should_quit = handle_ref
+                .state
+                .lock()
+                .is_ok_and(|state| state.status == "quitting");
+            if should_quit {
+                if let Some(request_quit) = handle_ref.request_quit {
+                    request_quit();
+                }
+            }
         }
     }
 }
@@ -528,6 +549,7 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         }
     };
     shell_state.reload_count += 1;
+    shell_state.bar.close_button_rect = [shell_state.output_size[0] - 25, 2, 22, 20];
     info!(
         "Resumed after hot-reload #{} (prev active_tags={:b}, windows={})",
         shell_state.reload_count,
@@ -586,35 +608,59 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
     Box::into_raw(handle)
 }
 
-/// Cleanly shut down the shell and free `handle`.
+/// Process an input event injected from the host.
 ///
 /// # Safety
-/// `handle` must be a valid non-null pointer. After this call it is invalid.
+/// `handle` must be a valid non-null pointer. `code` must be a valid null-terminated C string.
 #[no_mangle]
-pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
-    if handle.is_null() {
+pub unsafe extern "C" fn twm_shell_input_event(
+    handle: *mut ShellHandle,
+    device: u32, // 0: gamepad, 1: keyboard, 2: pointer
+    code: *const libc::c_char,
+    value: f64,
+) {
+    if handle.is_null() || code.is_null() {
         return;
     }
-    info!("twm_shell_drop called — shutting down shell.");
-    let mut handle_box = unsafe { Box::from_raw(handle) };
 
-    // If this is a final shutdown (not in the middle of a hot-reload), drop the Wayland server
-    if !handle_box.reloading {
-        if let Ok(mut s) = handle_box.state.lock() {
-            if !s.paused_pids.is_empty() {
-                crate::power::resume_clients(&s.paused_pids);
-                s.paused_pids.clear();
+    let handle_ref = unsafe { &*handle };
+    let code_str = unsafe { std::ffi::CStr::from_ptr(code) }.to_string_lossy();
+
+    if let Ok(mut state) = handle_ref.state.lock() {
+        match device {
+            0 => {
+                // Gamepad
+                if let Err(e) = crate::input::process_gamepad_event(
+                    &mut state,
+                    &handle_ref.observer,
+                    &code_str,
+                    value,
+                ) {
+                    error!("Gamepad event error: {e}");
+                }
             }
-        }
-        if let Some(srv_ptr) = handle_box.wayland_server.take() {
-            if !srv_ptr.is_null() {
-                let _ = unsafe { Box::from_raw(srv_ptr) };
-                info!("WaylandServer dropped on final shutdown.");
+            1 if value > 0.5 => {
+                let parts: Vec<_> = code_str.split('+').collect();
+                let has = |modifier: &str| parts.iter().any(|part| part.eq_ignore_ascii_case(modifier));
+                let key = parts.last().copied().unwrap_or(code_str.as_ref());
+                let modifiers = crate::input::KeyModifiers::new(
+                    has("super") || has("logo"),
+                    has("ctrl"),
+                    has("shift"),
+                    has("alt"),
+                );
+                crate::input::process_key_event(
+                    &mut state,
+                    &handle_ref.observer,
+                    key,
+                    modifiers,
+                );
             }
+            // Pointer event injection requires coordinates and a button state;
+            // physical pointer events are routed by the Wayland backend.
+            _ => {}
         }
     }
-
-    drop(handle_box);
 }
 
 /// Free a `HandoffState` that was not consumed by `twm_shell_resume`.
@@ -633,4 +679,25 @@ pub unsafe extern "C" fn twm_shell_drop_handoff(state: *mut HandoffState) {
         }
         libc::free(state as *mut libc::c_void);
     }
+}
+
+/// Clean up shell shutdown.
+///
+/// # Safety
+/// `handle` must be a valid non-null pointer returned by `twm_shell_init` or
+/// `twm_shell_resume` and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
+    if handle.is_null() {
+        return;
+    }
+    let handle = Box::from_raw(handle);
+    if !handle.reloading {
+        if let Some(srv_ptr) = handle.wayland_server {
+            if !srv_ptr.is_null() {
+                let _ = Box::from_raw(srv_ptr);
+            }
+        }
+    }
+    drop(handle);
 }

@@ -20,10 +20,7 @@ use smithay::{
         },
         libinput::LibinputInputBackend,
         renderer::{
-            element::{
-                surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
-                Kind,
-            },
+            element::{surface::render_elements_from_surface_tree, Kind},
             gles::GlesRenderer,
             utils::{draw_render_elements, on_commit_buffer_handler},
             Color32F, Frame, Renderer,
@@ -32,7 +29,7 @@ use smithay::{
     },
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
-        keyboard::FilterResult,
+        keyboard::{keysyms, FilterResult},
         pointer::{ButtonEvent, MotionEvent},
         Seat, SeatHandler, SeatState,
     },
@@ -144,16 +141,7 @@ impl WaylandState {
     fn handle_libinput_event(&mut self, event: InputEvent<LibinputInputBackend>) {
         match event {
             InputEvent::Keyboard { event } => {
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    keyboard.input::<(), _>(
-                        self,
-                        event.key_code(),
-                        event.state(),
-                        0.into(),
-                        event.time() as u32,
-                        |_, _, _| FilterResult::Forward,
-                    );
-                }
+                process_keyboard_key(self, event.key_code(), event.state(), event.time() as u32);
             }
             InputEvent::PointerMotion { event } => {
                 let delta = event.delta();
@@ -170,6 +158,11 @@ impl WaylandState {
                 self.route_pointer(event.time() as u32);
             }
             InputEvent::PointerButton { event } => {
+                if event.state() == smithay::backend::input::ButtonState::Pressed
+                    && self.handle_ui_click(self.pointer_location.x, self.pointer_location.y)
+                {
+                    return;
+                }
                 if let Some(pointer) = self.seat.get_pointer() {
                     pointer.button(
                         self,
@@ -202,6 +195,23 @@ impl WaylandState {
             .y
             .clamp(0.0, size.h.saturating_sub(1) as f64);
         let focused = surface_under_pointer(self, self.pointer_location);
+        let target_id = focused
+            .as_ref()
+            .and_then(|(surface, _)| self.window_map.get(surface).copied());
+        let old_focus = self
+            .shell_state
+            .lock()
+            .ok()
+            .map(|shell| shell.focused_id)
+            .unwrap_or(0);
+        if let Some(id) = target_id {
+            if id != old_focus {
+                if let Ok(mut shell) = self.shell_state.lock() {
+                    crate::wm::update_focus(&mut shell, &self.observer, Some(id));
+                }
+                self.reconfigure_windows();
+            }
+        }
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.motion(
                 self,
@@ -219,6 +229,99 @@ impl WaylandState {
         if let (Some((surface, _)), Some(keyboard)) = (focused, self.seat.get_keyboard()) {
             keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
         }
+    }
+
+    fn handle_ui_click(&mut self, x: f64, y: f64) -> bool {
+        let (output_width, output_height) = self
+            .output
+            .current_mode()
+            .map(|mode| (mode.size.w, mode.size.h))
+            .unwrap_or((1920, 1080));
+        let mut launch = None;
+        let mut handled = false;
+        if let Ok(mut shell) = self.shell_state.lock() {
+            shell.output_size = [output_width, output_height];
+            if shell.bar.visible && y >= 0.0 && y < crate::config::BAR_HEIGHT as f64 {
+                if shell.bar.is_close_button_hit(x, y) && shell.focused_id != 0 {
+                    let focused_id = shell.focused_id;
+                    shell.pending_closes.push(focused_id);
+                    handled = true;
+                } else if (6.0..222.0).contains(&x) {
+                    let tag_index = ((x - 6.0) / 24.0).floor() as u32;
+                    if tag_index < crate::config::NUM_TAGS as u32 {
+                        let previous = shell.active_tags;
+                        let next = 1 << tag_index;
+                        if previous != next {
+                            shell.active_tags = next;
+                            self.observer.broadcast(TwmEvent::TagChanged {
+                                previous,
+                                current: next,
+                            });
+                            crate::wm::update_focus(&mut shell, &self.observer, None);
+                            crate::wm::recompute_layout(
+                                &mut shell,
+                                [0, 0, output_width, output_height],
+                                crate::config::BAR_HEIGHT,
+                            );
+                        }
+                        handled = true;
+                    }
+                } else if (224.0..280.0).contains(&x) {
+                    crate::input::process_key_event(
+                        &mut shell,
+                        &self.observer,
+                        "space",
+                        crate::input::KeyModifiers::LOGO,
+                    );
+                    handled = true;
+                } else {
+                    let mut widget_x = output_width - 360;
+                    for widget in &shell.bar.widgets {
+                        let label_len = widget.icon.as_deref().unwrap_or("").chars().count()
+                            + widget.text.chars().take(10).count();
+                        let widget_width = (label_len as i32 * 6 + 12).max(30);
+                        if x >= widget_x as f64 && x < (widget_x + widget_width) as f64 {
+                            launch = widget.click.clone();
+                            handled = true;
+                            break;
+                        }
+                        widget_x += widget_width;
+                        if widget_x > output_width - 190 { break; }
+                    }
+                }
+            } else {
+                let visible_count = shell
+                    .windows
+                    .iter()
+                    .filter(|window| crate::wm::is_window_visible(window.tag, shell.active_tags))
+                    .count();
+                let [dx, dy, dw, dh] = shell.dock.geometry;
+                if shell.dock.is_visible(visible_count)
+                    && x >= dx as f64
+                    && x < (dx + dw) as f64
+                    && y >= dy as f64
+                    && y < (dy + dh) as f64
+                {
+                    let slots = shell.dock.items.len().max(1) as f64;
+                    let slot_width = (dw - 20).max(1) as f64 / slots;
+                    let index = (((x - dx as f64 - 10.0) / slot_width).floor() as isize)
+                        .clamp(0, shell.dock.items.len().saturating_sub(1) as isize)
+                        as usize;
+                    launch = shell.dock.items.get(index).map(|item| item.exec.clone());
+                    handled = true;
+                }
+            }
+        }
+        if let Some(command) = launch {
+            if let Err(error) = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .spawn()
+            {
+                log::warn!("Could not launch dock application: {error}");
+            }
+        }
+        handled
     }
 
     fn popup_rect(
@@ -284,6 +387,25 @@ impl WaylandState {
         );
         self.output.set_preferred(mode);
         if let Ok(mut shell) = self.shell_state.lock() {
+            shell.output_size = [size.w, size.h];
+            shell.bar.geometry = [0, 0, size.w, crate::config::BAR_HEIGHT as i32];
+            shell.bar.close_button_rect = [size.w - 25, 2, 22, 20];
+            let dock_width = 560.min(size.w.max(1));
+            let dock_height = 80.min(size.h.max(1));
+            shell.dock.geometry = [
+                (size.w - dock_width) / 2,
+                size.h - dock_height - 48,
+                dock_width,
+                dock_height,
+            ];
+            let spotlight_width = 600.min(size.w.max(1));
+            let spotlight_height = 320.min(size.h.max(1));
+            shell.spotlight.geometry = [
+                (size.w - spotlight_width) / 2,
+                (size.h - spotlight_height) / 2,
+                spotlight_width,
+                spotlight_height,
+            ];
             crate::wm::recompute_layout(
                 &mut shell,
                 [0, 0, size.w, size.h],
@@ -855,14 +977,7 @@ impl WaylandServer {
             wayland_state.resize_output(backend.window_size());
         } else if let Some(physical) = wayland_state.physical.as_ref() {
             let size = physical.size();
-            if let Ok(mut shell) = wayland_state.shell_state.lock() {
-                crate::wm::recompute_layout(
-                    &mut shell,
-                    [0, 0, size.0, size.1],
-                    crate::config::BAR_HEIGHT,
-                );
-            }
-            wayland_state.reconfigure_windows();
+            wayland_state.resize_output(size.into());
         }
 
         Ok(WaylandServer {
@@ -889,54 +1004,36 @@ impl WaylandServer {
                 WinitEvent::CloseRequested => close_requested = true,
                 WinitEvent::Resized { size, .. } => state.resize_output(size),
                 WinitEvent::Input(InputEvent::Keyboard { event }) => {
-                    if let Some(keyboard) = state.seat.get_keyboard() {
-                        keyboard.input::<(), _>(
-                            state,
-                            event.key_code(),
-                            event.state(),
-                            0.into(),
-                            0,
-                            |_, _, _| FilterResult::Forward,
-                        );
-                    }
+                    process_keyboard_key(
+                        state,
+                        event.key_code(),
+                        event.state(),
+                        event.time() as u32,
+                    );
                 }
                 WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
                     let physical_size = nested_size.unwrap_or_default();
                     let size: Size<i32, Logical> = (physical_size.w, physical_size.h).into();
-                    let location = event.position_transformed(size);
-                    let focused = surface_under_pointer(state, location);
-                    if let Some(pointer) = state.seat.get_pointer() {
-                        pointer.motion(
-                            state,
-                            focused
-                                .as_ref()
-                                .map(|(surface, local)| (surface.clone(), *local)),
-                            &MotionEvent {
-                                location,
-                                serial: SERIAL_COUNTER.next_serial(),
-                                time: event.time() as u32,
-                            },
-                        );
-                        pointer.frame(state);
-                    }
-                    if let (Some((surface, _)), Some(keyboard)) =
-                        (focused, state.seat.get_keyboard())
-                    {
-                        keyboard.set_focus(state, Some(surface), SERIAL_COUNTER.next_serial());
-                    }
+                    state.pointer_location = event.position_transformed(size);
+                    state.route_pointer(event.time() as u32);
                 }
                 WinitEvent::Input(InputEvent::PointerButton { event }) => {
-                    if let Some(pointer) = state.seat.get_pointer() {
-                        pointer.button(
-                            state,
-                            &ButtonEvent {
-                                serial: SERIAL_COUNTER.next_serial(),
-                                time: event.time() as u32,
-                                button: event.button_code(),
-                                state: event.state(),
-                            },
-                        );
-                        pointer.frame(state);
+                    let handled = event.state() == smithay::backend::input::ButtonState::Pressed
+                        && state
+                            .handle_ui_click(state.pointer_location.x, state.pointer_location.y);
+                    if !handled {
+                        if let Some(pointer) = state.seat.get_pointer() {
+                            pointer.button(
+                                state,
+                                &ButtonEvent {
+                                    serial: SERIAL_COUNTER.next_serial(),
+                                    time: event.time() as u32,
+                                    button: event.button_code(),
+                                    state: event.state(),
+                                },
+                            );
+                            pointer.frame(state);
+                        }
                     }
                 }
                 _ => {}
@@ -1038,7 +1135,7 @@ impl WaylandServer {
             .bind()
             .map_err(|e| anyhow!("Failed to bind nested framebuffer: {e}"))?;
         let toplevels = self.state.xdg_shell_state.toplevel_surfaces();
-        let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+        let mut elements: Vec<drm::SurfaceElement> = Vec::new();
         for surface in toplevels {
             let location = self
                 .state
@@ -1049,12 +1146,20 @@ impl WaylandServer {
                         shell
                             .windows
                             .iter()
-                            .find(|w| w.id == *id)
-                            .map(|w| (w.geometry[0], w.geometry[1]))
+                            .find(|w| w.id == *id && w.visible)
+                            .map(|w| {
+                                let geometry = shell.animated_geometry(w, Instant::now());
+                                (geometry[0], geometry[1])
+                            })
                     })
-                })
-                .unwrap_or((0, 0));
-            elements.extend(render_elements_from_surface_tree(
+                });
+            let Some(location) = location else {
+                continue;
+            };
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
                 renderer,
                 surface.wl_surface(),
                 location,
@@ -1064,13 +1169,24 @@ impl WaylandServer {
             ));
         }
         for (surface, geometry) in self.state.popup_locations.iter() {
-            elements.extend(render_elements_from_surface_tree(
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
                 renderer,
                 surface.wl_surface(),
                 (geometry.loc.x, geometry.loc.y),
                 1.0,
                 1.0,
                 Kind::Unspecified,
+            ));
+        }
+        if let Ok(shell) = self.state.shell_state.lock() {
+            elements.extend(crate::ui::render::render_ui_elements(
+                &shell,
+                size.w,
+                size.h,
+                [self.state.pointer_location.x, self.state.pointer_location.y],
             ));
         }
 
@@ -1107,26 +1223,34 @@ impl WaylandServer {
             window_map,
             shell_state,
             popup_locations,
+            pointer_location,
             ..
         } = &mut self.state;
         let Some(physical) = physical.as_mut() else {
             return Ok(());
         };
         let mut elements = Vec::new();
+        let (output_width, output_height) = physical.size();
         for surface in xdg_shell_state.toplevel_surfaces() {
-            let location = window_map
-                .get(surface.wl_surface())
-                .and_then(|id| {
-                    shell_state.lock().ok().and_then(|shell| {
-                        shell
-                            .windows
-                            .iter()
-                            .find(|window| window.id == *id)
-                            .map(|window| (window.geometry[0], window.geometry[1]))
-                    })
+            let location = window_map.get(surface.wl_surface()).and_then(|id| {
+                shell_state.lock().ok().and_then(|shell| {
+                    shell
+                        .windows
+                        .iter()
+                        .find(|window| window.id == *id && window.visible)
+                        .map(|window| {
+                            let geometry = shell.animated_geometry(window, Instant::now());
+                            (geometry[0], geometry[1])
+                        })
                 })
-                .unwrap_or((0, 0));
-            elements.extend(render_elements_from_surface_tree(
+            });
+            let Some(location) = location else {
+                continue;
+            };
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
                 &mut physical.renderer,
                 surface.wl_surface(),
                 location,
@@ -1136,13 +1260,24 @@ impl WaylandServer {
             ));
         }
         for (surface, geometry) in popup_locations.iter() {
-            elements.extend(render_elements_from_surface_tree(
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
                 &mut physical.renderer,
                 surface.wl_surface(),
                 (geometry.loc.x, geometry.loc.y),
                 1.0,
                 1.0,
                 Kind::Unspecified,
+            ));
+        }
+        if let Ok(shell) = shell_state.lock() {
+            elements.extend(crate::ui::render::render_ui_elements(
+                &shell,
+                output_width,
+                output_height,
+                [pointer_location.x, pointer_location.y],
             ));
         }
         if physical.present(&elements)? {
@@ -1156,6 +1291,62 @@ impl WaylandServer {
         }
         Ok(())
     }
+}
+
+fn process_keyboard_key(
+    state: &mut WaylandState,
+    keycode: smithay::backend::input::Keycode,
+    key_state: smithay::backend::input::KeyState,
+    time: u32,
+) {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    let pressed = key_state == smithay::backend::input::KeyState::Pressed;
+    keyboard.input::<(), _>(
+        state,
+        keycode,
+        key_state,
+        0.into(),
+        time,
+        |state, modifiers, key| {
+            if !pressed {
+                return FilterResult::Forward;
+            }
+            let symbol = key.modified_sym();
+            let name = match symbol.raw() {
+                keysyms::KEY_Return | keysyms::KEY_KP_Enter => "return".to_string(),
+                keysyms::KEY_Tab => "tab".to_string(),
+                keysyms::KEY_space => "space".to_string(),
+                keysyms::KEY_Escape => "escape".to_string(),
+                keysyms::KEY_BackSpace => "backspace".to_string(),
+                keysyms::KEY_Left => "left".to_string(),
+                keysyms::KEY_Right => "right".to_string(),
+                keysyms::KEY_Up => "up".to_string(),
+                keysyms::KEY_Down => "down".to_string(),
+                _ => key
+                    .raw_latin_sym_or_raw_current_sym()
+                    .and_then(|symbol| symbol.key_char())
+                    .filter(|ch| ch.is_ascii())
+                    .map(|ch| ch.to_string())
+                    .unwrap_or_default(),
+            };
+            let modifiers = crate::input::KeyModifiers::new(
+                modifiers.logo,
+                modifiers.ctrl,
+                modifiers.shift,
+                modifiers.alt,
+            );
+            let consumed = state.shell_state.lock().ok().is_some_and(|mut shell| {
+                crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
+            });
+            if consumed {
+                FilterResult::Intercept(())
+            } else {
+                FilterResult::Forward
+            }
+        },
+    );
 }
 
 fn surface_under_pointer(

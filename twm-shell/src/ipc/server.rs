@@ -632,7 +632,13 @@ fn dispatch_request(
                 composition_samples.iter().sum::<u64>() / composition_samples.len() as u64
             };
             let composition_p99 = composition_samples
-                .get(composition_samples.len().saturating_sub(1).saturating_mul(99) / 100)
+                .get(
+                    composition_samples
+                        .len()
+                        .saturating_sub(1)
+                        .saturating_mul(99)
+                        / 100,
+                )
                 .copied()
                 .unwrap_or(0);
             let foot_path = s
@@ -804,17 +810,41 @@ fn dispatch_request(
         }
 
         method::INJECT_KEY => {
-            warn!(
-                "Input injection stub: method={} params={:?}",
-                req.method, req.params
-            );
-            if let Ok(mut s) = state.lock() {
-                s.input_injection_active =
-                    req.params.get("state").and_then(|v| v.as_str()) == Some("press");
-            }
+            let keysym = req
+                .params
+                .get("keysym")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let pressed = req.params.get("state").and_then(|v| v.as_str()) == Some("press");
+            let modifiers = match req
+                .params
+                .get("modifiers")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "logo" | "super" => crate::input::KeyModifiers::LOGO,
+                "logo+shift" | "super+shift" => crate::input::KeyModifiers::LOGO_SHIFT,
+                "logo+ctrl" | "super+ctrl" => crate::input::KeyModifiers::LOGO_CTRL,
+                "logo+ctrl+shift" | "super+ctrl+shift" => {
+                    crate::input::KeyModifiers::LOGO_CTRL_SHIFT
+                }
+                _ => crate::input::KeyModifiers::NONE,
+            };
+            let consumed = if pressed {
+                let mut shell = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                shell.input_injection_active = true;
+                crate::input::process_key_event(&mut shell, observer, &keysym, modifiers)
+            } else {
+                false
+            };
             Ok(Response::ok(
                 id,
-                json!({"success": true, "note": "M1 stub"}),
+                json!({"success": true, "keysym": keysym, "state": if pressed { "press" } else { "release" }, "consumed": consumed}),
             ))
         }
 

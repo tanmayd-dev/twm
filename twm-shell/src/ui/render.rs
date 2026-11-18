@@ -4,23 +4,325 @@
 //! and battery perimeter border) into an in-memory RGBA framebuffer and saves to PNG.
 
 use anyhow::{Context, Result};
+use smithay::{
+    backend::renderer::{
+        element::{solid::SolidColorRenderElement, Id, Kind},
+        utils::CommitCounter,
+        Color32F,
+    },
+    utils::Rectangle,
+};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
+
+use crate::wayland::drm::SurfaceElement;
+
+/// Build real compositor render elements for the status bar, dock, and overlays.
+pub(crate) fn render_ui_elements(
+    state: &crate::ShellState,
+    width: i32,
+    height: i32,
+    pointer: [f64; 2],
+) -> Vec<SurfaceElement> {
+    let mut elements = Vec::new();
+    for window in state.windows.iter().filter(|window| window.visible) {
+        let [x, y, w, h] = state.animated_geometry(window, std::time::Instant::now());
+        let border = crate::config::BORDER_WIDTH as i32;
+        let color = if window.focused {
+            [0.53, 0.67, 1.0, 1.0]
+        } else {
+            [0.27, 0.27, 0.33, 1.0]
+        };
+        rect(&mut elements, [x, y, w, border], color);
+        rect(&mut elements, [x, y + h - border, w, border], color);
+        rect(&mut elements, [x, y, border, h], color);
+        rect(&mut elements, [x + w - border, y, border, h], color);
+    }
+    if !state
+        .windows
+        .iter()
+        .any(|window| window.fullscreen && window.visible)
+        && state.bar.visible
+    {
+        rect(&mut elements, state.bar.geometry, [0.09, 0.09, 0.14, 1.0]);
+        rect(
+            &mut elements,
+            [0, crate::config::BAR_HEIGHT as i32 - 1, width, 1],
+            [0.22, 0.23, 0.31, 1.0],
+        );
+        for (index, tag) in state
+            .bar
+            .tag_indicators(state.active_tags, &state.windows)
+            .iter()
+            .enumerate()
+        {
+            let x = 6 + index as i32 * 24;
+            let color = if tag.active {
+                [0.40, 0.40, 0.67, 1.0]
+            } else if tag.urgent {
+                [0.7, 0.2, 0.2, 1.0]
+            } else if tag.occupied {
+                [0.25, 0.29, 0.42, 1.0]
+            } else {
+                [0.15, 0.16, 0.22, 1.0]
+            };
+            rect(&mut elements, [x, 3, 20, 18], color);
+            text(
+                &mut elements,
+                &tag.tag.to_string(),
+                x + 7,
+                8,
+                1,
+                [0.9, 0.9, 0.95, 1.0],
+            );
+        }
+        text(
+            &mut elements,
+            crate::ui::bar::BarState::layout_symbol(&state.layout),
+            232,
+            8,
+            1,
+            [0.76, 0.78, 0.93, 1.0],
+        );
+        if let Some(focused) = state
+            .windows
+            .iter()
+            .find(|window| window.id == state.focused_id)
+        {
+            text(
+                &mut elements,
+                &focused.title.chars().take(48).collect::<String>(),
+                300,
+                8,
+                1,
+                [0.88, 0.89, 0.94, 1.0],
+            );
+        }
+        let status = format!(
+            "{}% {}",
+            state.battery.percent,
+            state.power_mode.to_ascii_uppercase()
+        );
+        text(
+            &mut elements,
+            &status,
+            width - 180,
+            8,
+            1,
+            [0.72, 0.75, 0.84, 1.0],
+        );
+        let mut widget_x = width - 360;
+        for widget in &state.bar.widgets {
+            let label = widget.icon.as_deref().unwrap_or("").to_owned() + &widget.text;
+            let label = label.chars().take(10).collect::<String>();
+            text(
+                &mut elements,
+                &label,
+                widget_x,
+                8,
+                1,
+                [0.79, 0.84, 0.93, 1.0],
+            );
+            widget_x += (label.chars().count() as i32 * 6 + 12).max(30);
+            if widget_x > width - 190 {
+                break;
+            }
+        }
+        let close = [width - 25, 2, 22, 20];
+        rect(&mut elements, close, [0.28, 0.29, 0.37, 1.0]);
+        text(
+            &mut elements,
+            "X",
+            width - 17,
+            8,
+            1,
+            [0.95, 0.65, 0.69, 1.0],
+        );
+    }
+
+    let visible_windows = state
+        .windows
+        .iter()
+        .filter(|window| crate::wm::is_window_visible(window.tag, state.active_tags))
+        .count();
+    if state.dock.is_visible(visible_windows) {
+        let [x, y, w, h] = state.dock.geometry;
+        rect(&mut elements, [x, y, w, h], [0.13, 0.15, 0.22, 0.96]);
+        rect(&mut elements, [x, y, w, 2], [0.40, 0.43, 0.56, 1.0]);
+        let slots = state.dock.items.len().max(1) as i32;
+        let slot_width = (w - 20) / slots;
+        for (index, item) in state.dock.items.iter().enumerate() {
+            let sx = x + 10 + index as i32 * slot_width;
+            rect(
+                &mut elements,
+                [sx + 4, y + 10, slot_width - 8, h - 20],
+                [0.19, 0.21, 0.30, 1.0],
+            );
+            text(
+                &mut elements,
+                &item.name.chars().take(12).collect::<String>(),
+                sx + 8,
+                y + h / 2 - 3,
+                1,
+                [0.88, 0.89, 0.94, 1.0],
+            );
+        }
+    }
+
+    if state.spotlight.visible {
+        let [x, y, w, h] = state.spotlight.geometry;
+        rect(&mut elements, [x, y, w, h], [0.12, 0.12, 0.18, 0.98]);
+        rect(&mut elements, [x, y, w, 2], [0.80, 0.66, 0.97, 1.0]);
+        text(
+            &mut elements,
+            "SEARCH",
+            x + 18,
+            y + 18,
+            2,
+            [0.88, 0.83, 0.98, 1.0],
+        );
+        text(
+            &mut elements,
+            &state.spotlight.query.chars().take(64).collect::<String>(),
+            x + 18,
+            y + 48,
+            2,
+            [0.92, 0.92, 0.96, 1.0],
+        );
+        for (index, candidate) in state.spotlight.candidates.iter().take(4).enumerate() {
+            text(
+                &mut elements,
+                &candidate.name.chars().take(44).collect::<String>(),
+                x + 18,
+                y + 88 + index as i32 * 28,
+                1,
+                [0.75, 0.78, 0.89, 1.0],
+            );
+        }
+    }
+    if state.battery.perimeter_border.active {
+        let t = state.battery.perimeter_border.thickness_px as i32;
+        let red = [1.0, 0.13, 0.13, 1.0];
+        rect(&mut elements, [0, 0, width, t], red);
+        rect(&mut elements, [0, height - t, width, t], red);
+        rect(&mut elements, [0, 0, t, height], red);
+        rect(&mut elements, [width - t, 0, t, height], red);
+    }
+    let (cx, cy) = (pointer[0].round() as i32, pointer[1].round() as i32);
+    rect(&mut elements, [cx - 5, cy, 11, 1], [0.95, 0.95, 1.0, 1.0]);
+    rect(&mut elements, [cx, cy - 5, 1, 11], [0.95, 0.95, 1.0, 1.0]);
+    elements
+}
+
+fn rect(elements: &mut Vec<SurfaceElement>, rect: [i32; 4], color: [f32; 4]) {
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return;
+    }
+    let element = SolidColorRenderElement::new(
+        Id::new(),
+        Rectangle::new((rect[0], rect[1]).into(), (rect[2], rect[3]).into()),
+        CommitCounter::default(),
+        Color32F::new(color[0], color[1], color[2], color[3]),
+        Kind::Unspecified,
+    );
+    elements.push(element.into());
+}
+
+fn text(
+    elements: &mut Vec<SurfaceElement>,
+    value: &str,
+    mut x: i32,
+    y: i32,
+    scale: i32,
+    color: [f32; 4],
+) {
+    for character in value.chars() {
+        let rows = glyph(character.to_ascii_uppercase());
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) != 0 {
+                    rect(
+                        elements,
+                        [x + col * scale, y + row as i32 * scale, scale, scale],
+                        color,
+                    );
+                }
+            }
+        }
+        x += 6 * scale;
+    }
+}
+
+fn glyph(character: char) -> [u8; 7] {
+    match character {
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [14, 16, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 1, 14],
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 15],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [7, 2, 2, 2, 2, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 21, 10],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        ':' => [0, 4, 4, 0, 4, 4, 0],
+        '.' => [0, 0, 0, 0, 0, 12, 12],
+        ' ' => [0; 7],
+        _ => [31, 17, 2, 4, 4, 0, 4],
+    }
+}
 
 /// Render the complete scene graph to an RGBA pixel buffer (1920x1080).
 pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u8> {
     let mut buffer = vec![0u8; (width * height * 4) as usize];
 
     // 1. Fill desktop background (#1e1e2e)
-    fill_rect(&mut buffer, (width, height), [0, 0, width as i32, height as i32], [0x1e, 0x1e, 0x2e, 0xff]);
+    fill_rect(
+        &mut buffer,
+        (width, height),
+        [0, 0, width as i32, height as i32],
+        [0x1e, 0x1e, 0x2e, 0xff],
+    );
 
     // 2. Visible Windows
     for w in &state.windows {
         if crate::wm::is_window_visible(w.tag, state.active_tags) {
             let [wx, wy, ww, wh] = w.geometry;
             // Interior
-            fill_rect(&mut buffer, (width, height), [wx, wy, ww, wh], [0x28, 0x28, 0x38, 0xff]);
+            fill_rect(
+                &mut buffer,
+                (width, height),
+                [wx, wy, ww, wh],
+                [0x28, 0x28, 0x38, 0xff],
+            );
 
             // Border
             let border_color = if w.focused {
@@ -28,21 +330,48 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
             } else {
                 [0x44, 0x44, 0x55, 0xff] // COLOR_BORDER_NORMAL
             };
-            draw_border(&mut buffer, (width, height), [wx, wy, ww, wh], crate::config::BORDER_WIDTH as i32, border_color);
+            draw_border(
+                &mut buffer,
+                (width, height),
+                [wx, wy, ww, wh],
+                crate::config::BORDER_WIDTH as i32,
+                border_color,
+            );
         }
     }
 
     // 3. Status Bar
     if state.bar.visible {
         let [bx, by, bw, bh] = state.bar.geometry;
-        fill_rect(&mut buffer, (width, height), [bx, by, bw, bh], [0x18, 0x18, 0x25, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [bx, by, bw, bh],
+            [0x18, 0x18, 0x25, 0xff],
+        );
         // Bottom divider
-        fill_rect(&mut buffer, (width, height), [bx, by + bh - 1, bw, 1], [0x31, 0x32, 0x44, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [bx, by + bh - 1, bw, 1],
+            [0x31, 0x32, 0x44, 0xff],
+        );
 
         // Native close button [X]
         let [cx, cy, cw, ch] = state.bar.close_button_rect;
-        fill_rect(&mut buffer, (width, height), [cx, cy, cw, ch], [0x45, 0x47, 0x5a, 0xff]);
-        draw_border(&mut buffer, (width, height), [cx, cy, cw, ch], 1, [0x6c, 0x70, 0x86, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [cx, cy, cw, ch],
+            [0x45, 0x47, 0x5a, 0xff],
+        );
+        draw_border(
+            &mut buffer,
+            (width, height),
+            [cx, cy, cw, ch],
+            1,
+            [0x6c, 0x70, 0x86, 0xff],
+        );
     }
 
     // 4. Empty-Workspace Dock
@@ -54,15 +383,37 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
 
     if state.dock.is_visible(visible_windows_count) {
         let [dx, dy, dw, dh] = state.dock.geometry;
-        fill_rect(&mut buffer, (width, height), [dx, dy, dw, dh], [0x24, 0x27, 0x3a, 0xf0]);
-        draw_border(&mut buffer, (width, height), [dx, dy, dw, dh], 2, [0x5b, 0x60, 0x78, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [dx, dy, dw, dh],
+            [0x24, 0x27, 0x3a, 0xf0],
+        );
+        draw_border(
+            &mut buffer,
+            (width, height),
+            [dx, dy, dw, dh],
+            2,
+            [0x5b, 0x60, 0x78, 0xff],
+        );
     }
 
     // 5. Spotlight HUD
     if state.spotlight.visible {
         let [sx, sy, sw, sh] = state.spotlight.geometry;
-        fill_rect(&mut buffer, (width, height), [sx, sy, sw, sh], [0x1e, 0x1e, 0x2e, 0xf8]);
-        draw_border(&mut buffer, (width, height), [sx, sy, sw, sh], 2, [0xcb, 0xa6, 0xf7, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [sx, sy, sw, sh],
+            [0x1e, 0x1e, 0x2e, 0xf8],
+        );
+        draw_border(
+            &mut buffer,
+            (width, height),
+            [sx, sy, sw, sh],
+            2,
+            [0xcb, 0xa6, 0xf7, 0xff],
+        );
     }
 
     // 6. Low-Battery Perimeter Alert (#FF2020)
@@ -70,7 +421,13 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         let thickness = state.battery.perimeter_border.thickness_px as i32;
         let red = [0xff, 0x20, 0x20, 0xff];
         // Perimeter border along the entire screen edge
-        draw_border(&mut buffer, (width, height), [0, 0, width as i32, height as i32], thickness, red);
+        draw_border(
+            &mut buffer,
+            (width, height),
+            [0, 0, width as i32, height as i32],
+            thickness,
+            red,
+        );
     }
 
     // 7. Radial Pie Menu
@@ -81,15 +438,37 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         let ry = cy - r;
         let rw = r * 2;
         let rh = r * 2;
-        fill_rect(&mut buffer, (width, height), [rx, ry, rw, rh], [0x18, 0x18, 0x25, 0xe0]);
-        draw_border(&mut buffer, (width, height), [rx, ry, rw, rh], 3, [0x89, 0xb4, 0xfa, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [rx, ry, rw, rh],
+            [0x18, 0x18, 0x25, 0xe0],
+        );
+        draw_border(
+            &mut buffer,
+            (width, height),
+            [rx, ry, rw, rh],
+            3,
+            [0x89, 0xb4, 0xfa, 0xff],
+        );
     }
 
     // 8. Virtual On-Screen Keyboard
     if state.osk.visible {
         let [ox, oy, ow, oh] = state.osk.geometry;
-        fill_rect(&mut buffer, (width, height), [ox, oy, ow, oh], [0x1e, 0x1e, 0x2e, 0xf0]);
-        draw_border(&mut buffer, (width, height), [ox, oy, ow, oh], 2, [0xf5, 0xc2, 0xe7, 0xff]);
+        fill_rect(
+            &mut buffer,
+            (width, height),
+            [ox, oy, ow, oh],
+            [0x1e, 0x1e, 0x2e, 0xf0],
+        );
+        draw_border(
+            &mut buffer,
+            (width, height),
+            [ox, oy, ow, oh],
+            2,
+            [0xf5, 0xc2, 0xe7, 0xff],
+        );
     }
 
     buffer
@@ -113,12 +492,7 @@ pub fn capture_screenshot(state: &crate::ShellState, output_path: &Path) -> Resu
 // Drawing Primitives
 // ---------------------------------------------------------------------------
 
-fn fill_rect(
-    buffer: &mut [u8],
-    screen_size: (u32, u32),
-    rect: [i32; 4],
-    color: [u8; 4],
-) {
+fn fill_rect(buffer: &mut [u8], screen_size: (u32, u32), rect: [i32; 4], color: [u8; 4]) {
     let (screen_w, screen_h) = screen_size;
     let [x, y, w, h] = rect;
     let x0 = x.clamp(0, screen_w as i32) as usize;
@@ -152,11 +526,21 @@ fn draw_border(
     // Top
     fill_rect(buffer, screen_size, [x, y, w, thickness], color);
     // Bottom
-    fill_rect(buffer, screen_size, [x, y + h - thickness, w, thickness], color);
+    fill_rect(
+        buffer,
+        screen_size,
+        [x, y + h - thickness, w, thickness],
+        color,
+    );
     // Left
     fill_rect(buffer, screen_size, [x, y, thickness, h], color);
     // Right
-    fill_rect(buffer, screen_size, [x + w - thickness, y, thickness, h], color);
+    fill_rect(
+        buffer,
+        screen_size,
+        [x + w - thickness, y, thickness, h],
+        color,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +655,9 @@ mod tests {
     #[test]
     fn test_png_encoder_produces_valid_png() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
         write_png_rgba(2, 2, &rgba, tmp.path()).unwrap();
 
         let bytes = std::fs::read(tmp.path()).unwrap();

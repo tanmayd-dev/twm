@@ -5,7 +5,9 @@
 //! - `tablet`: Wacom tablet-v2 high-precision events & surface confinement
 
 pub mod gamepad;
+pub mod keyboard;
 pub mod tablet;
 
 pub use gamepad::{process_gamepad_event, GamepadState};
+pub use keyboard::{process_key_event, KeyModifiers};
 pub use tablet::{process_tablet_event, TabletState};

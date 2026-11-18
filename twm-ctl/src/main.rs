@@ -226,6 +226,9 @@ enum InjectSubcommand {
         /// press or release
         #[arg(default_value = "press")]
         state: String,
+        /// Modifier chord, for example super, super+shift, or super+ctrl
+        #[arg(long, default_value = "")]
+        modifiers: String,
     },
     /// Inject pointer motion / click
     Pointer {
@@ -535,8 +538,8 @@ fn main() -> Result<()> {
         // ---- Inject ----
         Command::Inject { kind } => {
             let (method, params) = match kind {
-                InjectSubcommand::Key { keysym, state } => {
-                    ("inject_key", json!({"keysym": keysym, "state": state}))
+                InjectSubcommand::Key { keysym, state, modifiers } => {
+                    ("inject_key", json!({"keysym": keysym, "state": state, "modifiers": modifiers}))
                 }
                 InjectSubcommand::Pointer { x, y, click } => {
                     ("inject_pointer", json!({"x": x, "y": y, "click": click}))

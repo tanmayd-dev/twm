@@ -56,7 +56,7 @@ impl BarState {
             visible: true,
             geometry: [0, 0, width, crate::config::BAR_HEIGHT as i32],
             widgets: Vec::new(),
-            close_button_rect: default_close_rect(),
+            close_button_rect: [width - 25, 2, 22, 20],
         }
     }
 
@@ -77,7 +77,11 @@ impl BarState {
     }
 
     /// Return tag indicators 1..9 with active & occupied states.
-    pub fn tag_indicators(&self, active_tags: u32, windows: &[crate::WindowEntry]) -> Vec<TagIndicator> {
+    pub fn tag_indicators(
+        &self,
+        active_tags: u32,
+        windows: &[crate::WindowEntry],
+    ) -> Vec<TagIndicator> {
         (1u32..=crate::config::NUM_TAGS as u32)
             .map(|t| {
                 let bit = 1u32 << (t - 1);
