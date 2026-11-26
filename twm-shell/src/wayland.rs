@@ -15,8 +15,8 @@ use log::{debug, error, info};
 use smithay::{
     backend::{
         input::{
-            AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
-            PointerMotionEvent,
+            AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         libinput::LibinputInputBackend,
         renderer::{
@@ -30,7 +30,7 @@ use smithay::{
     delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
     input::{
         keyboard::{keysyms, FilterResult},
-        pointer::{ButtonEvent, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent},
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
@@ -140,6 +140,52 @@ pub struct WaylandState {
 impl WaylandState {
     fn handle_libinput_event(&mut self, event: InputEvent<LibinputInputBackend>) {
         match event {
+            InputEvent::DeviceAdded { mut device } => {
+                if device.config_scroll_has_natural_scroll() {
+                    if let Err(error) = device.config_scroll_set_natural_scroll_enabled(true) {
+                        log::warn!(
+                            "Could not enable natural scrolling for {}: {error:?}",
+                            device.name()
+                        );
+                    } else {
+                        info!("Enabled natural scrolling for {}", device.name());
+                    }
+                }
+                if device.config_tap_finger_count() > 0 {
+                    // Match ~/.local/src/dwl/config.h: tapping enabled, with
+                    // one/two/three fingers mapped to left/right/middle.
+                    if let Err(error) =
+                        device.config_tap_set_button_map(input::TapButtonMap::LeftRightMiddle)
+                    {
+                        log::debug!(
+                            "Could not set tap button map for {}: {error:?}",
+                            device.name()
+                        );
+                    }
+                    if let Err(error) = device.config_tap_set_drag_enabled(true) {
+                        log::warn!(
+                            "Could not enable tap-and-drag for {}: {error:?}",
+                            device.name()
+                        );
+                    } else {
+                        info!("Enabled tap-and-drag for {}", device.name());
+                    }
+                    if let Err(error) = device.config_tap_set_drag_lock_enabled(true) {
+                        log::warn!(
+                            "Could not enable tap drag lock for {}: {error:?}",
+                            device.name()
+                        );
+                    }
+                    if let Err(error) = device.config_tap_set_enabled(true) {
+                        log::warn!(
+                            "Could not enable tap-to-click for {}: {error:?}",
+                            device.name()
+                        );
+                    } else {
+                        info!("Enabled tap-to-click for {}", device.name());
+                    }
+                }
+            }
             InputEvent::Keyboard { event } => {
                 process_keyboard_key(self, event.key_code(), event.state(), event.time() as u32);
             }
@@ -158,10 +204,22 @@ impl WaylandState {
                 self.route_pointer(event.time() as u32);
             }
             InputEvent::PointerButton { event } => {
-                if event.state() == smithay::backend::input::ButtonState::Pressed
-                    && self.handle_ui_click(self.pointer_location.x, self.pointer_location.y)
-                {
-                    return;
+                if event.state() == smithay::backend::input::ButtonState::Pressed {
+                    // Tap-to-click may generate a button event without a new
+                    // motion event. Refresh the Wayland pointer focus first so
+                    // the click reaches the surface under the current cursor.
+                    self.route_pointer(event.time() as u32);
+                    let target = surface_under_pointer(self, self.pointer_location)
+                        .and_then(|(surface, _)| self.window_map.get(&surface).copied());
+                    let handled =
+                        self.handle_ui_click(self.pointer_location.x, self.pointer_location.y);
+                    info!(
+                        "Pointer press at ({:.1}, {:.1}) target_window={target:?} ui_handled={handled}",
+                        self.pointer_location.x, self.pointer_location.y
+                    );
+                    if handled {
+                        return;
+                    }
                 }
                 if let Some(pointer) = self.seat.get_pointer() {
                     pointer.button(
@@ -175,6 +233,9 @@ impl WaylandState {
                     );
                     pointer.frame(self);
                 }
+            }
+            InputEvent::PointerAxis { event } => {
+                forward_pointer_axis::<LibinputInputBackend>(self, event);
             }
             _ => {}
         }
@@ -275,10 +336,10 @@ impl WaylandState {
                     );
                     handled = true;
                 } else {
-                    let mut widget_x = output_width - 360;
+                    let mut widget_x =
+                        crate::ui::bar::widgets_start_x(output_width, &shell.bar.widgets);
                     for widget in &shell.bar.widgets {
-                        let label_len = widget.icon.as_deref().unwrap_or("").chars().count()
-                            + widget.text.chars().take(10).count();
+                        let label_len = crate::ui::bar::widget_label(widget).chars().count();
                         let widget_width = (label_len as i32 * 6 + 12).max(30);
                         if x >= widget_x as f64 && x < (widget_x + widget_width) as f64 {
                             launch = widget.click.clone();
@@ -286,7 +347,9 @@ impl WaylandState {
                             break;
                         }
                         widget_x += widget_width;
-                        if widget_x > output_width - 190 { break; }
+                        if widget_x > output_width - 190 {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -302,13 +365,11 @@ impl WaylandState {
                     && y >= dy as f64
                     && y < (dy + dh) as f64
                 {
-                    let slots = shell.dock.items.len().max(1) as f64;
-                    let slot_width = (dw - 20).max(1) as f64 / slots;
-                    let index = (((x - dx as f64 - 10.0) / slot_width).floor() as isize)
-                        .clamp(0, shell.dock.items.len().saturating_sub(1) as isize)
-                        as usize;
-                    launch = shell.dock.items.get(index).map(|item| item.exec.clone());
-                    handled = true;
+                    if let Some(item) = shell.dock.item_at(x, y) {
+                        info!("Dock click: launching {} ({})", item.name, item.exec);
+                        launch = Some(item.exec.clone());
+                        handled = true;
+                    }
                 }
             }
         }
@@ -785,6 +846,7 @@ pub struct WaylandServer {
         winit::WinitEventLoop,
     )>,
     started_at: Instant,
+    status_refresh_at: Instant,
 }
 
 impl WaylandServer {
@@ -988,11 +1050,16 @@ impl WaylandServer {
             socket_path,
             nested: nested_backend,
             started_at: Instant::now(),
+            status_refresh_at: Instant::now() - std::time::Duration::from_secs(2),
         })
     }
 
     /// Dispatch pending Wayland requests and event loop timers.
     pub fn dispatch(&mut self) -> Result<()> {
+        if self.status_refresh_at.elapsed() >= std::time::Duration::from_secs(1) {
+            refresh_status_widgets(&self.state.shell_state);
+            self.status_refresh_at = Instant::now();
+        }
         let nested_size = self
             .nested
             .as_ref()
@@ -1018,9 +1085,13 @@ impl WaylandServer {
                     state.route_pointer(event.time() as u32);
                 }
                 WinitEvent::Input(InputEvent::PointerButton { event }) => {
-                    let handled = event.state() == smithay::backend::input::ButtonState::Pressed
-                        && state
-                            .handle_ui_click(state.pointer_location.x, state.pointer_location.y);
+                    let handled = if event.state() == smithay::backend::input::ButtonState::Pressed
+                    {
+                        state.route_pointer(event.time() as u32);
+                        state.handle_ui_click(state.pointer_location.x, state.pointer_location.y)
+                    } else {
+                        false
+                    };
                     if !handled {
                         if let Some(pointer) = state.seat.get_pointer() {
                             pointer.button(
@@ -1034,6 +1105,29 @@ impl WaylandServer {
                             );
                             pointer.frame(state);
                         }
+                    }
+                }
+                WinitEvent::Input(InputEvent::PointerAxis { event }) => {
+                    let time = event.time_msec();
+                    state.route_pointer(time);
+                    let source = event.source();
+                    let mut frame = AxisFrame::new(time).source(source);
+                    for axis in [Axis::Horizontal, Axis::Vertical] {
+                        if let Some(amount) = event.amount(axis) {
+                            frame = frame.relative_direction(axis, event.relative_direction(axis));
+                            if source == AxisSource::Finger && amount == 0.0 {
+                                frame = frame.stop(axis);
+                            } else {
+                                frame = frame.value(axis, amount);
+                            }
+                        }
+                        if let Some(v120) = event.amount_v120(axis) {
+                            frame = frame.v120(axis, v120.round() as i32);
+                        }
+                    }
+                    if let Some(pointer) = state.seat.get_pointer() {
+                        pointer.axis(state, frame);
+                        pointer.frame(state);
                     }
                 }
                 _ => {}
@@ -1168,7 +1262,8 @@ impl WaylandServer {
                             .find(|w| w.id == *id && w.visible)
                             .map(|w| {
                                 let geometry = shell.animated_geometry(w, Instant::now());
-                                (geometry[0], geometry[1])
+                                let offset = surface_geometry_offset(surface.wl_surface());
+                                (geometry[0] - offset.x, geometry[1] - offset.y)
                             })
                     })
                 });
@@ -1239,6 +1334,9 @@ impl WaylandServer {
         let Some(physical) = physical.as_mut() else {
             return Ok(());
         };
+        if !physical.frame_ready() {
+            return Ok(());
+        }
         let (output_width, output_height) = physical.size();
         let mut elements: Vec<drm::SurfaceElement> = shell_state
             .lock()
@@ -1263,7 +1361,8 @@ impl WaylandServer {
                         .find(|window| window.id == *id && window.visible)
                         .map(|window| {
                             let geometry = shell.animated_geometry(window, Instant::now());
-                            (geometry[0], geometry[1])
+                            let offset = surface_geometry_offset(surface.wl_surface());
+                            (geometry[0] - offset.x, geometry[1] - offset.y)
                         })
                 })
             });
@@ -1305,6 +1404,80 @@ impl WaylandServer {
             }
         }
         Ok(())
+    }
+}
+
+fn refresh_status_widgets(shell_state: &Arc<Mutex<ShellState>>) {
+    let volume = std::process::Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| {
+            if output.contains("[MUTED]") {
+                "MUTE".to_string()
+            } else {
+                output
+                    .split_whitespace()
+                    .find_map(|part| part.parse::<f32>().ok())
+                    .map(|value| format!("VOL {:>3}%", (value * 100.0).round() as u32))
+                    .unwrap_or_else(|| "VOL --".to_string())
+            }
+        })
+        .unwrap_or_else(|| "VOL --".to_string());
+    let brightness = std::process::Command::new("brightnessctl")
+        .arg("-m")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|output| output.trim().split(',').nth(4).map(str::to_owned))
+        .map(|percent| format!("BRT {percent}"))
+        .unwrap_or_else(|| "BRT --".to_string());
+    let battery = std::fs::read_dir("/sys/class/power_supply")
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            (std::fs::read_to_string(path.join("type")).ok()?.trim() == "Battery")
+                .then(|| {
+                    let capacity = std::fs::read_to_string(path.join("capacity")).ok()?;
+                    let status = std::fs::read_to_string(path.join("status")).ok()?;
+                    Some(format!(
+                        "BAT {}%{}",
+                        capacity.trim(),
+                        if status.trim() == "Charging" { "+" } else { "" }
+                    ))
+                })
+                .flatten()
+        })
+        .unwrap_or_else(|| "BAT --".to_string());
+    let clock = std::process::Command::new("date")
+        .args(["+%H:%M %a %d %b"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| output.trim().to_ascii_uppercase())
+        .unwrap_or_else(|| "--:--".to_string());
+
+    if let Ok(mut shell) = shell_state.lock() {
+        for (id, text, click) in [
+            ("waybar-volume", volume, Some("pavucontrol")),
+            ("waybar-backlight", brightness, None),
+            ("waybar-battery", battery, None),
+            ("waybar-clock", clock, None),
+        ] {
+            shell.bar.push_widget(crate::ui::bar::BarWidget {
+                id: id.to_string(),
+                icon: None,
+                text,
+                click: click.map(str::to_string),
+            });
+        }
     }
 }
 
@@ -1355,6 +1528,14 @@ fn process_keyboard_key(
             let consumed = state.shell_state.lock().ok().is_some_and(|mut shell| {
                 crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
             });
+            info!(
+                "TTY keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
+                key,
+                symbol.raw(),
+                name,
+                modifiers,
+                consumed
+            );
             if consumed {
                 FilterResult::Intercept(())
             } else {
@@ -1376,11 +1557,7 @@ fn surface_under_pointer(
         {
             return Some((
                 surface.wl_surface().clone(),
-                (
-                    location.x - popup_geometry.loc.x as f64,
-                    location.y - popup_geometry.loc.y as f64,
-                )
-                    .into(),
+                (popup_geometry.loc.x as f64, popup_geometry.loc.y as f64).into(),
             ));
         }
     }
@@ -1400,10 +1577,50 @@ fn surface_under_pointer(
             .iter()
             .find(|(_, id)| **id == window.id)
             .map(|(surface, _)| surface.clone())?;
+        let offset = surface_geometry_offset(&surface);
         Some((
             surface,
-            (location.x - x as f64, location.y - y as f64).into(),
+            ((x - offset.x) as f64, (y - offset.y) as f64).into(),
         ))
+    })
+}
+
+fn forward_pointer_axis<B: InputBackend>(state: &mut WaylandState, event: B::PointerAxisEvent)
+where
+    B::PointerAxisEvent: PointerAxisEvent<B>,
+{
+    let time = event.time_msec();
+    state.route_pointer(time);
+    let source = event.source();
+    let mut frame = AxisFrame::new(time).source(source);
+    for axis in [Axis::Horizontal, Axis::Vertical] {
+        if let Some(amount) = event.amount(axis) {
+            frame = frame.relative_direction(axis, event.relative_direction(axis));
+            if source == AxisSource::Finger && amount == 0.0 {
+                frame = frame.stop(axis);
+            } else {
+                frame = frame.value(axis, amount);
+            }
+        }
+        if let Some(v120) = event.amount_v120(axis) {
+            frame = frame.v120(axis, v120.round() as i32);
+        }
+    }
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.axis(state, frame);
+        pointer.frame(state);
+    }
+}
+
+fn surface_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
+    compositor::with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .map(|geometry| geometry.loc)
+            .unwrap_or_default()
     })
 }
 

@@ -43,7 +43,7 @@ impl DockState {
             DockItem {
                 name: "Foot Terminal".to_string(),
                 icon: "💻".to_string(),
-                exec: "footclient".to_string(),
+                exec: "foot".to_string(),
             },
             DockItem {
                 name: "Zen Browser".to_string(),
@@ -94,5 +94,33 @@ impl DockState {
     /// Reset to automatic visibility based on window count.
     pub fn reset_auto(&mut self) {
         self.manual_override = None;
+    }
+
+    /// Return the rendered item card under a pointer location.
+    pub fn item_at(&self, x: f64, y: f64) -> Option<&DockItem> {
+        self.items.iter().enumerate().find_map(|(index, item)| {
+            let [x0, y0, width, height] = self.item_rect(index)?;
+            (x >= x0 as f64
+                && x < (x0 + width) as f64
+                && y >= y0 as f64
+                && y < (y0 + height) as f64)
+                .then_some(item)
+        })
+    }
+
+    /// Geometry of the visible card for a dock item.
+    pub fn item_rect(&self, index: usize) -> Option<[i32; 4]> {
+        if index >= self.items.len() {
+            return None;
+        }
+        let [x, y, width, height] = self.geometry;
+        let slots = self.items.len().max(1) as i32;
+        let slot_width = (width - 20).max(slots) / slots;
+        Some([
+            x + 10 + index as i32 * slot_width + 4,
+            y + 10,
+            (slot_width - 8).max(1),
+            (height - 20).max(1),
+        ])
     }
 }

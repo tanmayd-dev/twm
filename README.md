@@ -100,23 +100,31 @@ cargo run -p twm-ctl -- subscribe battery_alert tag_changed
 
 ### Default keyboard controls
 
-Bindings follow the Super-based layout used by `dwl` in `~/.local/src/dwl`.
+Bindings follow the Super-based layout used by `dwl` in `~/.local/src/dwl`,
+including its tag and window-management shortcuts. On direct DRM sessions,
+libinput touchpads with tap support use one-, two-, and three-finger taps for
+left, right, and middle click; tap-and-drag and drag lock are enabled as well.
 
 | Binding | Action |
 | --- | --- |
-| `Super+Return` | Open `footclient`, falling back to `foot` |
+| `Super+Return` | Open `foot` |
 | `Super+Shift+Return` | Open `fuzzel`, falling back to `wofi` or `bemenu-run` |
 | `Super+j` / `Super+k` | Focus next / previous visible window |
 | `Super+Shift+j` / `Super+Shift+k` | Move focused window through the visible stack |
 | `Super+1` … `Super+9` | View a tag; add `Shift` to move the focused window there |
 | `Super+Ctrl+1` … `Super+Ctrl+9` | Toggle a tag in the view |
-| `Super+Space` | Cycle tile, monocle, float, and grid layouts |
+| `Super+Ctrl+Shift+1` … `Super+Ctrl+Shift+9` | Add or remove the focused window from a tag |
+| `Super+0` / `Super+Ctrl+0` / `Super+Shift+0` | View all tags / tag the focused window with all tags |
+| `Super+Space` | Focus the next floating or tiled window |
+| `Super+Ctrl+Space` | Cycle tile, monocle, float, and grid layouts |
 | `Super+f` / `Super+Shift+Space` | Toggle fullscreen / floating |
 | `Super+h` / `Super+l` | Decrease / increase the master area |
-| `Super+i` / `Super+d` | Add / remove a master window |
-| `Super+Ctrl+Arrow` | Resize the focused window as a floating window |
+| `Super+d` | Remove a master window |
+| `Super+Ctrl+Arrow` or `Super+Ctrl+h/j/k/l` | Resize the focused window as a floating window |
+| `Super+q` | Close the focused window |
+| `Super+e/i/o/p/s/t/v/w` | Run the configured Emacs, network menu, project launcher, media, screenshot, tablet, clipboard, and browser actions |
 | `Super+b` | Toggle the status bar |
-| `Super+p` | Open Spotlight; type to search, Enter to open, Escape to close |
+| `Super+Shift+p` | Open Spotlight; type to search, Enter to open, Escape to close |
 | `Super+Shift+c` | Close the focused window |
 | `Super+Shift+q` | Quit the compositor |
 

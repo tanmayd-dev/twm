@@ -256,6 +256,7 @@ struct FootDaemon {
     status_path: PathBuf,
     control_path: PathBuf,
     retry_at: Instant,
+    status_written_at: Instant,
     frame_latencies_us: Vec<u64>,
     frame_drops: u64,
 }
@@ -271,6 +272,7 @@ impl FootDaemon {
             status_path: PathBuf::from(format!("{ipc_path}.foot.json")),
             control_path: PathBuf::from(format!("{ipc_path}.foot.command")),
             retry_at: Instant::now(),
+            status_written_at: Instant::now() - Duration::from_secs(1),
             frame_latencies_us: Vec::new(),
             frame_drops: 0,
         }
@@ -354,6 +356,12 @@ impl FootDaemon {
                 }
             }
         }
+        // Status is consumed by control clients and does not need to be
+        // serialized and written on every 60 Hz compositor tick.
+        if self.status_written_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.status_written_at = Instant::now();
         let status = self.snapshot();
         if let Ok(data) = serde_json::to_vec(&status) {
             let temp = self.status_path.with_extension("tmp");
@@ -659,9 +667,9 @@ impl Supervisor {
         }
 
         let tick_interval = Duration::from_millis(16); // ~60 fps budget
-        let mut last_tick = Instant::now();
 
         loop {
+            let tick_started = Instant::now();
             self.foot.tick();
             if let Some(ref mut child) = startup_child {
                 if let Ok(Some(_)) = child.try_wait() {
@@ -707,13 +715,12 @@ impl Supervisor {
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
 
             // Rate-limit
-            let elapsed = last_tick.elapsed();
+            let elapsed = tick_started.elapsed();
             if elapsed < tick_interval {
                 std::thread::sleep(tick_interval - elapsed);
             } else {
                 self.foot.record_frame_deadline_miss();
             }
-            last_tick = Instant::now();
         }
 
         if let Some(mut child) = startup_child.take() {

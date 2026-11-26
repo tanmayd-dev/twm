@@ -204,6 +204,10 @@ impl PhysicalBackend {
         LibinputInputBackend::new(self.input_context.clone())
     }
 
+    pub(crate) fn frame_ready(&self) -> bool {
+        !self.frame_pending && self.output_manager.device().is_active()
+    }
+
     pub(crate) fn present(&mut self, elements: &[SurfaceElement]) -> Result<bool> {
         if self.frame_pending || !self.output_manager.device().is_active() {
             return Ok(false);

@@ -83,16 +83,39 @@ pub fn process_key_event(
     }
     let exact = |wanted| modifiers == wanted;
     match key.as_str() {
+        "e" if exact(KeyModifiers::LOGO) => run_shell("emacsclient -c -a ''"),
+        "i" if exact(KeyModifiers::LOGO) => run_shell("foot nmtui"),
+        "o" if exact(KeyModifiers::LOGO) => {
+            run_shell("foot --working-directory \"$HOME/.local/src\" t3code")
+        }
+        "o" if exact(KeyModifiers::LOGO_SHIFT) => run_shell("\"$HOME/.local/bin/oc-select\""),
+        "p" if exact(KeyModifiers::LOGO) => run_shell("playerctl play-pause"),
+        "p" if exact(KeyModifiers::LOGO_SHIFT) => state.spotlight.toggle(),
+        "s" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/screenshot\" region"),
+        "s" if exact(KeyModifiers::LOGO_SHIFT) => {
+            run_shell("\"$HOME/.local/bin/screenshot\" window")
+        }
+        "s" if exact(KeyModifiers::LOGO_CTRL_SHIFT) => {
+            run_shell("\"$HOME/.local/bin/screenshot\" screen")
+        }
+        "t" if exact(KeyModifiers::LOGO) => state.tablet_confined = !state.tablet_confined,
+        "v" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/clipmenu\""),
+        "v" if exact(KeyModifiers::LOGO_SHIFT) => run_shell("\"$HOME/.local/bin/clipmenu\" delete"),
+        "w" if exact(KeyModifiers::LOGO) => run_shell("zen-browser"),
+        "backspace" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/sysmenu\""),
         "return" | "enter" if exact(KeyModifiers::LOGO) => {
-            spawn(&["footclient", "foot"]);
+            log::info!("Keybinding Super+Return: launching terminal");
+            spawn(&["foot"]);
         }
         "return" | "enter" if exact(KeyModifiers::LOGO_SHIFT) => {
+            log::info!("Keybinding Super+Shift+Return: launching application menu");
             spawn(&["fuzzel", "wofi", "bemenu-run"]);
         }
         "j" if exact(KeyModifiers::LOGO) => focus_step(state, observer, 1),
         "k" if exact(KeyModifiers::LOGO) => focus_step(state, observer, -1),
         "j" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_stack(state, 1),
         "k" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_stack(state, -1),
+        "q" if exact(KeyModifiers::LOGO) => close_focused(state),
         "q" if exact(KeyModifiers::LOGO_SHIFT) => {
             state.status = "quitting".into();
             return true;
@@ -100,20 +123,27 @@ pub fn process_key_event(
         "c" if exact(KeyModifiers::LOGO_SHIFT) => close_focused(state),
         "f" if exact(KeyModifiers::LOGO) => toggle_focused(state, true),
         "space" if exact(KeyModifiers::LOGO_SHIFT) => toggle_focused(state, false),
-        "space" if exact(KeyModifiers::LOGO) => cycle_layout(state),
+        "space" if exact(KeyModifiers::LOGO) => toggle_focus_float(state, observer),
+        "space" if exact(KeyModifiers::LOGO_CTRL) => cycle_layout(state),
         "h" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact - 0.05).clamp(0.1, 0.9),
         "l" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact + 0.05).clamp(0.1, 0.9),
-        "i" if exact(KeyModifiers::LOGO) => state.nmaster = state.nmaster.saturating_add(1).min(8),
         "d" if exact(KeyModifiers::LOGO) => state.nmaster = state.nmaster.saturating_sub(1).max(1),
-        "left" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, -1, 0),
-        "right" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 1, 0),
-        "up" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, -1),
-        "down" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, 1),
+        "left" | "h" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, -1, 0),
+        "right" | "l" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 1, 0),
+        "up" | "k" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, -1),
+        "down" | "j" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, 1),
         "b" if exact(KeyModifiers::LOGO) => state.bar.visible = !state.bar.visible,
-        "p" if exact(KeyModifiers::LOGO) => state.spotlight.toggle(),
         "tab" if exact(KeyModifiers::LOGO) => focus_step(state, observer, 1),
-        "0" if exact(KeyModifiers::LOGO) => {
-            view_tags(state, observer, (1 << crate::config::NUM_TAGS) - 1)
+        "0" if exact(KeyModifiers::LOGO) => view_tags(state, observer, tag_mask()),
+        "0" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_to_tag(state, observer, tag_mask()),
+        "0" if exact(KeyModifiers::LOGO_CTRL) => view_tags(state, observer, tag_mask()),
+        "0" if exact(KeyModifiers::LOGO_CTRL_SHIFT) => {
+            if let Some(window) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
+                let tags = window.tag ^ tag_mask();
+                if tags != 0 {
+                    window.tag = tags;
+                }
+            }
         }
         digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && digit != "0" => {
             let number = digit.parse::<u32>().unwrap_or(1);
@@ -183,6 +213,10 @@ fn move_focused_to_tag(state: &mut ShellState, observer: &Arc<ObserverHub>, tag:
     update_focus(state, observer, None);
 }
 
+fn tag_mask() -> u32 {
+    (1 << crate::config::NUM_TAGS) - 1
+}
+
 fn move_focused_stack(state: &mut ShellState, step: isize) {
     let Some(current) = state
         .windows
@@ -247,6 +281,20 @@ fn toggle_focused(state: &mut ShellState, fullscreen: bool) {
     }
 }
 
+fn toggle_focus_float(state: &mut ShellState, observer: &Arc<ObserverHub>) {
+    let focused_is_floating = state
+        .windows
+        .iter()
+        .find(|window| window.id == state.focused_id)
+        .is_some_and(|window| window.floating);
+    let next = state.windows.iter().find(|window| {
+        is_window_visible(window.tag, state.active_tags) && window.floating != focused_is_floating
+    });
+    if let Some(window) = next {
+        update_focus(state, observer, Some(window.id));
+    }
+}
+
 fn cycle_layout(state: &mut ShellState) {
     state.layout = match state.layout.as_str() {
         "tile" => "monocle",
@@ -259,11 +307,26 @@ fn cycle_layout(state: &mut ShellState) {
 
 fn spawn(candidates: &[&str]) {
     for candidate in candidates {
-        if Command::new(candidate).spawn().is_ok() {
-            return;
+        match Command::new(candidate).spawn() {
+            Ok(child) => {
+                log::info!(
+                    "Started keybinding command {candidate:?} (pid {})",
+                    child.id()
+                );
+                return;
+            }
+            Err(error) => {
+                log::debug!("Could not start keybinding command {candidate:?}: {error}");
+            }
         }
     }
     log::warn!("No executable found for binding candidates: {candidates:?}");
+}
+
+fn run_shell(command: &str) {
+    if let Err(error) = Command::new("sh").arg("-c").arg(command).spawn() {
+        log::warn!("Could not run key binding command {command:?}: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -328,7 +391,7 @@ mod tests {
     #[test]
     fn layout_and_window_shortcuts_work() {
         let (mut state, observer) = state_with_windows();
-        process_key_event(&mut state, &observer, "space", KeyModifiers::LOGO);
+        process_key_event(&mut state, &observer, "space", KeyModifiers::LOGO_CTRL);
         assert_eq!(state.layout, "monocle");
         process_key_event(&mut state, &observer, "f", KeyModifiers::LOGO);
         assert!(state.windows[0].fullscreen);
