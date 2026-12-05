@@ -149,6 +149,70 @@ pub struct ShellState {
     pub animation_from: Vec<(u32, [i32; 4])>,
     #[serde(skip)]
     pub animation_started: Option<std::time::Instant>,
+    /// Wakeup handle into `WaylandServer`'s calloop event loop.
+    #[serde(skip)]
+    pub wakeup: Option<smithay::reexports::calloop::ping::Ping>,
+    /// Usable work area override from layer-shell exclusive zones (`[x, y, w, h]`).
+    #[serde(skip)]
+    pub work_area: Option<[i32; 4]>,
+    /// Active physical/virtual output rectangles and per-output layer work areas.
+    #[serde(skip)]
+    pub outputs: Vec<OutputLayoutInfo>,
+    /// Live GPU framebuffer screenshot request fulfilled on the compositor render pass.
+    #[serde(skip)]
+    pub pending_screenshot: Option<Arc<Mutex<PendingScreenshot>>>,
+    /// Compile-time layout signature used to verify hot-reload ABI compatibility.
+    #[serde(default)]
+    pub abi_version: u64,
+}
+
+const SHELL_ABI_EPOCH: u64 = 1;
+
+const fn fnv1a_mix(mut hash: u64, value: u64) -> u64 {
+    let bytes = value.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    hash
+}
+
+/// Deterministic ABI fingerprint covering structs dereferenced across hot-reload.
+pub const fn shell_abi_version() -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    h = fnv1a_mix(h, SHELL_ABI_EPOCH);
+    h = fnv1a_mix(h, std::mem::size_of::<WaylandServer>() as u64);
+    h = fnv1a_mix(h, std::mem::align_of::<WaylandServer>() as u64);
+    h = fnv1a_mix(h, std::mem::size_of::<crate::wayland::WaylandState>() as u64);
+    h = fnv1a_mix(h, std::mem::size_of::<ShellState>() as u64);
+    h = fnv1a_mix(h, std::mem::size_of::<WindowEntry>() as u64);
+    h = fnv1a_mix(h, std::mem::size_of::<HostState>() as u64);
+    h
+}
+
+/// Exported ABI version queried by `twm-host` before dropping the active shell.
+#[no_mangle]
+pub extern "C" fn twm_shell_abi_version() -> u64 {
+    shell_abi_version()
+}
+
+pub(crate) fn check_handoff_abi(state: &ShellState) -> bool {
+    state.wayland_server_ptr == 0 || state.abi_version == shell_abi_version()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct OutputLayoutInfo {
+    pub name: String,
+    pub rect: [i32; 4],
+    pub work_area: Option<[i32; 4]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingScreenshot {
+    pub path: std::path::PathBuf,
+    pub result: Option<std::result::Result<(i32, i32), String>>,
 }
 
 fn default_output() -> String {
@@ -215,6 +279,32 @@ impl ShellState {
             pending_configures: false,
             animation_from: Vec::new(),
             animation_started: None,
+            wakeup: None,
+            work_area: None,
+            outputs: Vec::new(),
+            pending_screenshot: None,
+            abi_version: shell_abi_version(),
+        }
+    }
+
+    pub fn wake_compositor(&self) {
+        if let Some(ref ping) = self.wakeup {
+            ping.ping();
+        }
+    }
+
+    pub fn output_geometry(&self) -> [i32; 4] {
+        if let Some(out) = self.outputs.iter().find(|o| o.name == self.output) {
+            return out.rect;
+        }
+        [0, 0, self.output_size[0].max(1), self.output_size[1].max(1)]
+    }
+
+    pub fn effective_bar_height(&self) -> u32 {
+        if self.bar.visible {
+            crate::config::BAR_HEIGHT
+        } else {
+            0
         }
     }
 
@@ -247,6 +337,9 @@ pub struct WindowEntry {
     pub visible: bool,
     #[serde(default)]
     pub floating_geometry: Option<[i32; 4]>,
+    /// Output connector/name owning this window in multi-output setups (empty = primary).
+    #[serde(default)]
+    pub output_name: String,
 }
 
 fn default_true() -> bool {
@@ -461,13 +554,14 @@ pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut Han
     // Mark reloading so twm_shell_drop does NOT drop the live WaylandServer
     handle_ref.reloading = true;
 
-    let state_snapshot = match handle_ref.state.lock() {
+    let mut state_snapshot = match handle_ref.state.lock() {
         Ok(s) => s.clone(),
         Err(e) => {
             error!("Failed to lock state for handoff: {e}");
             return std::ptr::null_mut();
         }
     };
+    state_snapshot.abi_version = shell_abi_version();
 
     let json = match serde_json::to_string(&state_snapshot) {
         Ok(j) => j,
@@ -564,6 +658,15 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
             ShellState::new()
         }
     };
+    if !check_handoff_abi(&shell_state) {
+        error!(
+            "Hot-reload ABI version mismatch (handoff={:#x}, current={:#x}); refusing live WaylandServer reattach.",
+            shell_state.abi_version,
+            shell_abi_version()
+        );
+        return std::ptr::null_mut();
+    }
+    shell_state.abi_version = shell_abi_version();
     shell_state.reload_count += 1;
     shell_state.bar.close_button_rect = [shell_state.output_size[0] - 25, 2, 22, 20];
     info!(
@@ -596,6 +699,10 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         unsafe {
             (*srv_ptr).state.shell_state = Arc::clone(&state_arc);
             (*srv_ptr).state.observer = Arc::clone(&observer);
+            (*srv_ptr).state.needs_render = true;
+            if let Ok(mut s) = state_arc.lock() {
+                s.wakeup = Some((*srv_ptr).wakeup_ping.clone());
+            }
         }
         handle.wayland_server = Some(srv_ptr);
         info!("WaylandServer successfully reattached after hot-reload.");
@@ -716,4 +823,25 @@ pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
         }
     }
     drop(handle);
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    #[test]
+    fn handoff_abi_check_rejects_mismatched_live_pointer() {
+        let mut state = ShellState::new();
+        assert_eq!(state.abi_version, shell_abi_version());
+        assert!(check_handoff_abi(&state));
+
+        state.wayland_server_ptr = 0xdead_beef;
+        assert!(check_handoff_abi(&state));
+
+        state.abi_version ^= 1;
+        assert!(!check_handoff_abi(&state));
+
+        state.wayland_server_ptr = 0;
+        assert!(check_handoff_abi(&state));
+    }
 }

@@ -246,6 +246,7 @@ mod tests {
             focused: false,
             visible: true,
             floating_geometry: None,
+            output_name: String::new(),
         }
     }
 

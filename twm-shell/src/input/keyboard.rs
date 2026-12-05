@@ -1,7 +1,7 @@
 //! Dwl-style keyboard bindings and window-manager actions.
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
-use crate::wm::{is_window_visible, recompute_layout, update_focus};
+use crate::wm::{is_window_visible, recompute_current_layout, update_focus};
 use crate::ShellState;
 use std::process::Command;
 use std::sync::Arc;
@@ -128,11 +128,29 @@ pub fn process_key_event(
         "h" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact - 0.05).clamp(0.1, 0.9),
         "l" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact + 0.05).clamp(0.1, 0.9),
         "d" if exact(KeyModifiers::LOGO) => state.nmaster = state.nmaster.saturating_sub(1).max(1),
+        "i" if exact(KeyModifiers::LOGO_SHIFT) => {
+            state.nmaster = state.nmaster.saturating_add(1).min(8)
+        }
+        "equal" | "plus" if exact(KeyModifiers::LOGO) => {
+            state.nmaster = state.nmaster.saturating_add(1).min(8)
+        }
         "left" | "h" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, -1, 0),
         "right" | "l" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 1, 0),
         "up" | "k" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, -1),
         "down" | "j" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, 1),
         "b" if exact(KeyModifiers::LOGO) => state.bar.visible = !state.bar.visible,
+        "comma" | "," | "less" | "<" if exact(KeyModifiers::LOGO) => {
+            focus_monitor(state, observer, -1);
+        }
+        "period" | "." | "greater" | ">" if exact(KeyModifiers::LOGO) => {
+            focus_monitor(state, observer, 1);
+        }
+        "comma" | "," | "less" | "<" if exact(KeyModifiers::LOGO_SHIFT) => {
+            tag_monitor(state, observer, -1);
+        }
+        "period" | "." | "greater" | ">" if exact(KeyModifiers::LOGO_SHIFT) => {
+            tag_monitor(state, observer, 1);
+        }
         "tab" if exact(KeyModifiers::LOGO) => focus_step(state, observer, 1),
         "0" if exact(KeyModifiers::LOGO) => view_tags(state, observer, tag_mask()),
         "0" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_to_tag(state, observer, tag_mask()),
@@ -237,8 +255,7 @@ fn move_focused_stack(state: &mut ShellState, step: isize) {
     };
     let next_slot = (slot as isize + step).rem_euclid(visible_positions.len() as isize) as usize;
     state.windows.swap(current, visible_positions[next_slot]);
-    let [width, height] = state.output_size;
-    recompute_layout(state, [0, 0, width, height], crate::config::BAR_HEIGHT);
+    recompute_current_layout(state);
 }
 
 fn resize_focused(state: &mut ShellState, dx: i32, dy: i32) {
@@ -257,7 +274,7 @@ fn resize_focused(state: &mut ShellState, dx: i32, dy: i32) {
         geometry[3] = (geometry[3] + dy * 24).clamp(1, height.max(1));
         window.floating_geometry = Some(geometry);
     }
-    recompute_layout(state, [0, 0, width, height], crate::config::BAR_HEIGHT);
+    recompute_current_layout(state);
 }
 
 fn close_focused(state: &mut ShellState) {
@@ -267,8 +284,7 @@ fn close_focused(state: &mut ShellState) {
 }
 
 fn recompute(state: &mut ShellState) {
-    let [width, height] = state.output_size;
-    recompute_layout(state, [0, 0, width, height], crate::config::BAR_HEIGHT);
+    recompute_current_layout(state);
 }
 
 fn toggle_focused(state: &mut ShellState, fullscreen: bool) {
@@ -277,6 +293,9 @@ fn toggle_focused(state: &mut ShellState, fullscreen: bool) {
             window.fullscreen = !window.fullscreen;
         } else {
             window.floating = !window.floating;
+            if window.floating && window.floating_geometry.is_none() {
+                window.floating_geometry = Some(window.geometry);
+            }
         }
     }
 }
@@ -292,6 +311,89 @@ fn toggle_focus_float(state: &mut ShellState, observer: &Arc<ObserverHub>) {
     });
     if let Some(window) = next {
         update_focus(state, observer, Some(window.id));
+    }
+}
+
+fn focus_monitor(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
+    if state.outputs.len() <= 1 {
+        return;
+    }
+    let current = state
+        .outputs
+        .iter()
+        .position(|out| out.name == state.output)
+        .unwrap_or(0) as isize;
+    let next_idx = (current + step).rem_euclid(state.outputs.len() as isize) as usize;
+    let next_out = state.outputs[next_idx].clone();
+    state.output = next_out.name.clone();
+    state.output_size = [next_out.rect[2].max(1), next_out.rect[3].max(1)];
+    let primary_name = &state.outputs[0].name;
+    let target = state
+        .focus_stack
+        .iter()
+        .copied()
+        .find(|id| {
+            state.windows.iter().any(|w| {
+                w.id == *id
+                    && is_window_visible(w.tag, state.active_tags)
+                    && effective_window_output(&w.output_name, primary_name) == next_out.name
+            })
+        })
+        .or_else(|| {
+            state
+                .windows
+                .iter()
+                .find(|w| {
+                    is_window_visible(w.tag, state.active_tags)
+                        && effective_window_output(&w.output_name, primary_name) == next_out.name
+                })
+                .map(|w| w.id)
+        });
+    if let Some(id) = target {
+        update_focus(state, observer, Some(id));
+    } else {
+        update_focus(state, observer, None);
+    }
+}
+
+fn tag_monitor(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
+    if state.outputs.len() <= 1 || state.focused_id == 0 {
+        return;
+    }
+    let Some(win_pos) = state.windows.iter().position(|w| w.id == state.focused_id) else {
+        return;
+    };
+    let primary_name = state.outputs[0].name.clone();
+    let cur_name = effective_window_output(&state.windows[win_pos].output_name, &primary_name);
+    let current = state
+        .outputs
+        .iter()
+        .position(|out| out.name == cur_name)
+        .unwrap_or(0) as isize;
+    let next_idx = (current + step).rem_euclid(state.outputs.len() as isize) as usize;
+    let next_out = state.outputs[next_idx].clone();
+    state.windows[win_pos].output_name = next_out.name.clone();
+    if let Some(fg) = state.windows[win_pos].floating_geometry {
+        let w = fg[2].min(next_out.rect[2].max(1));
+        let h = fg[3].min(next_out.rect[3].max(1));
+        state.windows[win_pos].floating_geometry = Some([
+            next_out.rect[0] + (next_out.rect[2] - w) / 2,
+            next_out.rect[1] + (next_out.rect[3] - h) / 2,
+            w,
+            h,
+        ]);
+    }
+    state.output = next_out.name;
+    state.output_size = [next_out.rect[2].max(1), next_out.rect[3].max(1)];
+    recompute_current_layout(state);
+    update_focus(state, observer, Some(state.focused_id));
+}
+
+fn effective_window_output<'a>(window_output: &'a str, primary_name: &'a str) -> &'a str {
+    if window_output.is_empty() {
+        primary_name
+    } else {
+        window_output
     }
 }
 
@@ -397,5 +499,73 @@ mod tests {
         assert!(state.windows[0].fullscreen);
         process_key_event(&mut state, &observer, "c", KeyModifiers::LOGO_SHIFT);
         assert_eq!(state.pending_closes, vec![1]);
+    }
+
+    #[test]
+    fn bar_toggle_and_nmaster_and_monitors_work() {
+        let (mut state, observer) = state_with_windows();
+        state.output_size = [1920, 1080];
+        recompute_current_layout(&mut state);
+        assert_eq!(state.windows[0].geometry[1], 24);
+
+        // Super+b hides bar and reclaims top 24px
+        assert!(process_key_event(&mut state, &observer, "b", KeyModifiers::LOGO));
+        assert!(!state.bar.visible);
+        assert_eq!(state.windows[0].geometry[1], 0);
+        assert_eq!(state.windows[0].geometry[3], 1080);
+
+        // Super+Shift+i and Super+equal increment nmaster; Super+d decrements
+        assert_eq!(state.nmaster, 1);
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "i",
+            KeyModifiers::LOGO_SHIFT
+        ));
+        assert_eq!(state.nmaster, 2);
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "equal",
+            KeyModifiers::LOGO
+        ));
+        assert_eq!(state.nmaster, 3);
+        assert!(process_key_event(&mut state, &observer, "d", KeyModifiers::LOGO));
+        assert_eq!(state.nmaster, 2);
+
+        // Multi-monitor focus & tag move
+        state.output = "DP-1".into();
+        state.outputs = vec![
+            crate::OutputLayoutInfo {
+                name: "DP-1".into(),
+                rect: [0, 0, 1920, 1080],
+                work_area: None,
+            },
+            crate::OutputLayoutInfo {
+                name: "HDMI-A-1".into(),
+                rect: [1920, 0, 1280, 1024],
+                work_area: None,
+            },
+        ];
+        state.windows[0].output_name = "DP-1".into();
+        state.windows[1].output_name = "HDMI-A-1".into();
+        state.focused_id = 1;
+
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "period",
+            KeyModifiers::LOGO_SHIFT
+        ));
+        assert_eq!(state.windows[0].output_name, "HDMI-A-1");
+        assert_eq!(state.output, "HDMI-A-1");
+
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "comma",
+            KeyModifiers::LOGO
+        ));
+        assert_eq!(state.output, "DP-1");
     }
 }

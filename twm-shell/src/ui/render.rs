@@ -13,6 +13,7 @@ use smithay::{
     utils::Rectangle,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -20,42 +21,140 @@ use std::path::Path;
 use crate::wayland::drm::SurfaceElement;
 
 thread_local! {
-    /// Keep synthetic UI element identities stable across frames so Smithay's
-    /// damage tracker can redraw only elements whose geometry or color changed.
-    static UI_ELEMENT_IDS: RefCell<(usize, Vec<Id>)> = const { RefCell::new((0, Vec::new())) };
+    /// Keep synthetic UI element identities stable per component so toggling
+    /// overlays or opening windows does not invalidate unrelated damage IDs.
+    static UI_ELEMENT_IDS: RefCell<HashMap<&'static str, (usize, Vec<Id>)>> =
+        RefCell::new(HashMap::new());
+    static WINDOW_BORDER_IDS: RefCell<HashMap<u32, [Id; 4]>> = RefCell::new(HashMap::new());
 }
 
-/// Build real compositor render elements for the status bar, dock, and overlays.
-pub(crate) fn render_ui_elements(
+fn next_id(bucket: &'static str) -> Id {
+    UI_ELEMENT_IDS.with(|pools| {
+        let mut pools = pools.borrow_mut();
+        let (cursor, ids) = pools.entry(bucket).or_insert_with(|| (0, Vec::new()));
+        let idx = *cursor;
+        *cursor += 1;
+        if idx == ids.len() {
+            ids.push(Id::new());
+        }
+        ids[idx].clone()
+    })
+}
+
+fn reset_bucket(bucket: &'static str) {
+    UI_ELEMENT_IDS.with(|pools| {
+        if let Some((cursor, _)) = pools.borrow_mut().get_mut(bucket) {
+            *cursor = 0;
+        }
+    });
+}
+
+/// Emit 4 border rectangles around `bounds` (`[x, y, w, h]`) using stable per-window IDs.
+pub(crate) fn render_window_border(
+    elements: &mut Vec<SurfaceElement>,
+    window_id: u32,
+    bounds: [i32; 4],
+    focused: bool,
+) {
+    let [x, y, w, h] = bounds;
+    let bw = crate::config::BORDER_WIDTH as i32;
+    if bw <= 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let color = if focused {
+        [0.53, 0.67, 1.0, 1.0]
+    } else {
+        [0.27, 0.27, 0.33, 1.0]
+    };
+    let ids = WINDOW_BORDER_IDS.with(|map| {
+        let mut map = map.borrow_mut();
+        map.entry(window_id)
+            .or_insert_with(|| std::array::from_fn(|_| Id::new()))
+            .clone()
+    });
+    let sides = [
+        [x, y, w, bw],
+        [x, y + h - bw, w, bw],
+        [x, y + bw, bw, (h - 2 * bw).max(0)],
+        [x + w - bw, y + bw, bw, (h - 2 * bw).max(0)],
+    ];
+    for (id, side) in ids.into_iter().zip(sides) {
+        if side[2] > 0 && side[3] > 0 {
+            elements.push(solid_element(id, side, color));
+        }
+    }
+}
+
+/// Build foreground overlays (battery perimeter alert and Spotlight HUD) in front-to-back order.
+pub(crate) fn render_foreground_overlays(
     state: &crate::ShellState,
     width: i32,
     height: i32,
-    pointer: [f64; 2],
 ) -> Vec<SurfaceElement> {
-    UI_ELEMENT_IDS.with(|ids| ids.borrow_mut().0 = 0);
-    let mut elements = Vec::new();
-    for window in state.windows.iter().filter(|window| window.visible) {
-        let [x, y, w, h] = state.animated_geometry(window, std::time::Instant::now());
-        let border = crate::config::BORDER_WIDTH as i32;
-        let color = if window.focused {
-            [0.53, 0.67, 1.0, 1.0]
-        } else {
-            [0.27, 0.27, 0.33, 1.0]
-        };
-        rect(&mut elements, [x, y, w, border], color);
-        rect(&mut elements, [x, y + h - border, w, border], color);
-        rect(&mut elements, [x, y, border, h], color);
-        rect(&mut elements, [x + w - border, y, border, h], color);
+    reset_bucket("battery");
+    reset_bucket("spotlight");
+    let mut paint = Vec::new();
+    if state.spotlight.visible {
+        let [x, y, w, h] = state.spotlight.geometry;
+        rect(&mut paint, "spotlight", [x, y, w, h], [0.12, 0.12, 0.18, 0.98]);
+        rect(&mut paint, "spotlight", [x, y, w, 2], [0.80, 0.66, 0.97, 1.0]);
+        text(
+            &mut paint,
+            "spotlight",
+            "SEARCH",
+            x + 18,
+            y + 18,
+            2,
+            [0.88, 0.83, 0.98, 1.0],
+        );
+        text(
+            &mut paint,
+            "spotlight",
+            &state.spotlight.query.chars().take(64).collect::<String>(),
+            x + 18,
+            y + 48,
+            2,
+            [0.92, 0.92, 0.96, 1.0],
+        );
+        for (index, candidate) in state.spotlight.candidates.iter().take(4).enumerate() {
+            text(
+                &mut paint,
+                "spotlight",
+                &candidate.name.chars().take(44).collect::<String>(),
+                x + 18,
+                y + 88 + index as i32 * 28,
+                1,
+                [0.75, 0.78, 0.89, 1.0],
+            );
+        }
     }
+    if state.battery.perimeter_border.active {
+        let t = state.battery.perimeter_border.thickness_px as i32;
+        let red = [1.0, 0.13, 0.13, 1.0];
+        rect(&mut paint, "battery", [0, 0, width, t], red);
+        rect(&mut paint, "battery", [0, height - t, width, t], red);
+        rect(&mut paint, "battery", [0, 0, t, height], red);
+        rect(&mut paint, "battery", [width - t, 0, t, height], red);
+    }
+    paint.reverse();
+    paint
+}
+
+/// Build the integrated status bar and empty-workspace dock in front-to-back order.
+pub(crate) fn render_bar_and_dock(state: &crate::ShellState, width: i32) -> Vec<SurfaceElement> {
+    reset_bucket("bar");
+    reset_bucket("dock");
+    let mut paint = Vec::new();
     if !state
         .windows
         .iter()
         .any(|window| window.fullscreen && window.visible)
         && state.bar.visible
     {
-        rect(&mut elements, state.bar.geometry, [0.09, 0.09, 0.14, 1.0]);
+        rect(&mut paint, "bar", state.bar.geometry, [0.09, 0.09, 0.14, 1.0]);
         rect(
-            &mut elements,
+            &mut paint,
+            "bar",
             [0, crate::config::BAR_HEIGHT as i32 - 1, width, 1],
             [0.22, 0.23, 0.31, 1.0],
         );
@@ -75,9 +174,10 @@ pub(crate) fn render_ui_elements(
             } else {
                 [0.15, 0.16, 0.22, 1.0]
             };
-            rect(&mut elements, [x, 3, 20, 18], color);
+            rect(&mut paint, "bar", [x, 3, 20, 18], color);
             text(
-                &mut elements,
+                &mut paint,
+                "bar",
                 &tag.tag.to_string(),
                 x + 7,
                 8,
@@ -86,7 +186,8 @@ pub(crate) fn render_ui_elements(
             );
         }
         text(
-            &mut elements,
+            &mut paint,
+            "bar",
             crate::ui::bar::BarState::layout_symbol(&state.layout),
             232,
             8,
@@ -99,7 +200,8 @@ pub(crate) fn render_ui_elements(
             .find(|window| window.id == state.focused_id)
         {
             text(
-                &mut elements,
+                &mut paint,
+                "bar",
                 &focused.title.chars().take(60).collect::<String>(),
                 300,
                 8,
@@ -111,7 +213,8 @@ pub(crate) fn render_ui_elements(
         for widget in &state.bar.widgets {
             let label = crate::ui::bar::widget_label(widget);
             text(
-                &mut elements,
+                &mut paint,
+                "bar",
                 &label,
                 widget_x,
                 8,
@@ -124,9 +227,10 @@ pub(crate) fn render_ui_elements(
             }
         }
         let close = [width - 25, 2, 22, 20];
-        rect(&mut elements, close, [0.28, 0.29, 0.37, 1.0]);
+        rect(&mut paint, "bar", close, [0.28, 0.29, 0.37, 1.0]);
         text(
-            &mut elements,
+            &mut paint,
+            "bar",
             "X",
             width - 17,
             8,
@@ -142,13 +246,14 @@ pub(crate) fn render_ui_elements(
         .count();
     if state.dock.is_visible(visible_windows) {
         let [x, y, w, h] = state.dock.geometry;
-        rect(&mut elements, [x, y, w, h], [0.13, 0.15, 0.22, 0.96]);
-        rect(&mut elements, [x, y, w, 2], [0.40, 0.43, 0.56, 1.0]);
+        rect(&mut paint, "dock", [x, y, w, h], [0.13, 0.15, 0.22, 0.96]);
+        rect(&mut paint, "dock", [x, y, w, 2], [0.40, 0.43, 0.56, 1.0]);
         for (index, item) in state.dock.items.iter().enumerate() {
             if let Some(item_rect) = state.dock.item_rect(index) {
-                rect(&mut elements, item_rect, [0.19, 0.21, 0.30, 1.0]);
+                rect(&mut paint, "dock", item_rect, [0.19, 0.21, 0.30, 1.0]);
                 text(
-                    &mut elements,
+                    &mut paint,
+                    "dock",
                     &item.name.chars().take(12).collect::<String>(),
                     item_rect[0] + 4,
                     y + h / 2 - 3,
@@ -159,76 +264,37 @@ pub(crate) fn render_ui_elements(
         }
     }
 
-    if state.spotlight.visible {
-        let [x, y, w, h] = state.spotlight.geometry;
-        rect(&mut elements, [x, y, w, h], [0.12, 0.12, 0.18, 0.98]);
-        rect(&mut elements, [x, y, w, 2], [0.80, 0.66, 0.97, 1.0]);
-        text(
-            &mut elements,
-            "SEARCH",
-            x + 18,
-            y + 18,
-            2,
-            [0.88, 0.83, 0.98, 1.0],
-        );
-        text(
-            &mut elements,
-            &state.spotlight.query.chars().take(64).collect::<String>(),
-            x + 18,
-            y + 48,
-            2,
-            [0.92, 0.92, 0.96, 1.0],
-        );
-        for (index, candidate) in state.spotlight.candidates.iter().take(4).enumerate() {
-            text(
-                &mut elements,
-                &candidate.name.chars().take(44).collect::<String>(),
-                x + 18,
-                y + 88 + index as i32 * 28,
-                1,
-                [0.75, 0.78, 0.89, 1.0],
-            );
-        }
-    }
-    if state.battery.perimeter_border.active {
-        let t = state.battery.perimeter_border.thickness_px as i32;
-        let red = [1.0, 0.13, 0.13, 1.0];
-        rect(&mut elements, [0, 0, width, t], red);
-        rect(&mut elements, [0, height - t, width, t], red);
-        rect(&mut elements, [0, 0, t, height], red);
-        rect(&mut elements, [width - t, 0, t, height], red);
-    }
-    let (cx, cy) = (pointer[0].round() as i32, pointer[1].round() as i32);
-    rect(&mut elements, [cx - 5, cy, 11, 1], [0.95, 0.95, 1.0, 1.0]);
-    rect(&mut elements, [cx, cy - 5, 1, 11], [0.95, 0.95, 1.0, 1.0]);
-    elements
+    paint.reverse();
+    paint
 }
 
-fn rect(elements: &mut Vec<SurfaceElement>, rect: [i32; 4], color: [f32; 4]) {
-    if rect[2] <= 0 || rect[3] <= 0 {
-        return;
-    }
-    let id = UI_ELEMENT_IDS.with(|ids| {
-        let mut ids = ids.borrow_mut();
-        let index = ids.0;
-        ids.0 += 1;
-        if index == ids.1.len() {
-            ids.1.push(Id::new());
-        }
-        ids.1[index].clone()
-    });
-    let element = SolidColorRenderElement::new(
+fn solid_element(id: Id, rect: [i32; 4], color: [f32; 4]) -> SurfaceElement {
+    SolidColorRenderElement::new(
         id,
         Rectangle::new((rect[0], rect[1]).into(), (rect[2], rect[3]).into()),
         CommitCounter::default(),
         Color32F::new(color[0], color[1], color[2], color[3]),
         Kind::Unspecified,
-    );
-    elements.push(element.into());
+    )
+    .into()
+}
+
+fn rect(
+    elements: &mut Vec<SurfaceElement>,
+    bucket: &'static str,
+    rect: [i32; 4],
+    color: [f32; 4],
+) {
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return;
+    }
+    let id = next_id(bucket);
+    elements.push(solid_element(id, rect, color));
 }
 
 fn text(
     elements: &mut Vec<SurfaceElement>,
+    bucket: &'static str,
     value: &str,
     mut x: i32,
     y: i32,
@@ -250,6 +316,7 @@ fn text(
                 }
                 rect(
                     elements,
+                    bucket,
                     [
                         x + start * scale,
                         y + row as i32 * scale,

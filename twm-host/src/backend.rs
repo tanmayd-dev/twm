@@ -83,7 +83,7 @@ impl BackendHandle {
         }
     }
 
-    #[allow(dead_code)]
+    /// Drive one frame / event dispatch cycle.
     pub fn mode(&self) -> BackendMode {
         match self {
             BackendHandle::Headless(_) => BackendMode::Headless,

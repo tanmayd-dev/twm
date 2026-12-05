@@ -135,6 +135,7 @@ type FnResume = unsafe extern "C" fn(state: *mut HandoffState) -> *mut ShellHand
 type FnDrop = unsafe extern "C" fn(handle: *mut ShellHandle);
 type FnDropHandoff = unsafe extern "C" fn(state: *mut HandoffState);
 type FnCancelHandoff = unsafe extern "C" fn(handle: *mut ShellHandle);
+type FnAbiVersion = unsafe extern "C" fn() -> u64;
 
 // ---------------------------------------------------------------------------
 // Shell library wrapper
@@ -150,6 +151,7 @@ struct ShellLib {
     drop_shell: FnDrop,
     drop_handoff: FnDropHandoff,
     cancel_handoff: FnCancelHandoff,
+    abi_version: Option<FnAbiVersion>,
 }
 
 impl ShellLib {
@@ -192,6 +194,11 @@ impl ShellLib {
             *lib.get::<FnCancelHandoff>(b"twm_shell_cancel_handoff\0")
                 .context("symbol twm_shell_cancel_handoff not found")?
         };
+        let abi_version: Option<FnAbiVersion> = unsafe {
+            lib.get::<FnAbiVersion>(b"twm_shell_abi_version\0")
+                .ok()
+                .map(|sym| *sym)
+        };
 
         Ok(ShellLib {
             _lib: lib,
@@ -202,6 +209,7 @@ impl ShellLib {
             drop_shell,
             drop_handoff,
             cancel_handoff,
+            abi_version,
         })
     }
 }
@@ -666,7 +674,8 @@ impl Supervisor {
             }
         }
 
-        let tick_interval = Duration::from_millis(16); // ~60 fps budget
+        let winit_tick_interval = Duration::from_millis(8);
+        let is_winit = backend.mode() == backend::BackendMode::Winit;
 
         loop {
             let tick_started = Instant::now();
@@ -711,14 +720,17 @@ impl Supervisor {
             backend.tick();
             self.foot.record_backend_tick(frame_started.elapsed());
 
-            // Tick the shell
+            // Tick the shell (DRM and headless block efficiently in calloop)
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
 
-            // Rate-limit
             let elapsed = tick_started.elapsed();
-            if elapsed < tick_interval {
-                std::thread::sleep(tick_interval - elapsed);
-            } else {
+            if is_winit {
+                if elapsed < winit_tick_interval {
+                    std::thread::sleep(winit_tick_interval - elapsed);
+                } else if elapsed > Duration::from_millis(16) {
+                    self.foot.record_frame_deadline_miss();
+                }
+            } else if elapsed > Duration::from_millis(40) {
                 self.foot.record_frame_deadline_miss();
             }
         }
@@ -764,6 +776,19 @@ impl Supervisor {
                 return Ok((old_lib, old_handle));
             }
         };
+
+        // Step 2b: verify hot-reload ABI compatibility BEFORE tearing down old_handle.
+        let old_abi = old_lib.abi_version.map(|f| unsafe { f() });
+        let new_abi = new_lib.abi_version.map(|f| unsafe { f() });
+        if old_abi != new_abi || old_abi.is_none() {
+            error!(
+                "Hot-reload aborted due to shell ABI mismatch (old={old_abi:?}, new={new_abi:?}); keeping old shell."
+            );
+            unsafe { (old_lib.drop_handoff)(handoff) };
+            unsafe { (old_lib.cancel_handoff)(old_handle) };
+            drop(new_lib);
+            return Ok((old_lib, old_handle));
+        }
 
         // Step 3: drop old handle then old library (unloads old .so & stops old IPC server)
         // This ensures the old socket is cleaned up BEFORE the new shell resumes and binds!

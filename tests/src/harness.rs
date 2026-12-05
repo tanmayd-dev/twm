@@ -34,15 +34,28 @@ pub fn find_bin(name: &str) -> PathBuf {
             return path;
         }
     }
-    if let Ok(mut exe) = std::env::current_exe() {
-        exe.pop();
-        if exe.ends_with("deps") {
-            exe.pop();
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+            if dir.ends_with("target") {
+                for profile in ["debug", "release"] {
+                    let candidate = dir.join(profile).join(name);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+                break;
+            }
         }
-        let candidate = exe.join(name);
-        if candidate.exists() {
-            return candidate;
-        }
+    }
+    let workspace_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/debug")
+        .join(name);
+    if workspace_candidate.is_file() {
+        return workspace_candidate;
     }
     PathBuf::from(format!("target/debug/{name}"))
 }
@@ -54,15 +67,27 @@ pub fn find_shell_lib() -> PathBuf {
             return path;
         }
     }
-    if let Ok(mut exe) = std::env::current_exe() {
-        exe.pop();
-        if exe.ends_with("deps") {
-            exe.pop();
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1) {
+            let candidate = dir.join("libtwm_shell.so");
+            if candidate.is_file() {
+                return candidate;
+            }
+            if dir.ends_with("target") {
+                for profile in ["debug", "release"] {
+                    let candidate = dir.join(profile).join("libtwm_shell.so");
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+                break;
+            }
         }
-        let candidate = exe.join("libtwm_shell.so");
-        if candidate.exists() {
-            return candidate;
-        }
+    }
+    let workspace_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/debug/libtwm_shell.so");
+    if workspace_candidate.is_file() {
+        return workspace_candidate;
     }
     PathBuf::from("target/debug/libtwm_shell.so")
 }
