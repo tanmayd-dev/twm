@@ -19,7 +19,7 @@
 //!   - `BTN_START` (Start/Options): Toggle Spotlight HUD.
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
-use crate::wm::{is_window_visible, recompute_layout, update_focus};
+use crate::wm::{is_window_visible, recompute_current_layout, update_focus};
 use crate::ShellState;
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -163,7 +163,7 @@ pub fn process_gamepad_event(
                 if let Some(w) = state.windows.iter_mut().find(|w| w.id == id) {
                     w.floating = !w.floating;
                 }
-                recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                recompute_current_layout(state);
             }
         }
 
@@ -174,7 +174,7 @@ pub fn process_gamepad_event(
                 if let Some(w) = state.windows.iter_mut().find(|w| w.id == id) {
                     w.fullscreen = !w.fullscreen;
                 }
-                recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                recompute_current_layout(state);
             }
         }
 
@@ -361,6 +361,7 @@ mod tests {
             focused: true,
             visible: true,
             floating_geometry: None,
+            output_name: String::new(),
         });
         state.focused_id = 1;
 

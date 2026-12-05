@@ -70,11 +70,11 @@ fn test_dwl_tiling_layouts_tags_and_window_control() -> Result<()> {
         "client 2 should receive stack tile geometry [1056, 24, 864, 1056]"
     );
 
-    // Check client-side configure events
+    // Check client-side configure events (tiled windows are inset by 2px border on each side)
     client1.roundtrip()?;
     client2.roundtrip()?;
-    assert_eq!(client1.state.last_configure, Some((1056, 1056)));
-    assert_eq!(client2.state.last_configure, Some((864, 1056)));
+    assert_eq!(client1.state.last_configure, Some((1052, 1052)));
+    assert_eq!(client2.state.last_configure, Some((860, 1052)));
 
     // -----------------------------------------------------------------------
     // Step 4: Dispatch `twmctl dispatch set-layout monocle`

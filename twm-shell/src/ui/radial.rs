@@ -11,7 +11,7 @@
 //! - Slice 7: Spotlight (toggle spotlight HUD)
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
-use crate::wm::{recompute_layout, tag_to_mask, update_focus};
+use crate::wm::{recompute_current_layout, tag_to_mask, update_focus};
 use crate::ShellState;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -117,14 +117,14 @@ pub fn execute_radial_slice(
             if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
                 w.floating = !w.floating;
             }
-            recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            recompute_current_layout(state);
         }
         2 => {
             // Fullscreen
             if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
                 w.fullscreen = !w.fullscreen;
             }
-            recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            recompute_current_layout(state);
         }
         3 => {
             // Master
@@ -135,13 +135,13 @@ pub fn execute_radial_slice(
                     state.windows.insert(0, win);
                 }
                 update_focus(state, observer, Some(id));
-                recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                recompute_current_layout(state);
             }
         }
         4 => {
             // Monocle
             state.layout = "monocle".to_string();
-            recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            recompute_current_layout(state);
         }
         5 => {
             // Tag Next
@@ -159,7 +159,7 @@ pub fn execute_radial_slice(
                 current: new_mask,
             });
             update_focus(state, observer, None);
-            recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            recompute_current_layout(state);
         }
         6 => {
             // Tag Prev
@@ -177,7 +177,7 @@ pub fn execute_radial_slice(
                 current: new_mask,
             });
             update_focus(state, observer, None);
-            recompute_layout(state, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            recompute_current_layout(state);
         }
         7 => {
             // Spotlight

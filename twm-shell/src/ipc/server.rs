@@ -6,7 +6,9 @@
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::ipc::protocol::{method, ErrorResponse, Request, Response};
-use crate::wm::{is_window_visible, recompute_layout, tag_to_mask, update_focus, LayoutKind};
+use crate::wm::{
+    is_window_visible, recompute_current_layout, tag_to_mask, update_focus, LayoutKind,
+};
 use crate::ShellState;
 use anyhow::{Context, Result};
 use log::{debug, error, info, warn};
@@ -304,6 +306,9 @@ fn handle_connection(
         }
 
         let response = dispatch_request(request, &state, &observer);
+        if let Ok(s) = state.lock() {
+            s.wake_compositor();
+        }
         match response {
             Ok(resp) => {
                 if write_response(&mut writer, &resp).is_err() {
@@ -787,18 +792,61 @@ fn dispatch_request(
                 .params
                 .get("output")
                 .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/twm-screenshot.png");
+                .unwrap_or("/tmp/twm-screenshot.png")
+                .to_string();
+            let pending_req = {
+                let mut s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                if s.output != "HEADLESS-1" {
+                    let pending = Arc::new(Mutex::new(crate::PendingScreenshot {
+                        path: std::path::PathBuf::from(&output_path),
+                        result: None,
+                    }));
+                    s.pending_screenshot = Some(Arc::clone(&pending));
+                    s.wake_compositor();
+                    Some(pending)
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = pending_req {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(guard) = pending.lock() {
+                        if let Some(res) = guard.result.clone() {
+                            return match res {
+                                Ok((width, height)) => Ok(Response::ok(
+                                    id,
+                                    json!({
+                                        "success": true,
+                                        "output": output_path,
+                                        "width": width,
+                                        "height": height,
+                                    }),
+                                )),
+                                Err(e) => Err(ErrorResponse::err(
+                                    id,
+                                    -32603,
+                                    format!("Screenshot capture failed: {e}"),
+                                )),
+                            };
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
             let s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
-            match crate::ui::render::capture_screenshot(&s, std::path::Path::new(output_path)) {
+            match crate::ui::render::capture_screenshot(&s, std::path::Path::new(&output_path)) {
                 Ok(()) => Ok(Response::ok(
                     id,
                     json!({
                         "success": true,
                         "output": output_path,
-                        "width": 1920,
-                        "height": 1080,
+                        "width": s.output_size[0],
+                        "height": s.output_size[1],
                     }),
                 )),
                 Err(e) => Err(ErrorResponse::err(
@@ -1324,7 +1372,7 @@ fn handle_dispatch(
                 if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
                     w.floating = !w.floating;
                 }
-                recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                recompute_current_layout(&mut s);
                 Ok(json!({"success": true, "id": id}))
             } else {
                 Ok(json!({"success": false, "reason": "No window found"}))
@@ -1348,7 +1396,7 @@ fn handle_dispatch(
                 if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
                     w.fullscreen = !w.fullscreen;
                 }
-                recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                recompute_current_layout(&mut s);
                 Ok(json!({"success": true, "id": id}))
             } else {
                 Ok(json!({"success": false, "reason": "No window found"}))
@@ -1374,7 +1422,7 @@ fn handle_dispatch(
                     s.windows.insert(0, win);
                 }
                 update_focus(&mut s, observer, Some(id));
-                recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                recompute_current_layout(&mut s);
                 Ok(json!({"success": true, "master_id": id}))
             } else {
                 Ok(json!({"success": false, "reason": "No window found"}))
@@ -1388,7 +1436,7 @@ fn handle_dispatch(
                 .unwrap_or("tile");
             let kind: LayoutKind = layout_str.parse()?;
             s.layout = kind.name().to_string();
-            recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            recompute_current_layout(&mut s);
             Ok(json!({"success": true, "layout": s.layout}))
         }
 
@@ -1405,7 +1453,7 @@ fn handle_dispatch(
                         current: new_mask,
                     });
                     update_focus(&mut s, observer, None);
-                    recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                    recompute_current_layout(&mut s);
                     Ok(
                         json!({"success": true, "active_tags": s.active_tags, "active_tag": tag_num}),
                     )
@@ -1422,7 +1470,7 @@ fn handle_dispatch(
                             current: s.active_tags,
                         });
                         update_focus(&mut s, observer, None);
-                        recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                        recompute_current_layout(&mut s);
                     }
                     Ok(json!({"success": true, "active_tags": s.active_tags}))
                 }
@@ -1449,7 +1497,7 @@ fn handle_dispatch(
                         if s.focused_id == id && !is_window_visible(new_tag_mask, s.active_tags) {
                             update_focus(&mut s, observer, None);
                         }
-                        recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                        recompute_current_layout(&mut s);
                         Ok(json!({"success": true, "id": id, "tag": tag_num}))
                     } else {
                         Ok(json!({"success": false, "reason": "No window found"}))

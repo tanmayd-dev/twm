@@ -18,6 +18,7 @@ nix = { workspace = true }
 libc = "0.2"
 smithay = { workspace = true }
 input = "0.9"
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

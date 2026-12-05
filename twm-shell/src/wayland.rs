@@ -14,8 +14,9 @@ use anyhow::{anyhow, Result};
 use log::{debug, error, info};
 use smithay::{
     backend::{
+        allocator::dmabuf::Dmabuf,
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, Event, InputBackend, InputEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
             KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
         },
         libinput::LibinputInputBackend,
@@ -23,58 +24,110 @@ use smithay::{
             element::{surface::render_elements_from_surface_tree, Kind},
             gles::GlesRenderer,
             utils::{draw_render_elements, on_commit_buffer_handler},
-            Color32F, Frame, Renderer,
+            Color32F, Frame, ImportDma, Renderer,
         },
         winit::{self, WinitEvent},
     },
-    delegate_compositor, delegate_output, delegate_seat, delegate_shm, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_dmabuf,
+    delegate_idle_inhibit, delegate_idle_notify, delegate_layer_shell, delegate_output,
+    delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer,
+    delegate_seat, delegate_session_lock, delegate_shm, delegate_xdg_decoration,
+    delegate_xdg_shell, delegate_xwayland_shell,
+    desktop::{
+        find_popup_root_surface, layer_map_for_output, utils::under_from_surface_tree,
+        LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
+        WindowSurfaceType,
+    },
     input::{
         keyboard::{keysyms, FilterResult},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorImageStatus, GrabStartData as PointerGrabStartData,
+            MotionEvent, PointerHandle, RelativeMotionEvent,
+        },
         Seat, SeatHandler, SeatState,
     },
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
-        calloop::EventLoop,
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        calloop::{
+            generic::Generic, ping, EventLoop, Interest, Mode as CalloopMode, PostAction,
+        },
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel::{self, ResizeEdge},
+        },
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
-            protocol::{wl_buffer, wl_seat, wl_surface::WlSurface},
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
             Client, Display, ListeningSocket, Resource,
         },
     },
-    utils::{Logical, Physical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER},
+    utils::{
+        IsAlive, Logical, Physical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER,
+    },
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            self, with_surface_tree_downward, CompositorClientState, CompositorHandler,
+            self, get_role, with_surface_tree_downward, CompositorClientState, CompositorHandler,
             CompositorState, SurfaceAttributes, TraversalAction,
         },
-        output::OutputHandler,
+        cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState},
+        idle_notify::{IdleNotifierHandler, IdleNotifierState},
+        output::{OutputHandler, OutputManagerState},
+        pointer_constraints::{
+            with_pointer_constraint, PointerConstraintsHandler, PointerConstraintsState,
+        },
+        relative_pointer::RelativePointerManagerState,
         selection::{
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
             },
+            primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
+            wlr_data_control::{DataControlHandler, DataControlState},
             SelectionHandler,
         },
-        shell::xdg::{
-            PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
-            XdgShellState, XdgToplevelSurfaceData,
+        session_lock::{
+            LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
+        },
+        shell::{
+            wlr_layer::{
+                KeyboardInteractivity, Layer as WlrLayer, LayerSurface as WlrLayerSurface,
+                WlrLayerShellHandler, WlrLayerShellState, LAYER_SURFACE_ROLE,
+            },
+            xdg::{
+                decoration::{XdgDecorationHandler, XdgDecorationState},
+                PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler,
+                XdgShellState, XdgToplevelSurfaceData,
+            },
         },
         shm::{ShmHandler, ShmState},
+        tablet_manager::TabletSeatHandler,
+        xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
+    },
+    xwayland::{
+        xwm::{ResizeEdge as X11ResizeEdge, XwmId},
+        X11Surface, X11Wm, XWayland, XWaylandClientData, XWaylandEvent, XwmHandler,
     },
 };
-use std::time::Instant;
+use std::os::fd::AsFd;
+use std::time::{Duration, Instant};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::{ShellState, WindowEntry};
 
+pub mod cursor;
 pub mod drm;
+pub mod grabs;
+pub mod screencopy;
 
 // ---------------------------------------------------------------------------
 // Client State
@@ -122,18 +175,53 @@ impl ClientData for ClientState {
 pub struct WaylandState {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
+    pub layer_shell_state: WlrLayerShellState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub output_manager_state: OutputManagerState,
     pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub data_control_state: DataControlState,
+    pub cursor_shape_state: CursorShapeManagerState,
+    pub idle_notifier_state: IdleNotifierState<Self>,
+    pub idle_inhibit_state: IdleInhibitManagerState,
+    pub idle_inhibitors: HashSet<WlSurface>,
+    pub session_lock_state: SessionLockManagerState,
+    pub session_locked: bool,
+    pub pending_lock: Option<SessionLocker>,
+    pub lock_surfaces: HashMap<String, LockSurface>,
+    pub pointer_constraints_state: PointerConstraintsState,
+    pub relative_pointer_state: RelativePointerManagerState,
+    pub screencopy_state: screencopy::ScreencopyManagerState,
+    pub pending_screencopies: Vec<screencopy::PendingScreencopy>,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub x11_wm: Option<X11Wm>,
+    pub x11_surfaces: HashMap<u32, X11Surface>,
+    pub x11_override_redirect: Vec<X11Surface>,
     pub seat_state: SeatState<Self>,
     pub seat: Seat<Self>,
     pub output: Output,
+    pub outputs: Vec<Output>,
+    pub display_handle: smithay::reexports::wayland_server::DisplayHandle,
     pub shell_state: Arc<Mutex<ShellState>>,
     pub observer: Arc<ObserverHub>,
     pub window_counter: u32,
     pub window_map: HashMap<WlSurface, u32>,
     pub known_toplevels: HashMap<WlSurface, ToplevelSurface>,
-    pub popup_locations: Vec<(PopupSurface, Rectangle<i32, Logical>)>,
+    pub popup_manager: PopupManager,
+    pub cursor_status: CursorImageStatus,
+    pub(crate) cursor_cache: cursor::CursorCache,
+    pub last_seat_focused_id: u32,
+    pub last_spotlight_visible: bool,
+    pub intercepted_keycodes: HashSet<u32>,
+    pub needs_render: bool,
     physical: Option<drm::PhysicalBackend>,
+    nested: Option<(
+        winit::WinitGraphicsBackend<GlesRenderer>,
+        winit::WinitEventLoop,
+    )>,
     pointer_location: Point<f64, Logical>,
 }
 
@@ -187,78 +275,285 @@ impl WaylandState {
                 }
             }
             InputEvent::Keyboard { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
                 process_keyboard_key(self, event.key_code(), event.state(), event.time() as u32);
             }
             InputEvent::PointerMotion { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
                 let delta = event.delta();
                 self.pointer_location.x += delta.x;
                 self.pointer_location.y += delta.y;
                 self.route_pointer(event.time() as u32);
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.relative_motion(
+                        self,
+                        surface_under_pointer(self, self.pointer_location)
+                            .map(|(surf, origin, _)| (surf, origin)),
+                        &RelativeMotionEvent {
+                            delta,
+                            delta_unaccel: event.delta_unaccel(),
+                            utime: event.time(),
+                        },
+                    );
+                }
             }
             InputEvent::PointerMotionAbsolute { event } => {
-                let mode = self.output.current_mode();
-                let size: Size<i32, Logical> = mode
-                    .map(|mode| (mode.size.w, mode.size.h).into())
-                    .unwrap_or_default();
+                self.idle_notifier_state.notify_activity(&self.seat);
+                let size = self.total_output_bounds();
                 self.pointer_location = event.position_transformed(size);
                 self.route_pointer(event.time() as u32);
             }
             InputEvent::PointerButton { event } => {
-                if event.state() == smithay::backend::input::ButtonState::Pressed {
-                    // Tap-to-click may generate a button event without a new
-                    // motion event. Refresh the Wayland pointer focus first so
-                    // the click reaches the surface under the current cursor.
-                    self.route_pointer(event.time() as u32);
-                    let target = surface_under_pointer(self, self.pointer_location)
-                        .and_then(|(surface, _)| self.window_map.get(&surface).copied());
-                    let handled =
-                        self.handle_ui_click(self.pointer_location.x, self.pointer_location.y);
-                    info!(
-                        "Pointer press at ({:.1}, {:.1}) target_window={target:?} ui_handled={handled}",
-                        self.pointer_location.x, self.pointer_location.y
-                    );
-                    if handled {
-                        return;
-                    }
-                }
-                if let Some(pointer) = self.seat.get_pointer() {
-                    pointer.button(
-                        self,
-                        &ButtonEvent {
-                            serial: SERIAL_COUNTER.next_serial(),
-                            time: event.time() as u32,
-                            button: event.button_code(),
-                            state: event.state(),
-                        },
-                    );
-                    pointer.frame(self);
-                }
+                self.idle_notifier_state.notify_activity(&self.seat);
+                self.handle_pointer_button(
+                    event.button_code(),
+                    event.state(),
+                    event.time() as u32,
+                );
             }
             InputEvent::PointerAxis { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
                 forward_pointer_axis::<LibinputInputBackend>(self, event);
             }
             _ => {}
         }
     }
 
-    fn route_pointer(&mut self, time: u32) {
-        let size: Size<i32, Logical> = self
-            .output
+    fn handle_pointer_button(&mut self, button_code: u32, button_state: ButtonState, time: u32) {
+        if button_state == ButtonState::Pressed {
+            // Tap-to-click may generate a button event without a new motion event.
+            // Refresh pointer focus first so clicks target the surface under the cursor.
+            self.route_pointer(time);
+            let super_held = self
+                .seat
+                .get_keyboard()
+                .map(|kbd| kbd.modifier_state().logo)
+                .unwrap_or(false);
+            if super_held
+                && (button_code == 0x110 || button_code == 0x111)
+                && self.start_pointer_wm_grab(button_code, time)
+            {
+                return;
+            }
+            let target = surface_under_pointer(self, self.pointer_location).and_then(|(_, _, id)| id);
+            let handled = self.handle_ui_click(self.pointer_location.x, self.pointer_location.y);
+            info!(
+                "Pointer press at ({:.1}, {:.1}) target_window={target:?} ui_handled={handled}",
+                self.pointer_location.x, self.pointer_location.y
+            );
+            if handled {
+                self.sync_seat_focus();
+                return;
+            }
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.button(
+                self,
+                &ButtonEvent {
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                    button: button_code,
+                    state: button_state,
+                },
+            );
+            pointer.frame(self);
+        }
+    }
+
+    fn start_pointer_wm_grab(&mut self, button_code: u32, _time: u32) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return false;
+        };
+        let target_window = self.shell_state.lock().ok().and_then(|shell| {
+            ordered_visible_windows(&shell)
+                .into_iter()
+                .find(|w| point_in_rect(self.pointer_location, w.geometry))
+        });
+        let Some(window) = target_window else {
+            return false;
+        };
+        if let Ok(mut shell) = self.shell_state.lock() {
+            crate::wm::update_focus(&mut shell, &self.observer, Some(window.id));
+        }
+        self.sync_seat_focus();
+        let serial = SERIAL_COUNTER.next_serial();
+        let start_data = PointerGrabStartData {
+            focus: None,
+            button: button_code,
+            location: self.pointer_location,
+        };
+        if button_code == 0x110 {
+            let grab = grabs::MoveSurfaceGrab {
+                start_data,
+                window_id: window.id,
+                initial_window_loc: (window.geometry[0], window.geometry[1]).into(),
+            };
+            pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+            true
+        } else if button_code == 0x111 {
+            let [x, y, w, h] = window.geometry;
+            let right = self.pointer_location.x >= (x + w / 2) as f64;
+            let bottom = self.pointer_location.y >= (y + h / 2) as f64;
+            let edges = match (right, bottom) {
+                (true, true) => ResizeEdge::BottomRight,
+                (false, true) => ResizeEdge::BottomLeft,
+                (true, false) => ResizeEdge::TopRight,
+                (false, false) => ResizeEdge::TopLeft,
+            };
+            let grab = grabs::ResizeSurfaceGrab {
+                start_data,
+                window_id: window.id,
+                edges,
+                initial_geometry: window.geometry,
+            };
+            pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn window_wl_surface(&self, id: u32) -> Option<WlSurface> {
+        self.window_map
+            .iter()
+            .find(|(_, &wid)| wid == id)
+            .map(|(surf, _)| surf.clone())
+            .or_else(|| self.x11_surfaces.get(&id).and_then(|x11| x11.wl_surface()))
+    }
+
+    fn sync_seat_focus(&mut self) {
+        if self.session_locked {
+            let lock_surface = self
+                .lock_surfaces
+                .get(self.output.name().as_str())
+                .map(|s| s.wl_surface().clone());
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                if !keyboard.is_grabbed() {
+                    keyboard.set_focus(self, lock_surface, SERIAL_COUNTER.next_serial());
+                }
+            }
+            self.needs_render = true;
+            return;
+        }
+
+        // Check exclusive-keyboard layer surfaces (e.g. fuzzel, wofi, bemenu, lock overlays).
+        let layer_focus = {
+            let map = layer_map_for_output(&self.output);
+            [WlrLayer::Overlay, WlrLayer::Top]
+                .into_iter()
+                .find_map(|layer| {
+                    map.layers_on(layer).rev().find_map(|ls| {
+                        (ls.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive)
+                            .then(|| ls.wl_surface().clone())
+                    })
+                })
+        };
+
+        let (focused_id, spotlight_visible) = self
+            .shell_state
+            .lock()
+            .ok()
+            .map(|shell| (shell.focused_id, shell.spotlight.visible))
+            .unwrap_or((0, false));
+
+        if let Some(layer_surface) = layer_focus {
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                if !keyboard.is_grabbed() {
+                    keyboard.set_focus(self, Some(layer_surface), SERIAL_COUNTER.next_serial());
+                }
+            }
+            self.last_seat_focused_id = 0;
+            self.needs_render = true;
+            return;
+        }
+
+        if focused_id == self.last_seat_focused_id
+            && spotlight_visible == self.last_spotlight_visible
+        {
+            return;
+        }
+        self.last_seat_focused_id = focused_id;
+        self.last_spotlight_visible = spotlight_visible;
+
+        let target_surface = if spotlight_visible || focused_id == 0 {
+            None
+        } else {
+            self.window_wl_surface(focused_id)
+        };
+        self.needs_render = true;
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            if !keyboard.is_grabbed() {
+                keyboard.set_focus(self, target_surface, SERIAL_COUNTER.next_serial());
+            }
+        }
+        self.reconfigure_windows();
+    }
+
+    fn total_output_bounds(&self) -> Size<i32, Logical> {
+        let mut max_w = 1i32;
+        let mut max_h = 1i32;
+        for out in &self.outputs {
+            let loc = out.current_location();
+            let sz = out
+                .current_mode()
+                .map(|m| m.size)
+                .unwrap_or((1920, 1080).into());
+            max_w = max_w.max(loc.x + sz.w);
+            max_h = max_h.max(loc.y + sz.h);
+        }
+        (max_w, max_h).into()
+    }
+
+    fn output_rect(out: &Output) -> [i32; 4] {
+        let loc = out.current_location();
+        let sz = out
             .current_mode()
-            .map(|mode| (mode.size.w, mode.size.h).into())
+            .map(|m| m.size)
             .unwrap_or((1920, 1080).into());
-        self.pointer_location.x = self
-            .pointer_location
-            .x
-            .clamp(0.0, size.w.saturating_sub(1) as f64);
-        self.pointer_location.y = self
-            .pointer_location
-            .y
-            .clamp(0.0, size.h.saturating_sub(1) as f64);
-        let focused = surface_under_pointer(self, self.pointer_location);
-        let target_id = focused
-            .as_ref()
-            .and_then(|(surface, _)| self.window_map.get(surface).copied());
+        [loc.x, loc.y, sz.w.max(1), sz.h.max(1)]
+    }
+
+    fn output_at_point(&self, pt: Point<f64, Logical>) -> &Output {
+        self.outputs
+            .iter()
+            .find(|out| point_in_rect(pt, Self::output_rect(out)))
+            .unwrap_or(&self.output)
+    }
+
+    fn clamp_pointer(&mut self) {
+        if self
+            .outputs
+            .iter()
+            .any(|out| point_in_rect(self.pointer_location, Self::output_rect(out)))
+        {
+            return;
+        }
+        let mut best: Option<(f64, Point<f64, Logical>)> = None;
+        for out in &self.outputs {
+            let [ox, oy, ow, oh] = Self::output_rect(out);
+            let cx = self.pointer_location.x.clamp(ox as f64, (ox + ow - 1) as f64);
+            let cy = self.pointer_location.y.clamp(oy as f64, (oy + oh - 1) as f64);
+            let dx = self.pointer_location.x - cx;
+            let dy = self.pointer_location.y - cy;
+            let dist = dx * dx + dy * dy;
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, (cx, cy).into()));
+            }
+        }
+        if let Some((_, clamped)) = best {
+            self.pointer_location = clamped;
+        }
+    }
+
+    fn route_pointer(&mut self, time: u32) {
+        let prev_pointer = self.pointer_location;
+        self.clamp_pointer();
+        if self.pointer_location != prev_pointer || time != 0 {
+            self.needs_render = true;
+        }
+        let hit = surface_under_pointer(self, self.pointer_location);
+        let target_id = hit.as_ref().and_then(|(_, _, id)| *id);
+        let focused = hit.map(|(surface, local, _)| (surface, local));
         let old_focus = self
             .shell_state
             .lock()
@@ -270,7 +565,7 @@ impl WaylandState {
                 if let Ok(mut shell) = self.shell_state.lock() {
                     crate::wm::update_focus(&mut shell, &self.observer, Some(id));
                 }
-                self.reconfigure_windows();
+                self.sync_seat_focus();
             }
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -288,7 +583,15 @@ impl WaylandState {
             pointer.frame(self);
         }
         if let (Some((surface, _)), Some(keyboard)) = (focused, self.seat.get_keyboard()) {
-            keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+            if !keyboard.is_grabbed()
+                && !self
+                    .shell_state
+                    .lock()
+                    .ok()
+                    .is_some_and(|s| s.spotlight.visible)
+            {
+                keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
+            }
         }
     }
 
@@ -319,11 +622,7 @@ impl WaylandState {
                                 current: next,
                             });
                             crate::wm::update_focus(&mut shell, &self.observer, None);
-                            crate::wm::recompute_layout(
-                                &mut shell,
-                                [0, 0, output_width, output_height],
-                                crate::config::BAR_HEIGHT,
-                            );
+                            crate::wm::recompute_current_layout(&mut shell);
                         }
                         handled = true;
                     }
@@ -332,7 +631,7 @@ impl WaylandState {
                         &mut shell,
                         &self.observer,
                         "space",
-                        crate::input::KeyModifiers::LOGO,
+                        crate::input::KeyModifiers::LOGO_CTRL,
                     );
                     handled = true;
                 } else {
@@ -385,54 +684,51 @@ impl WaylandState {
         handled
     }
 
-    fn popup_rect(
-        &self,
-        parent: Option<&WlSurface>,
-        geometry: Rectangle<i32, Logical>,
-    ) -> Rectangle<i32, Logical> {
-        let parent_geometry_offset = parent
-            .map(|parent| {
-                compositor::with_states(parent, |states| {
-                    states
-                        .cached_state
-                        .get::<SurfaceCachedState>()
-                        .current()
-                        .geometry
-                        .map(|geometry| geometry.loc)
-                        .unwrap_or_default()
-                })
+    fn sync_shell_outputs(&mut self) {
+        let infos: Vec<crate::OutputLayoutInfo> = self
+            .outputs
+            .iter()
+            .map(|out| {
+                let rect = Self::output_rect(out);
+                let zone = {
+                    let mut map = layer_map_for_output(out);
+                    map.arrange();
+                    map.non_exclusive_zone()
+                };
+                let work_area = Some([
+                    rect[0] + zone.loc.x,
+                    rect[1] + zone.loc.y,
+                    zone.size.w.max(1),
+                    zone.size.h.max(1),
+                ]);
+                crate::OutputLayoutInfo {
+                    name: out.name().to_string(),
+                    rect,
+                    work_area,
+                }
             })
-            .unwrap_or_default();
-        let parent_location = parent
-            .and_then(|parent| {
-                self.popup_locations
-                    .iter()
-                    .find(|(popup, _)| popup.wl_surface() == parent)
-                    .map(|(_, rect)| rect.loc)
-            })
-            .or_else(|| {
-                parent.and_then(|parent| {
-                    self.window_map.get(parent).and_then(|id| {
-                        self.shell_state.lock().ok().and_then(|shell| {
-                            shell
-                                .windows
-                                .iter()
-                                .find(|window| window.id == *id)
-                                .map(|window| Point::from((window.geometry[0], window.geometry[1])))
-                        })
-                    })
-                })
-            })
-            .unwrap_or_default();
+            .collect();
 
-        Rectangle::new(
-            (
-                parent_location.x + parent_geometry_offset.x + geometry.loc.x,
-                parent_location.y + parent_geometry_offset.y + geometry.loc.y,
-            )
-                .into(),
-            geometry.size,
-        )
+        if let Ok(mut shell) = self.shell_state.lock() {
+            shell.outputs = infos.clone();
+            if let Some(active) = infos
+                .iter()
+                .find(|info| info.name == shell.output)
+                .or_else(|| infos.first())
+            {
+                shell.output = active.name.clone();
+                shell.output_size = [active.rect[2], active.rect[3]];
+            }
+            shell.work_area = infos.first().and_then(|info| info.work_area);
+            crate::wm::recompute_current_layout(&mut shell);
+        }
+        self.clamp_pointer();
+        self.reconfigure_windows();
+        self.needs_render = true;
+    }
+
+    fn update_layer_work_area(&mut self) {
+        self.sync_shell_outputs();
     }
 
     fn resize_output(&mut self, size: Size<i32, Physical>) {
@@ -447,6 +743,9 @@ impl WaylandState {
             Some((0, 0).into()),
         );
         self.output.set_preferred(mode);
+        if let Some(first) = self.outputs.first_mut() {
+            *first = self.output.clone();
+        }
         if let Ok(mut shell) = self.shell_state.lock() {
             shell.output_size = [size.w, size.h];
             shell.bar.geometry = [0, 0, size.w, crate::config::BAR_HEIGHT as i32];
@@ -467,13 +766,14 @@ impl WaylandState {
                 spotlight_width,
                 spotlight_height,
             ];
-            crate::wm::recompute_layout(
-                &mut shell,
-                [0, 0, size.w, size.h],
-                crate::config::BAR_HEIGHT,
-            );
         }
-        self.reconfigure_windows();
+        for lock in self.lock_surfaces.values() {
+            lock.with_pending_state(|s| {
+                s.size = Some((size.w as u32, size.h as u32).into());
+            });
+            lock.send_configure();
+        }
+        self.sync_shell_outputs();
     }
 
     fn register_toplevel_surface(&mut self, wl_surface: &WlSurface) {
@@ -504,13 +804,15 @@ impl WaylandState {
             focused: true,
             visible: true,
             floating_geometry: None,
+            output_name: String::new(),
         };
 
         if let Ok(mut s) = self.shell_state.lock() {
             entry.tag = if s.active_tags != 0 { s.active_tags } else { 1 };
+            entry.output_name = s.output.clone();
             s.windows.push(entry.clone());
             crate::wm::update_focus(&mut s, &self.observer, Some(id));
-            crate::wm::recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+            crate::wm::recompute_current_layout(&mut s);
             if let Some(w) = s.windows.iter().find(|w| w.id == id) {
                 entry.geometry = w.geometry;
             }
@@ -543,10 +845,7 @@ impl WaylandState {
             geometry: entry.geometry,
         });
 
-        self.reconfigure_windows();
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, Some(wl_surface.clone()), 0.into());
-        }
+        self.sync_seat_focus();
     }
 
     pub fn reconfigure_windows(&mut self) {
@@ -557,11 +856,12 @@ impl WaylandState {
         };
 
         for w in &windows_to_configure {
+            let is_focused = w.id == focused_id;
+            let is_fullscreen = w.fullscreen;
+            let client_rect = crate::wm::client_geometry(w.geometry, is_fullscreen);
             if let Some((surf, _)) = self.window_map.iter().find(|(_, &id)| id == w.id) {
                 if let Some(toplevel) = self.known_toplevels.get(surf) {
-                    let is_focused = w.id == focused_id;
-                    let is_fullscreen = w.fullscreen;
-                    let size = (w.geometry[2], w.geometry[3]);
+                    let size = (client_rect[2], client_rect[3]);
                     toplevel.with_pending_state(|state| {
                         state.size = Some(size.into());
                         if is_fullscreen {
@@ -577,6 +877,13 @@ impl WaylandState {
                     });
                     toplevel.send_configure();
                 }
+            } else if let Some(x11) = self.x11_surfaces.get(&w.id) {
+                let _ = x11.set_fullscreen(is_fullscreen);
+                let _ = x11.set_activated(is_focused);
+                let _ = x11.configure(Rectangle::new(
+                    (client_rect[0], client_rect[1]).into(),
+                    (client_rect[2], client_rect[3]).into(),
+                ));
             }
         }
     }
@@ -653,7 +960,7 @@ impl WaylandState {
                 if s.focused_id == id {
                     crate::wm::update_focus(&mut s, &self.observer, None);
                 }
-                crate::wm::recompute_layout(&mut s, [0, 0, 1920, 1080], crate::config::BAR_HEIGHT);
+                crate::wm::recompute_current_layout(&mut s);
             }
             if unmapped_game {
                 let remaining_games = if let Ok(s) = self.shell_state.lock() {
@@ -672,7 +979,7 @@ impl WaylandState {
                 }
             }
             self.observer.broadcast(TwmEvent::WindowUnmapped { id });
-            self.reconfigure_windows();
+            self.sync_seat_focus();
         }
     }
 }
@@ -687,11 +994,42 @@ impl CompositorHandler for WaylandState {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().unwrap().compositor_state
+        if let Some(cs) = client.get_data::<ClientState>() {
+            &cs.compositor_state
+        } else if let Some(xwayland_cs) = client.get_data::<XWaylandClientData>() {
+            &xwayland_cs.compositor_state
+        } else {
+            unreachable!("unknown client data type")
+        }
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        self.popup_manager.commit(surface);
+        self.needs_render = true;
+
+        if get_role(surface) == Some(LAYER_SURFACE_ROLE) {
+            let layer_surface = {
+                let map = layer_map_for_output(&self.output);
+                map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .cloned()
+            };
+            if let Some(layer) = layer_surface {
+                let initial_configure_sent = compositor::with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<smithay::wayland::shell::wlr_layer::LayerSurfaceData>()
+                        .and_then(|d| d.lock().ok())
+                        .is_some_and(|attrs| attrs.initial_configure_sent)
+                });
+                if !initial_configure_sent {
+                    layer.layer_surface().send_configure();
+                }
+            }
+            self.update_layer_work_area();
+            self.sync_seat_focus();
+            return;
+        }
 
         // S2 Fix: track mapped state on surface commits.
         // A toplevel is mapped when a buffer is attached, and unmapped on null buffer commit.
@@ -719,6 +1057,27 @@ impl BufferHandler for WaylandState {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
 }
 
+impl DmabufHandler for WaylandState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let imported = if let Some(physical) = self.physical.as_mut() {
+            physical.renderer.import_dmabuf(&dmabuf, None).is_ok()
+        } else if let Some((backend, _)) = self.nested.as_mut() {
+            backend.renderer().import_dmabuf(&dmabuf, None).is_ok()
+        } else {
+            false
+        };
+        if imported {
+            let _ = notifier.successful::<WaylandState>();
+        } else {
+            notifier.failed();
+        }
+    }
+}
+
 impl XdgShellHandler for WaylandState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -741,16 +1100,54 @@ impl XdgShellHandler for WaylandState {
         if let Err(error) = surface.send_configure() {
             debug!("Could not configure popup: {error}");
         }
-        let rect = self.popup_rect(surface.get_parent_surface().as_ref(), geometry);
-        self.popup_locations.push((surface, rect));
+        if let Err(error) = self.popup_manager.track_popup(PopupKind::Xdg(surface)) {
+            debug!("Could not track popup: {error}");
+        }
     }
 
-    fn popup_destroyed(&mut self, surface: PopupSurface) {
-        self.popup_locations
-            .retain(|(popup, _)| popup.wl_surface() != surface.wl_surface());
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.popup_manager.cleanup();
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            return;
+        };
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        let Ok(mut grab) = self
+            .popup_manager
+            .grab_popup(root, kind, &seat, serial)
+        else {
+            return;
+        };
+        if let Some(keyboard) = seat.get_keyboard() {
+            if keyboard.is_grabbed()
+                && !(keyboard.has_grab(serial)
+                    || grab
+                        .previous_serial()
+                        .is_some_and(|prev| keyboard.has_grab(prev)))
+            {
+                grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+                return;
+            }
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+        }
+        if let Some(pointer) = seat.get_pointer() {
+            if pointer.is_grabbed()
+                && !(pointer.has_grab(serial)
+                    || grab
+                        .previous_serial()
+                        .is_some_and(|prev| pointer.has_grab(prev)))
+            {
+                grab.ungrab(smithay::desktop::PopupUngrabStrategy::All);
+                return;
+            }
+            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, smithay::input::pointer::Focus::Keep);
+        }
+    }
 
     fn reposition_request(
         &mut self,
@@ -761,21 +1158,205 @@ impl XdgShellHandler for WaylandState {
         let geometry = positioner.get_geometry();
         surface.with_pending_state(|state| state.geometry = geometry);
         surface.send_repositioned(token);
-        let rect = self.popup_rect(surface.get_parent_surface().as_ref(), geometry);
-        if let Some((_, current)) = self
-            .popup_locations
-            .iter_mut()
-            .find(|(popup, _)| popup.wl_surface() == surface.wl_surface())
-        {
-            *current = rect;
-        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.known_toplevels.remove(surface.wl_surface());
         self.unregister_toplevel(surface.wl_surface());
-        self.popup_locations
-            .retain(|(popup, _)| popup.get_parent_surface().as_ref() != Some(surface.wl_surface()));
+        self.popup_manager.cleanup();
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            return;
+        };
+        let Some(pointer) = seat.get_pointer() else {
+            return;
+        };
+        if !pointer.has_grab(serial) {
+            // Allow interactive move for the window owning `surface`.
+            let Some(&window_id) = self.window_map.get(surface.wl_surface()) else {
+                return;
+            };
+            let initial_loc = self
+                .shell_state
+                .lock()
+                .ok()
+                .and_then(|shell| {
+                    shell
+                        .windows
+                        .iter()
+                        .find(|w| w.id == window_id)
+                        .map(|w| (w.geometry[0], w.geometry[1]).into())
+                })
+                .unwrap_or_default();
+            let grab = grabs::MoveSurfaceGrab {
+                start_data: PointerGrabStartData {
+                    focus: None,
+                    button: 0x110,
+                    location: self.pointer_location,
+                },
+                window_id,
+                initial_window_loc: initial_loc,
+            };
+            pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: wl_seat::WlSeat,
+        serial: Serial,
+        edges: ResizeEdge,
+    ) {
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            return;
+        };
+        let Some(pointer) = seat.get_pointer() else {
+            return;
+        };
+        let Some(&window_id) = self.window_map.get(surface.wl_surface()) else {
+            return;
+        };
+        let initial_geometry = self
+            .shell_state
+            .lock()
+            .ok()
+            .and_then(|shell| {
+                shell
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window_id)
+                    .map(|w| w.geometry)
+            })
+            .unwrap_or([0, 24, 800, 600]);
+        let grab = grabs::ResizeSurfaceGrab {
+            start_data: PointerGrabStartData {
+                focus: None,
+                button: 0x111,
+                location: self.pointer_location,
+            },
+            window_id,
+            edges,
+            initial_geometry,
+        };
+        pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        if let Some(&id) = self.window_map.get(surface.wl_surface()) {
+            if let Ok(mut shell) = self.shell_state.lock() {
+                if let Some(w) = shell.windows.iter_mut().find(|w| w.id == id) {
+                    w.fullscreen = true;
+                }
+                crate::wm::recompute_current_layout(&mut shell);
+            }
+            self.reconfigure_windows();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(&id) = self.window_map.get(surface.wl_surface()) {
+            if let Ok(mut shell) = self.shell_state.lock() {
+                if let Some(w) = shell.windows.iter_mut().find(|w| w.id == id) {
+                    w.fullscreen = false;
+                }
+                crate::wm::recompute_current_layout(&mut shell);
+            }
+            self.reconfigure_windows();
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        surface.send_configure();
+    }
+
+    fn minimize_request(&mut self, _surface: ToplevelSurface) {}
+}
+
+impl XdgDecorationHandler for WaylandState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+}
+
+impl TabletSeatHandler for WaylandState {}
+
+impl WlrLayerShellHandler for WaylandState {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        output: Option<wl_output::WlOutput>,
+        _layer: WlrLayer,
+        namespace: String,
+    ) {
+        let target_output = output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .unwrap_or_else(|| self.output.clone());
+        let layer_surface = LayerSurface::new(surface.clone(), namespace);
+        {
+            let mut map = layer_map_for_output(&target_output);
+            if let Err(error) = map.map_layer(&layer_surface) {
+                debug!("Failed to map layer surface: {error:?}");
+            }
+        }
+        surface.send_configure();
+        self.update_layer_work_area();
+        self.sync_seat_focus();
+    }
+
+    fn new_popup(&mut self, parent: WlrLayerSurface, popup: PopupSurface) {
+        let geometry = popup.with_pending_state(|state| state.geometry);
+        let _ = parent;
+        if let Err(error) = popup.send_configure() {
+            debug!("Could not configure layer popup ({geometry:?}): {error}");
+        }
+        if let Err(error) = self.popup_manager.track_popup(PopupKind::Xdg(popup)) {
+            debug!("Could not track layer popup: {error}");
+        }
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        let outputs = self.outputs.clone();
+        for out in &outputs {
+            let existing = {
+                let map = layer_map_for_output(out);
+                map.layer_for_surface(surface.wl_surface(), WindowSurfaceType::TOPLEVEL)
+                    .cloned()
+            };
+            if let Some(layer) = existing {
+                layer_map_for_output(out).unmap_layer(&layer);
+            }
+        }
+        self.update_layer_work_area();
+        self.sync_seat_focus();
     }
 }
 
@@ -796,11 +1377,9 @@ impl SeatHandler for WaylandState {
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
 
-    fn cursor_image(
-        &mut self,
-        _seat: &Seat<Self>,
-        _image: smithay::input::pointer::CursorImageStatus,
-    ) {
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+        self.needs_render = true;
     }
 }
 
@@ -816,6 +1395,389 @@ impl DataDeviceHandler for WaylandState {
     }
 }
 
+impl PrimarySelectionHandler for WaylandState {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
+    }
+}
+
+impl DataControlHandler for WaylandState {
+    fn data_control_state(&self) -> &DataControlState {
+        &self.data_control_state
+    }
+}
+
+impl IdleNotifierHandler for WaylandState {
+    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+        &mut self.idle_notifier_state
+    }
+}
+
+impl IdleInhibitHandler for WaylandState {
+    fn inhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.insert(surface);
+        self.idle_notifier_state.set_is_inhibited(true);
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.remove(&surface);
+        self.idle_inhibitors.retain(|s| s.alive());
+        self.idle_notifier_state
+            .set_is_inhibited(!self.idle_inhibitors.is_empty());
+    }
+}
+
+impl SessionLockHandler for WaylandState {
+    fn lock_state(&mut self) -> &mut SessionLockManagerState {
+        &mut self.session_lock_state
+    }
+
+    fn lock(&mut self, confirmation: SessionLocker) {
+        self.session_locked = true;
+        self.pending_lock = Some(confirmation);
+        self.needs_render = true;
+        self.sync_seat_focus();
+    }
+
+    fn unlock(&mut self) {
+        self.session_locked = false;
+        self.pending_lock = None;
+        self.lock_surfaces.clear();
+        self.needs_render = true;
+        self.sync_seat_focus();
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, output: wl_output::WlOutput) {
+        let target_output = Output::from_resource(&output).unwrap_or_else(|| self.output.clone());
+        let size = target_output
+            .current_mode()
+            .map(|mode| (mode.size.w as u32, mode.size.h as u32))
+            .unwrap_or((1920, 1080));
+        surface.with_pending_state(|state| {
+            state.size = Some(size.into());
+        });
+        surface.send_configure();
+        self.lock_surfaces
+            .insert(target_output.name().to_string(), surface);
+        self.needs_render = true;
+        self.sync_seat_focus();
+    }
+}
+
+impl PointerConstraintsHandler for WaylandState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if let Some(current_focus) = pointer.current_focus() {
+            if &current_focus == surface {
+                with_pointer_constraint(surface, pointer, |constraint| {
+                    if let Some(constraint) = constraint {
+                        constraint.activate();
+                    }
+                });
+            }
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        _surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+    }
+}
+
+impl screencopy::ScreencopyHandler for WaylandState {
+    fn output_size(&self, output: Option<&Output>) -> Size<i32, Logical> {
+        output
+            .unwrap_or(&self.output)
+            .current_mode()
+            .map(|mode| (mode.size.w, mode.size.h).into())
+            .unwrap_or((1920, 1080).into())
+    }
+
+    fn queue_screencopy(&mut self, request: screencopy::PendingScreencopy) {
+        self.pending_screencopies.push(request);
+        self.needs_render = true;
+    }
+}
+
+impl XWaylandShellHandler for WaylandState {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell_state
+    }
+}
+
+impl XwmHandler for WaylandState {
+    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
+        self.x11_wm
+            .as_mut()
+            .expect("x11_wm requested before initialization")
+    }
+
+    fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+
+    fn new_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_override_redirect.push(window);
+        self.needs_render = true;
+    }
+
+    fn map_window_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if window.is_override_redirect() {
+            let _ = window.set_mapped(true);
+            return;
+        }
+        self.window_counter += 1;
+        let id = self.window_counter;
+        let title_str = window.title();
+        let app_id_str = window.class();
+        let geom = window.geometry();
+        let is_floating = window.is_popup() || window.is_transient_for().is_some();
+
+        let mut entry = WindowEntry {
+            id,
+            title: title_str.clone(),
+            app_id: app_id_str.clone(),
+            tag: 1,
+            geometry: [geom.loc.x, geom.loc.y, geom.size.w.max(1), geom.size.h.max(1)],
+            floating: is_floating,
+            fullscreen: window.is_fullscreen(),
+            focused: true,
+            visible: true,
+            floating_geometry: is_floating.then_some([
+                geom.loc.x,
+                geom.loc.y,
+                geom.size.w.max(100),
+                geom.size.h.max(80),
+            ]),
+            output_name: String::new(),
+        };
+
+        if let Ok(mut s) = self.shell_state.lock() {
+            entry.tag = if s.active_tags != 0 { s.active_tags } else { 1 };
+            entry.output_name = s.output.clone();
+            s.windows.push(entry.clone());
+            crate::wm::update_focus(&mut s, &self.observer, Some(id));
+            crate::wm::recompute_current_layout(&mut s);
+            if let Some(w) = s.windows.iter().find(|w| w.id == id) {
+                entry.geometry = w.geometry;
+            }
+        }
+
+        let client_rect = crate::wm::client_geometry(entry.geometry, entry.fullscreen);
+        let _ = window.configure(Rectangle::new(
+            (client_rect[0], client_rect[1]).into(),
+            (client_rect[2], client_rect[3]).into(),
+        ));
+        let _ = window.set_mapped(true);
+        self.x11_surfaces.insert(id, window);
+
+        self.observer.broadcast(TwmEvent::WindowMapped {
+            id,
+            title: entry.title,
+            app_id: entry.app_id,
+            tag: entry.tag,
+            geometry: entry.geometry,
+        });
+        self.sync_seat_focus();
+    }
+
+    fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        if !self
+            .x11_override_redirect
+            .iter()
+            .any(|w| w.window_id() == window.window_id())
+        {
+            self.x11_override_redirect.push(window);
+        }
+        self.needs_render = true;
+    }
+
+    fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        self.x11_override_redirect
+            .retain(|w| w.window_id() != window.window_id());
+        if let Some(id) = self
+            .x11_surfaces
+            .iter()
+            .find(|(_, w)| w.window_id() == window.window_id())
+            .map(|(&id, _)| id)
+        {
+            self.x11_surfaces.remove(&id);
+            if let Ok(mut s) = self.shell_state.lock() {
+                s.windows.retain(|w| w.id != id);
+                crate::wm::remove_focus(&mut s.focus_stack, id);
+                if s.focused_id == id {
+                    crate::wm::update_focus(&mut s, &self.observer, None);
+                }
+                crate::wm::recompute_current_layout(&mut s);
+            }
+            self.observer.broadcast(TwmEvent::WindowUnmapped { id });
+            self.sync_seat_focus();
+        }
+        self.needs_render = true;
+    }
+
+    fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.unmapped_window(xwm, window);
+    }
+
+    fn configure_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        _reorder: Option<smithay::xwayland::xwm::Reorder>,
+    ) {
+        let mut geom = window.geometry();
+        if window.is_override_redirect() {
+            if let Some(x) = x {
+                geom.loc.x = x;
+            }
+            if let Some(y) = y {
+                geom.loc.y = y;
+            }
+            if let Some(w) = w {
+                geom.size.w = w as i32;
+            }
+            if let Some(h) = h {
+                geom.size.h = h as i32;
+            }
+            let _ = window.configure(geom);
+            self.needs_render = true;
+            return;
+        }
+        if let Some(id) = self
+            .x11_surfaces
+            .iter()
+            .find(|(_, w)| w.window_id() == window.window_id())
+            .map(|(&id, _)| id)
+        {
+            if let Ok(shell) = self.shell_state.lock() {
+                if let Some(entry) = shell.windows.iter().find(|entry| entry.id == id) {
+                    let client_rect = crate::wm::client_geometry(entry.geometry, entry.fullscreen);
+                    let _ = window.configure(Rectangle::new(
+                        (client_rect[0], client_rect[1]).into(),
+                        (client_rect[2], client_rect[3]).into(),
+                    ));
+                    return;
+                }
+            }
+        }
+        let _ = window.configure(geom);
+    }
+
+    fn configure_notify(
+        &mut self,
+        _xwm: XwmId,
+        _window: X11Surface,
+        _geometry: Rectangle<i32, Logical>,
+        _above: Option<u32>,
+    ) {
+        self.needs_render = true;
+    }
+
+    fn resize_request(
+        &mut self,
+        _xwm: XwmId,
+        window: X11Surface,
+        button: u32,
+        resize_edge: X11ResizeEdge,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(window_id) = self
+            .x11_surfaces
+            .iter()
+            .find(|(_, w)| w.window_id() == window.window_id())
+            .map(|(&id, _)| id)
+        else {
+            return;
+        };
+        let initial_geometry = self
+            .shell_state
+            .lock()
+            .ok()
+            .and_then(|shell| {
+                shell
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window_id)
+                    .map(|w| w.geometry)
+            })
+            .unwrap_or([0, 24, 800, 600]);
+        let edges = match resize_edge {
+            X11ResizeEdge::Top => ResizeEdge::Top,
+            X11ResizeEdge::Bottom => ResizeEdge::Bottom,
+            X11ResizeEdge::Left => ResizeEdge::Left,
+            X11ResizeEdge::TopLeft => ResizeEdge::TopLeft,
+            X11ResizeEdge::BottomLeft => ResizeEdge::BottomLeft,
+            X11ResizeEdge::Right => ResizeEdge::Right,
+            X11ResizeEdge::TopRight => ResizeEdge::TopRight,
+            X11ResizeEdge::BottomRight => ResizeEdge::BottomRight,
+        };
+        let grab = grabs::ResizeSurfaceGrab {
+            start_data: PointerGrabStartData {
+                focus: None,
+                button,
+                location: self.pointer_location,
+            },
+            window_id,
+            edges,
+            initial_geometry,
+        };
+        pointer.set_grab(
+            self,
+            grab,
+            SERIAL_COUNTER.next_serial(),
+            smithay::input::pointer::Focus::Clear,
+        );
+    }
+
+    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, button: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(window_id) = self
+            .x11_surfaces
+            .iter()
+            .find(|(_, w)| w.window_id() == window.window_id())
+            .map(|(&id, _)| id)
+        else {
+            return;
+        };
+        let initial_loc = self
+            .shell_state
+            .lock()
+            .ok()
+            .and_then(|shell| {
+                shell
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window_id)
+                    .map(|w| (w.geometry[0], w.geometry[1]).into())
+            })
+            .unwrap_or_default();
+        let grab = grabs::MoveSurfaceGrab {
+            start_data: PointerGrabStartData {
+                focus: None,
+                button,
+                location: self.pointer_location,
+            },
+            window_id,
+            initial_window_loc: initial_loc,
+        };
+        pointer.set_grab(
+            self,
+            grab,
+            SERIAL_COUNTER.next_serial(),
+            smithay::input::pointer::Focus::Clear,
+        );
+    }
+}
+
 impl ClientDndGrabHandler for WaylandState {}
 
 impl ServerDndGrabHandler for WaylandState {
@@ -824,10 +1786,31 @@ impl ServerDndGrabHandler for WaylandState {
 
 delegate_compositor!(WaylandState);
 delegate_xdg_shell!(WaylandState);
+delegate_xdg_decoration!(WaylandState);
+delegate_layer_shell!(WaylandState);
 delegate_shm!(WaylandState);
+delegate_dmabuf!(WaylandState);
 delegate_seat!(WaylandState);
 delegate_output!(WaylandState);
+delegate_cursor_shape!(WaylandState);
+delegate_primary_selection!(WaylandState);
+delegate_data_control!(WaylandState);
+delegate_idle_notify!(WaylandState);
+delegate_idle_inhibit!(WaylandState);
+delegate_session_lock!(WaylandState);
+delegate_pointer_constraints!(WaylandState);
+delegate_relative_pointer!(WaylandState);
+delegate_xwayland_shell!(WaylandState);
 smithay::delegate_data_device!(WaylandState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1: ()
+] => screencopy::ScreencopyManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1: screencopy::ScreencopyFrameData
+] => screencopy::ScreencopyManagerState);
+smithay::reexports::wayland_server::delegate_global_dispatch!(WaylandState: [
+    wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1: ()
+] => screencopy::ScreencopyManagerState);
 
 // ---------------------------------------------------------------------------
 // Wayland Server Wrapper
@@ -841,12 +1824,9 @@ pub struct WaylandServer {
     // libseat alive until the DRM output's KMS cleanup has run.
     pub event_loop: EventLoop<'static, WaylandState>,
     pub socket_path: PathBuf,
-    nested: Option<(
-        winit::WinitGraphicsBackend<GlesRenderer>,
-        winit::WinitEventLoop,
-    )>,
     started_at: Instant,
-    status_refresh_at: Instant,
+    status_stop: Arc<AtomicBool>,
+    pub wakeup_ping: ping::Ping,
 }
 
 impl WaylandServer {
@@ -859,37 +1839,77 @@ impl WaylandServer {
         info!("Creating WaylandServer with socket target: '{socket_name_or_path}'");
 
         let nested = backend_mode == 2;
-        let physical = if backend_mode == 0 {
+        let mut physical = if backend_mode == 0 {
             Some(drm::PhysicalBackend::new()?)
+        } else {
+            None
+        };
+        let mut nested_backend = if nested {
+            Some(
+                winit::init::<GlesRenderer>()
+                    .map_err(|e| anyhow!("Failed to initialize nested graphics backend: {e}"))?,
+            )
         } else {
             None
         };
 
         let event_loop = EventLoop::try_new()
             .map_err(|e| anyhow!("Failed to create calloop event loop: {e}"))?;
-        let display =
+        let mut display =
             Display::new().map_err(|e| anyhow!("Failed to create wayland Display: {e}"))?;
         let dh = display.handle();
 
         // Initialize Smithay compositor globals
         let compositor_state = CompositorState::new::<WaylandState>(&dh);
         let xdg_shell_state = XdgShellState::new::<WaylandState>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<WaylandState>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<WaylandState>(&dh);
         let shm_state = ShmState::new::<WaylandState>(&dh, vec![]);
+        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_global = if let Some(physical) = physical.as_ref() {
+            let formats = physical.dmabuf_formats();
+            DmabufFeedbackBuilder::new(physical.drm_device_id(), formats.clone())
+                .build()
+                .ok()
+                .map(|feedback| {
+                    dmabuf_state.create_global_with_default_feedback::<WaylandState>(&dh, &feedback)
+                })
+                .or_else(|| Some(dmabuf_state.create_global::<WaylandState>(&dh, formats)))
+        } else if let Some((backend, _)) = nested_backend.as_mut() {
+            let formats = backend.renderer().dmabuf_formats();
+            Some(dmabuf_state.create_global::<WaylandState>(&dh, formats))
+        } else {
+            None
+        };
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<WaylandState>(&dh);
         let data_device_state = DataDeviceState::new::<WaylandState>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<WaylandState>(&dh);
+        let data_control_state =
+            DataControlState::new::<WaylandState, _>(&dh, Some(&primary_selection_state), |_| true);
+        let cursor_shape_state = CursorShapeManagerState::new::<WaylandState>(&dh);
+        let idle_notifier_state = IdleNotifierState::new(&dh, event_loop.handle());
+        let idle_inhibit_state = IdleInhibitManagerState::new::<WaylandState>(&dh);
+        let session_lock_state = SessionLockManagerState::new::<WaylandState, _>(&dh, |_| true);
+        let pointer_constraints_state = PointerConstraintsState::new::<WaylandState>(&dh);
+        let relative_pointer_state = RelativePointerManagerState::new::<WaylandState>(&dh);
+        let screencopy_state = screencopy::ScreencopyManagerState::new::<WaylandState>(&dh);
+        let xwayland_shell_state = XWaylandShellState::new::<WaylandState>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         seat.add_keyboard(Default::default(), 200, 25)
             .map_err(|e| anyhow!("Failed to initialize nested keyboard: {e}"))?;
         seat.add_pointer();
 
-        // Output global
+        // Output global(s)
         let output_name;
-        let output = if let Some(physical) = physical.as_ref() {
+        let (output, outputs) = if let Some(physical) = physical.as_mut() {
+            physical.register_output_globals(&dh);
             output_name = physical.output().name().to_string();
-            physical.output().clone()
+            let list: Vec<Output> = physical.outputs().iter().map(|o| o.output.clone()).collect();
+            (physical.output().clone(), list)
         } else {
             output_name = if nested { "twm-nested-1" } else { "HEADLESS-1" }.to_string();
-            Output::new(
+            let out = Output::new(
                 output_name.clone(),
                 PhysicalProperties {
                     size: Size::from((1920, 1080)),
@@ -897,11 +1917,9 @@ impl WaylandServer {
                     make: "twm".to_string(),
                     model: if nested { "Nested" } else { "Headless" }.to_string(),
                 },
-            )
-        };
-        let _output_global = output.create_global::<WaylandState>(&dh);
-        if physical.is_none() {
-            output.change_current_state(
+            );
+            let _output_global = out.create_global::<WaylandState>(&dh);
+            out.change_current_state(
                 Some(Mode {
                     size: Size::from((1920, 1080)),
                     refresh: 60000,
@@ -910,11 +1928,12 @@ impl WaylandServer {
                 Some(Scale::Integer(1)),
                 Some((0, 0).into()),
             );
-            output.set_preferred(Mode {
+            out.set_preferred(Mode {
                 size: Size::from((1920, 1080)),
                 refresh: 60000,
             });
-        }
+            (out.clone(), vec![out])
+        };
 
         // Bind Wayland listening socket
         let (listening_socket, socket_path) = if socket_name_or_path.contains('/') {
@@ -961,20 +1980,83 @@ impl WaylandServer {
         let mut wayland_state = WaylandState {
             compositor_state,
             xdg_shell_state,
+            xdg_decoration_state,
+            layer_shell_state,
             shm_state,
+            dmabuf_state,
+            dmabuf_global,
+            output_manager_state,
             data_device_state,
+            primary_selection_state,
+            data_control_state,
+            cursor_shape_state,
+            idle_notifier_state,
+            idle_inhibit_state,
+            idle_inhibitors: HashSet::new(),
+            session_lock_state,
+            session_locked: false,
+            pending_lock: None,
+            lock_surfaces: HashMap::new(),
+            pointer_constraints_state,
+            relative_pointer_state,
+            screencopy_state,
+            pending_screencopies: Vec::new(),
+            xwayland_shell_state,
+            x11_wm: None,
+            x11_surfaces: HashMap::new(),
+            x11_override_redirect: Vec::new(),
             seat_state,
             seat,
             output,
+            outputs,
+            display_handle: dh.clone(),
             shell_state: Arc::clone(&shell_state),
             observer,
             window_counter: 0,
             window_map: HashMap::new(),
             known_toplevels: HashMap::new(),
-            popup_locations: Vec::new(),
+            popup_manager: PopupManager::default(),
+            cursor_status: CursorImageStatus::default_named(),
+            cursor_cache: cursor::CursorCache::new(),
+            last_seat_focused_id: 0,
+            last_spotlight_visible: false,
+            intercepted_keycodes: HashSet::new(),
+            needs_render: true,
             physical,
+            nested: nested_backend,
             pointer_location: (0.0, 0.0).into(),
         };
+
+        let (wakeup_ping, wakeup_source) = ping::make_ping()
+            .map_err(|e| anyhow!("Failed to create event loop wakeup ping: {e}"))?;
+        event_loop
+            .handle()
+            .insert_source(wakeup_source, |(), &mut (), state: &mut WaylandState| {
+                state.needs_render = true;
+            })
+            .map_err(|e| anyhow!("Failed to register wakeup ping source: {e}"))?;
+
+        if let Ok(display_fd) = display.backend().poll_fd().try_clone_to_owned() {
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(display_fd, Interest::READ, CalloopMode::Level),
+                    |_, _, state: &mut WaylandState| {
+                        state.needs_render = true;
+                        Ok(PostAction::Continue)
+                    },
+                )
+                .map_err(|e| anyhow!("Failed to register Wayland display fd source: {e}"))?;
+        }
+        if let Ok(listen_fd) = listening_socket.as_fd().try_clone_to_owned() {
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(listen_fd, Interest::READ, CalloopMode::Level),
+                    |_, _, _state: &mut WaylandState| Ok(PostAction::Continue),
+                )
+                .map_err(|e| anyhow!("Failed to register Wayland socket fd source: {e}"))?;
+        }
 
         if let Some(physical) = wayland_state.physical.as_mut() {
             let drm_notifier = physical
@@ -1005,6 +2087,7 @@ impl WaylandServer {
                                 if let Err(error) = physical.resume() {
                                     error!("failed to resume DRM output: {error:#}");
                                 }
+                                state.needs_render = true;
                             }
                         }
                     }
@@ -1016,8 +2099,98 @@ impl WaylandServer {
                 .handle()
                 .insert_source(input_backend, |event, _, state: &mut WaylandState| {
                     state.handle_libinput_event(event);
+                    state.needs_render = true;
                 })
                 .map_err(|error| anyhow!("failed to register libinput event source: {error}"))?;
+
+            if let Some(udev) = physical.take_udev_backend() {
+                event_loop
+                    .handle()
+                    .insert_source(udev, |event, _, state: &mut WaylandState| {
+                        use smithay::backend::udev::UdevEvent;
+                        if matches!(
+                            event,
+                            UdevEvent::Added { .. }
+                                | UdevEvent::Changed { .. }
+                                | UdevEvent::Removed { .. }
+                        ) {
+                            let dh = state.display_handle.clone();
+                            let changed = state
+                                .physical
+                                .as_mut()
+                                .and_then(|physical| match physical.sync_connectors(&dh) {
+                                    Ok(changed) => Some((
+                                        changed,
+                                        physical
+                                            .outputs()
+                                            .iter()
+                                            .map(|o| o.output.clone())
+                                            .collect::<Vec<_>>(),
+                                    )),
+                                    Err(error) => {
+                                        error!("DRM hotplug sync failed: {error:#}");
+                                        None
+                                    }
+                                });
+                            if let Some((true, list)) = changed {
+                                state.outputs = list;
+                                if let Some(first) = state.outputs.first() {
+                                    state.output = first.clone();
+                                }
+                                state.sync_shell_outputs();
+                            }
+                        }
+                    })
+                    .map_err(|error| anyhow!("failed to register udev event source: {error}"))?;
+            }
+        }
+
+        if backend_mode != 1 && std::path::Path::new("/usr/bin/Xwayland").exists() {
+            match XWayland::spawn(
+                &dh,
+                None,
+                std::iter::empty::<(String, String)>(),
+                true,
+                std::process::Stdio::null(),
+                std::process::Stdio::null(),
+                |_| {},
+            ) {
+                Ok((xwayland, xwayland_client)) => {
+                    let loop_handle = event_loop.handle();
+                    let dh_clone = dh.clone();
+                    if let Err(error) = event_loop.handle().insert_source(
+                        xwayland,
+                        move |event, _, state: &mut WaylandState| match event {
+                            XWaylandEvent::Ready {
+                                x11_socket,
+                                display_number,
+                            } => {
+                                std::env::set_var("DISPLAY", format!(":{display_number}"));
+                                match X11Wm::start_wm(
+                                    loop_handle.clone(),
+                                    x11_socket,
+                                    xwayland_client.clone(),
+                                ) {
+                                    Ok(wm) => {
+                                        info!("XWayland ready on DISPLAY=:{display_number}");
+                                        state.x11_wm = Some(wm);
+                                    }
+                                    Err(err) => error!("Failed to start X11 WM: {err}"),
+                                }
+                            }
+                            XWaylandEvent::Error => {
+                                error!("XWayland exited with an error");
+                            }
+                        },
+                    ) {
+                        error!("Failed to register XWayland event source: {error}");
+                    }
+                    let _ = dh_clone;
+                }
+                Err(error) => {
+                    log::warn!("Could not spawn XWayland: {error}");
+                }
+            }
         }
 
         // Update initial shell state
@@ -1025,21 +2198,36 @@ impl WaylandServer {
             s.output = output_name.to_string();
             s.status = "running".to_string();
             s.wayland_socket = Some(socket_path.to_string_lossy().to_string());
+            s.wakeup = Some(wakeup_ping.clone());
         }
 
-        let nested_backend = if nested {
-            Some(
-                winit::init::<GlesRenderer>()
-                    .map_err(|e| anyhow!("Failed to initialize nested graphics backend: {e}"))?,
-            )
-        } else {
-            None
-        };
-        if let Some((backend, _)) = nested_backend.as_ref() {
+        if let Some((backend, _)) = wayland_state.nested.as_ref() {
             wayland_state.resize_output(backend.window_size());
         } else if let Some(physical) = wayland_state.physical.as_ref() {
             let size = physical.size();
-            wayland_state.resize_output(size.into());
+            if let Ok(mut s) = shell_state.lock() {
+                s.output_size = [size.0, size.1];
+                s.bar.geometry = [0, 0, size.0, crate::config::BAR_HEIGHT as i32];
+                s.bar.close_button_rect = [size.0 - 25, 2, 22, 20];
+            }
+            wayland_state.sync_shell_outputs();
+        }
+
+        let status_stop = Arc::new(AtomicBool::new(false));
+        if backend_mode != 1 {
+            let stop_flag = Arc::clone(&status_stop);
+            let status_shell = Arc::clone(&shell_state);
+            std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    refresh_status_widgets(&status_shell);
+                    for _ in 0..10 {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            });
         }
 
         Ok(WaylandServer {
@@ -1048,90 +2236,64 @@ impl WaylandServer {
             event_loop,
             state: wayland_state,
             socket_path,
-            nested: nested_backend,
             started_at: Instant::now(),
-            status_refresh_at: Instant::now() - std::time::Duration::from_secs(2),
+            status_stop,
+            wakeup_ping,
         })
     }
 
     /// Dispatch pending Wayland requests and event loop timers.
     pub fn dispatch(&mut self) -> Result<()> {
-        if self.status_refresh_at.elapsed() >= std::time::Duration::from_secs(1) {
-            refresh_status_widgets(&self.state.shell_state);
-            self.status_refresh_at = Instant::now();
-        }
         let nested_size = self
+            .state
             .nested
             .as_ref()
             .map(|(backend, _)| backend.window_size());
-        if let Some((_, event_loop)) = self.nested.as_mut() {
+        if let Some((backend, mut event_loop)) = self.state.nested.take() {
             let state = &mut self.state;
             let mut close_requested = false;
             event_loop.dispatch_new_events(|event| match event {
                 WinitEvent::CloseRequested => close_requested = true,
-                WinitEvent::Resized { size, .. } => state.resize_output(size),
+                WinitEvent::Redraw => state.needs_render = true,
+                WinitEvent::Resized { size, .. } => {
+                    state.resize_output(size);
+                    state.needs_render = true;
+                }
                 WinitEvent::Input(InputEvent::Keyboard { event }) => {
+                    state.idle_notifier_state.notify_activity(&state.seat);
                     process_keyboard_key(
                         state,
                         event.key_code(),
                         event.state(),
                         event.time() as u32,
                     );
+                    state.needs_render = true;
                 }
                 WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
+                    state.idle_notifier_state.notify_activity(&state.seat);
                     let physical_size = nested_size.unwrap_or_default();
                     let size: Size<i32, Logical> = (physical_size.w, physical_size.h).into();
                     state.pointer_location = event.position_transformed(size);
                     state.route_pointer(event.time() as u32);
+                    state.needs_render = true;
                 }
                 WinitEvent::Input(InputEvent::PointerButton { event }) => {
-                    let handled = if event.state() == smithay::backend::input::ButtonState::Pressed
-                    {
-                        state.route_pointer(event.time() as u32);
-                        state.handle_ui_click(state.pointer_location.x, state.pointer_location.y)
-                    } else {
-                        false
-                    };
-                    if !handled {
-                        if let Some(pointer) = state.seat.get_pointer() {
-                            pointer.button(
-                                state,
-                                &ButtonEvent {
-                                    serial: SERIAL_COUNTER.next_serial(),
-                                    time: event.time() as u32,
-                                    button: event.button_code(),
-                                    state: event.state(),
-                                },
-                            );
-                            pointer.frame(state);
-                        }
-                    }
+                    state.idle_notifier_state.notify_activity(&state.seat);
+                    state.handle_pointer_button(
+                        event.button_code(),
+                        event.state(),
+                        event.time() as u32,
+                    );
+                    state.needs_render = true;
                 }
                 WinitEvent::Input(InputEvent::PointerAxis { event }) => {
-                    let time = event.time_msec();
-                    state.route_pointer(time);
-                    let source = event.source();
-                    let mut frame = AxisFrame::new(time).source(source);
-                    for axis in [Axis::Horizontal, Axis::Vertical] {
-                        if let Some(amount) = event.amount(axis) {
-                            frame = frame.relative_direction(axis, event.relative_direction(axis));
-                            if source == AxisSource::Finger && amount == 0.0 {
-                                frame = frame.stop(axis);
-                            } else {
-                                frame = frame.value(axis, amount);
-                            }
-                        }
-                        if let Some(v120) = event.amount_v120(axis) {
-                            frame = frame.v120(axis, v120.round() as i32);
-                        }
-                    }
-                    if let Some(pointer) = state.seat.get_pointer() {
-                        pointer.axis(state, frame);
-                        pointer.frame(state);
-                    }
+                    state.idle_notifier_state.notify_activity(&state.seat);
+                    forward_pointer_axis::<winit::WinitInput>(state, event);
+                    state.needs_render = true;
                 }
                 _ => {}
             });
+            self.state.nested = Some((backend, event_loop));
             if close_requested {
                 return Err(anyhow!("Nested compositor window was closed"));
             }
@@ -1189,12 +2351,18 @@ impl WaylandServer {
                     info!("Sending close request to window #{close_id}");
                     toplevel.send_close();
                 }
+            } else if let Some(x11) = self.state.x11_surfaces.get(&close_id) {
+                info!("Sending X11 close request to window #{close_id}");
+                let _ = x11.close();
             }
         }
 
         if needs_configure {
             self.state.reconfigure_windows();
+            self.state.needs_render = true;
         }
+        self.state.sync_seat_focus();
+        self.state.popup_manager.cleanup();
 
         // Dispatch requests from connected clients
         if let Err(error) = self.display.dispatch_clients(&mut self.state) {
@@ -1204,207 +2372,583 @@ impl WaylandServer {
         // Flush buffered events to clients
         let _ = self.display.flush_clients();
 
-        // Dispatch event loop with non-blocking 0 timeout
-        let _ = self
-            .event_loop
-            .dispatch(Some(std::time::Duration::from_millis(0)), &mut self.state);
+        let (animating, has_screenshot) = self
+            .state
+            .shell_state
+            .lock()
+            .map(|s| (s.animation_started.is_some(), s.pending_screenshot.is_some()))
+            .unwrap_or((false, false));
 
-        if self.nested.is_some() {
-            self.render_nested()?;
+        if self.state.nested.is_some() {
+            if self.state.needs_render
+                || animating
+                || has_screenshot
+                || !self.state.pending_screencopies.is_empty()
+            {
+                self.render_nested()?;
+                if !animating {
+                    self.state.needs_render = false;
+                }
+            }
+            let _ = self
+                .event_loop
+                .dispatch(Some(Duration::ZERO), &mut self.state);
+        } else if self.state.physical.is_some() {
+            let mut presented_or_clean = false;
+            if self.state.needs_render
+                || animating
+                || has_screenshot
+                || !self.state.pending_screencopies.is_empty()
+            {
+                let frame_ready = self
+                    .state
+                    .physical
+                    .as_ref()
+                    .is_some_and(|p| p.frame_ready());
+                if frame_ready || has_screenshot || !self.state.pending_screencopies.is_empty() {
+                    self.render_physical()?;
+                    presented_or_clean = !animating;
+                }
+            }
+            if presented_or_clean {
+                self.state.needs_render = false;
+            }
+            let frame_pending = self
+                .state
+                .physical
+                .as_ref()
+                .is_some_and(|p| p.is_frame_pending());
+            let timeout = if self.state.needs_render && !frame_pending {
+                Duration::ZERO
+            } else if animating {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_millis(25)
+            };
+            let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
         } else {
-            self.render_physical()?;
+            // Headless mode: fail any unsupported GPU screencopies cleanly and sleep briefly
+            for pending in self.state.pending_screencopies.drain(..) {
+                pending.frame.failed();
+            }
+            if let Some(locker) = self.state.pending_lock.take() {
+                locker.lock();
+            }
+            let _ = self
+                .event_loop
+                .dispatch(Some(Duration::from_millis(25)), &mut self.state);
         }
 
         Ok(())
     }
 
     fn render_nested(&mut self) -> Result<()> {
-        let Some((backend, _)) = self.nested.as_mut() else {
+        let Some((mut backend, event_loop)) = self.state.nested.take() else {
             return Ok(());
         };
-
-        let size = backend.window_size();
-        let damage = Rectangle::from_size(size);
-        let (renderer, mut framebuffer) = backend
-            .bind()
-            .map_err(|e| anyhow!("Failed to bind nested framebuffer: {e}"))?;
-        // Smithay's draw_render_elements takes elements front-to-back, while
-        // the UI builder emits them in paint order (background to foreground).
-        // Reverse UI before adding surfaces so labels and controls aren't
-        // culled behind their opaque panel backgrounds.
-        let mut elements: Vec<drm::SurfaceElement> = self
-            .state
-            .shell_state
-            .lock()
-            .ok()
-            .map(|shell| {
-                let mut ui = crate::ui::render::render_ui_elements(
-                    &shell,
+        let result = (|| -> Result<()> {
+            let size = backend.window_size();
+            let damage = Rectangle::from_size(size);
+            let screencopies = std::mem::take(&mut self.state.pending_screencopies);
+            let elapsed = self.started_at.elapsed();
+            let (renderer, mut framebuffer) = backend
+                .bind()
+                .map_err(|e| anyhow!("Failed to bind nested framebuffer: {e}"))?;
+            let out_clone = self.state.output.clone();
+            let elements = build_scene_elements_for_output(
+                renderer,
+                &mut self.state,
+                &out_clone,
+                (0, 0),
+                size.w,
+                size.h,
+                true,
+            );
+            {
+                let mut frame = renderer
+                    .render(&mut framebuffer, size, Transform::Flipped180)
+                    .map_err(|e| anyhow!("Failed to start nested render frame: {e}"))?;
+                let clear = if self.state.session_locked {
+                    Color32F::new(0.0, 0.0, 0.0, 1.0)
+                } else {
+                    Color32F::new(0.08, 0.10, 0.14, 1.0)
+                };
+                frame
+                    .clear(clear, &[damage])
+                    .map_err(|e| anyhow!("Failed to clear nested frame: {e}"))?;
+                draw_render_elements(&mut frame, 1.0, &elements, &[damage])
+                    .map_err(|e| anyhow!("Failed to draw nested surfaces: {e}"))?;
+                let _ = frame
+                    .finish()
+                    .map_err(|e| anyhow!("Failed to finish nested frame: {e}"))?;
+            }
+            drop(framebuffer);
+            for pending in screencopies {
+                let copy_elements = build_scene_elements_for_output(
+                    renderer,
+                    &mut self.state,
+                    &out_clone,
+                    (0, 0),
                     size.w,
                     size.h,
-                    [self.state.pointer_location.x, self.state.pointer_location.y],
+                    pending.overlay_cursor,
                 );
-                ui.reverse();
-                ui
-            })
-            .unwrap_or_default();
-        let toplevels = self.state.xdg_shell_state.toplevel_surfaces();
-        for surface in toplevels {
-            let location = self
-                .state
-                .window_map
-                .get(surface.wl_surface())
-                .and_then(|id| {
-                    self.state.shell_state.lock().ok().and_then(|shell| {
-                        shell
-                            .windows
-                            .iter()
-                            .find(|w| w.id == *id && w.visible)
-                            .map(|w| {
-                                let geometry = shell.animated_geometry(w, Instant::now());
-                                let offset = surface_geometry_offset(surface.wl_surface());
-                                (geometry[0] - offset.x, geometry[1] - offset.y)
-                            })
-                    })
-                });
-            let Some(location) = location else {
-                continue;
-            };
-            elements.extend(render_elements_from_surface_tree::<
-                GlesRenderer,
-                drm::SurfaceElement,
-            >(
-                renderer,
-                surface.wl_surface(),
-                location,
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            ));
-        }
-        for (surface, geometry) in self.state.popup_locations.iter() {
-            elements.extend(render_elements_from_surface_tree::<
-                GlesRenderer,
-                drm::SurfaceElement,
-            >(
-                renderer,
-                surface.wl_surface(),
-                (geometry.loc.x, geometry.loc.y),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            ));
-        }
-        let mut frame = renderer
-            .render(&mut framebuffer, size, Transform::Flipped180)
-            .map_err(|e| anyhow!("Failed to start nested render frame: {e}"))?;
-        frame
-            .clear(Color32F::new(0.08, 0.10, 0.14, 1.0), &[damage])
-            .map_err(|e| anyhow!("Failed to clear nested frame: {e}"))?;
-        draw_render_elements(&mut frame, 1.0, &elements, &[damage])
-            .map_err(|e| anyhow!("Failed to draw nested surfaces: {e}"))?;
-        let _ = frame
-            .finish()
-            .map_err(|e| anyhow!("Failed to finish nested frame: {e}"))?;
+                screencopy::complete_screencopy(renderer, size, &copy_elements, &pending, elapsed);
+            }
+            fulfill_pending_screenshot(renderer, &mut self.state, &out_clone, (0, 0), size);
+            if let Some(locker) = self.state.pending_lock.take() {
+                locker.lock();
+            }
 
-        let frame_time = self.started_at.elapsed().as_millis() as u32;
-        for surface in self.state.xdg_shell_state.toplevel_surfaces() {
-            send_frames_surface_tree(surface.wl_surface(), frame_time);
-        }
-        for (surface, _) in self.state.popup_locations.iter() {
-            send_frames_surface_tree(surface.wl_surface(), frame_time);
-        }
+            let frame_time = elapsed.as_millis() as u32;
+            send_all_frame_callbacks(&self.state, frame_time);
 
-        drop(framebuffer);
-        backend
-            .submit(Some(&[damage]))
-            .map_err(|e| anyhow!("Failed to present nested frame: {e}"))
+            backend
+                .submit(Some(&[damage]))
+                .map_err(|e| anyhow!("Failed to present nested frame: {e}"))
+        })();
+        self.state.nested = Some((backend, event_loop));
+        result
     }
 
     fn render_physical(&mut self) -> Result<()> {
-        let WaylandState {
-            physical,
-            xdg_shell_state,
-            window_map,
-            shell_state,
-            popup_locations,
-            pointer_location,
-            ..
-        } = &mut self.state;
-        let Some(physical) = physical.as_mut() else {
+        let Some(mut physical) = self.state.physical.take() else {
             return Ok(());
         };
-        if !physical.frame_ready() {
-            return Ok(());
-        }
-        let (output_width, output_height) = physical.size();
-        let mut elements: Vec<drm::SurfaceElement> = shell_state
-            .lock()
-            .ok()
-            .map(|shell| {
-                let mut ui = crate::ui::render::render_ui_elements(
-                    &shell,
-                    output_width,
-                    output_height,
-                    [pointer_location.x, pointer_location.y],
+        let result = (|| -> Result<()> {
+            let screencopies = std::mem::take(&mut self.state.pending_screencopies);
+            let elapsed = self.started_at.elapsed();
+            for pending in screencopies {
+                let target_idx = pending
+                    .output
+                    .as_ref()
+                    .and_then(|req| {
+                        physical
+                            .outputs()
+                            .iter()
+                            .position(|o| o.output.name() == req.name())
+                    })
+                    .unwrap_or(0);
+                if let Some(out) = physical.outputs().get(target_idx) {
+                    let out_obj = out.output.clone();
+                    let out_loc = out.location;
+                    let (w, h) = out.size;
+                    let copy_elements = build_scene_elements_for_output(
+                        &mut physical.renderer,
+                        &mut self.state,
+                        &out_obj,
+                        out_loc,
+                        w,
+                        h,
+                        pending.overlay_cursor,
+                    );
+                    screencopy::complete_screencopy(
+                        &mut physical.renderer,
+                        (w, h).into(),
+                        &copy_elements,
+                        &pending,
+                        elapsed,
+                    );
+                }
+            }
+            if let Some(first) = physical.outputs().first() {
+                let first_out = first.output.clone();
+                let first_loc = first.location;
+                let (first_w, first_h) = first.size;
+                fulfill_pending_screenshot(
+                    &mut physical.renderer,
+                    &mut self.state,
+                    &first_out,
+                    first_loc,
+                    (first_w, first_h).into(),
                 );
-                ui.reverse();
-                ui
-            })
-            .unwrap_or_default();
-        for surface in xdg_shell_state.toplevel_surfaces() {
-            let location = window_map.get(surface.wl_surface()).and_then(|id| {
-                shell_state.lock().ok().and_then(|shell| {
-                    shell
-                        .windows
-                        .iter()
-                        .find(|window| window.id == *id && window.visible)
-                        .map(|window| {
-                            let geometry = shell.animated_geometry(window, Instant::now());
-                            let offset = surface_geometry_offset(surface.wl_surface());
-                            (geometry[0] - offset.x, geometry[1] - offset.y)
-                        })
+            }
+
+            let mut presented_any = false;
+            struct OutputRenderTarget {
+                index: usize,
+                output: Output,
+                location: (i32, i32),
+                size: (i32, i32),
+            }
+            let output_meta: Vec<OutputRenderTarget> = physical
+                .outputs()
+                .iter()
+                .enumerate()
+                .map(|(index, o)| OutputRenderTarget {
+                    index,
+                    output: o.output.clone(),
+                    location: o.location,
+                    size: o.size,
                 })
-            });
-            let Some(location) = location else {
-                continue;
-            };
-            elements.extend(render_elements_from_surface_tree::<
-                GlesRenderer,
-                drm::SurfaceElement,
-            >(
-                &mut physical.renderer,
-                surface.wl_surface(),
-                location,
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            ));
-        }
-        for (surface, geometry) in popup_locations.iter() {
-            elements.extend(render_elements_from_surface_tree::<
-                GlesRenderer,
-                drm::SurfaceElement,
-            >(
-                &mut physical.renderer,
-                surface.wl_surface(),
-                (geometry.loc.x, geometry.loc.y),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            ));
-        }
-        if physical.present(&elements)? {
-            let frame_time = self.started_at.elapsed().as_millis() as u32;
-            for surface in xdg_shell_state.toplevel_surfaces() {
-                send_frames_surface_tree(surface.wl_surface(), frame_time);
+                .collect();
+            for target in output_meta {
+                if !physical.output_frame_ready(target.index) {
+                    continue;
+                }
+                let elements = build_scene_elements_for_output(
+                    &mut physical.renderer,
+                    &mut self.state,
+                    &target.output,
+                    target.location,
+                    target.size.0,
+                    target.size.1,
+                    true,
+                );
+                if physical.present_output(target.index, &elements)? {
+                    presented_any = true;
+                }
             }
-            for (surface, _) in popup_locations.iter() {
-                send_frames_surface_tree(surface.wl_surface(), frame_time);
+
+            if presented_any {
+                if let Some(locker) = self.state.pending_lock.take() {
+                    locker.lock();
+                }
+                let frame_time = elapsed.as_millis() as u32;
+                send_all_frame_callbacks(&self.state, frame_time);
             }
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.state.physical = Some(physical);
+        result
     }
+}
+
+fn ordered_visible_windows(shell: &ShellState) -> Vec<WindowEntry> {
+    let mut visible: Vec<WindowEntry> = shell
+        .windows
+        .iter()
+        .filter(|w| w.visible)
+        .cloned()
+        .collect();
+    visible.sort_by_key(|w| {
+        let tier = if w.fullscreen {
+            0usize
+        } else if w.floating {
+            1usize
+        } else {
+            2usize
+        };
+        let mru = shell
+            .focus_stack
+            .iter()
+            .position(|&id| id == w.id)
+            .unwrap_or(usize::MAX);
+        (tier, mru)
+    });
+    visible
+}
+
+fn point_in_rect(point: Point<f64, Logical>, rect: [i32; 4]) -> bool {
+    point.x >= rect[0] as f64
+        && point.y >= rect[1] as f64
+        && point.x < (rect[0] + rect[2]) as f64
+        && point.y < (rect[1] + rect[3]) as f64
+}
+
+fn collect_layer_surfaces(
+    output: &Output,
+    layers: &[WlrLayer],
+) -> Vec<(LayerSurface, Point<i32, Logical>)> {
+    let map = layer_map_for_output(output);
+    let mut items = Vec::new();
+    for &layer in layers {
+        for ls in map.layers_on(layer).rev() {
+            if let Some(geom) = map.layer_geometry(ls) {
+                items.push((ls.clone(), geom.loc));
+            }
+        }
+    }
+    items
+}
+
+fn append_layer_elements(
+    renderer: &mut GlesRenderer,
+    elements: &mut Vec<drm::SurfaceElement>,
+    layers: &[(LayerSurface, Point<i32, Logical>)],
+) {
+    for (ls, loc) in layers {
+        for (popup, rel_loc) in PopupManager::popups_for_surface(ls.wl_surface()) {
+            let offset = surface_geometry_offset(popup.wl_surface());
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
+                renderer,
+                popup.wl_surface(),
+                (loc.x + rel_loc.x - offset.x, loc.y + rel_loc.y - offset.y),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        elements.extend(render_elements_from_surface_tree::<
+            GlesRenderer,
+            drm::SurfaceElement,
+        >(
+            renderer,
+            ls.wl_surface(),
+            (loc.x, loc.y),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+}
+
+fn rect_intersects(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+fn build_scene_elements_for_output(
+    renderer: &mut GlesRenderer,
+    state: &mut WaylandState,
+    target_output: &Output,
+    output_loc: (i32, i32),
+    width: i32,
+    height: i32,
+    include_cursor: bool,
+) -> Vec<drm::SurfaceElement> {
+    let frame_now = Instant::now();
+    let out_rect = [output_loc.0, output_loc.1, width.max(1), height.max(1)];
+    let cursor_on_output =
+        state.outputs.len() <= 1 || point_in_rect(state.pointer_location, out_rect);
+    let mut elements = if include_cursor && cursor_on_output {
+        let local_cursor: Point<f64, Logical> = (
+            state.pointer_location.x - output_loc.0 as f64,
+            state.pointer_location.y - output_loc.1 as f64,
+        )
+            .into();
+        state
+            .cursor_cache
+            .render_cursor(renderer, &mut state.cursor_status, local_cursor)
+    } else {
+        Vec::new()
+    };
+
+    if state.session_locked {
+        if let Some(lock) = state.lock_surfaces.get(target_output.name().as_str()) {
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
+                renderer,
+                lock.wl_surface(),
+                (0, 0),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+        return elements;
+    }
+
+    let overlay_layers = collect_layer_surfaces(target_output, &[WlrLayer::Overlay]);
+    append_layer_elements(renderer, &mut elements, &overlay_layers);
+
+    let is_primary =
+        state.outputs.len() <= 1 || target_output.name() == state.output.name();
+    let (overlays, bar_dock, windows) = match state.shell_state.lock() {
+        Ok(mut shell) => {
+            if let Some(started) = shell.animation_started {
+                if frame_now.duration_since(started).as_secs_f32() >= 0.16 {
+                    shell.animation_started = None;
+                    shell.animation_from.clear();
+                }
+            }
+            let overlays = if is_primary {
+                crate::ui::render::render_foreground_overlays(&shell, width, height)
+            } else {
+                Vec::new()
+            };
+            let bar_dock = if is_primary {
+                crate::ui::render::render_bar_and_dock(&shell, width)
+            } else {
+                Vec::new()
+            };
+            let windows: Vec<(WindowEntry, [i32; 4])> = ordered_visible_windows(&shell)
+                .into_iter()
+                .filter_map(|w| {
+                    let geom = shell.animated_geometry(&w, frame_now);
+                    rect_intersects(geom, out_rect).then_some((w, geom))
+                })
+                .collect();
+            (overlays, bar_dock, windows)
+        }
+        Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+    };
+
+    elements.extend(overlays);
+
+    let top_layers = collect_layer_surfaces(target_output, &[WlrLayer::Top]);
+    append_layer_elements(renderer, &mut elements, &top_layers);
+
+    // Popups and X11 override-redirect menus above bar/dock and windows.
+    for x11 in state.x11_override_redirect.iter().rev() {
+        if let Some(surf) = x11.wl_surface() {
+            let geom = x11.geometry();
+            let rect = [geom.loc.x, geom.loc.y, geom.size.w.max(1), geom.size.h.max(1)];
+            if !rect_intersects(rect, out_rect) {
+                continue;
+            }
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
+                renderer,
+                &surf,
+                (geom.loc.x - output_loc.0, geom.loc.y - output_loc.1),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+    }
+    for (window, geom) in &windows {
+        let Some(toplevel_surface) = state.window_wl_surface(window.id) else {
+            continue;
+        };
+        let client_rect = crate::wm::client_geometry(*geom, window.fullscreen);
+        for (popup, rel_loc) in PopupManager::popups_for_surface(&toplevel_surface) {
+            let offset = surface_geometry_offset(popup.wl_surface());
+            elements.extend(render_elements_from_surface_tree::<
+                GlesRenderer,
+                drm::SurfaceElement,
+            >(
+                renderer,
+                popup.wl_surface(),
+                (
+                    client_rect[0] + rel_loc.x - offset.x - output_loc.0,
+                    client_rect[1] + rel_loc.y - offset.y - output_loc.1,
+                ),
+                1.0,
+                1.0,
+                Kind::Unspecified,
+            ));
+        }
+    }
+
+    elements.extend(bar_dock);
+
+    // Windows in front-to-back Z-order: borders frame each window right before
+    // its surface so borders never overlap higher-Z floating windows or client pixels.
+    for (window, geom) in &windows {
+        let Some(surface) = state.window_wl_surface(window.id) else {
+            continue;
+        };
+        let local_geom = [
+            geom[0] - output_loc.0,
+            geom[1] - output_loc.1,
+            geom[2],
+            geom[3],
+        ];
+        if !window.fullscreen {
+            crate::ui::render::render_window_border(
+                &mut elements,
+                window.id,
+                local_geom,
+                window.focused,
+            );
+        }
+        let client_rect = crate::wm::client_geometry(local_geom, window.fullscreen);
+        let offset = surface_geometry_offset(&surface);
+        elements.extend(render_elements_from_surface_tree::<
+            GlesRenderer,
+            drm::SurfaceElement,
+        >(
+            renderer,
+            &surface,
+            (client_rect[0] - offset.x, client_rect[1] - offset.y),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        ));
+    }
+
+    let bottom_layers =
+        collect_layer_surfaces(target_output, &[WlrLayer::Bottom, WlrLayer::Background]);
+    append_layer_elements(renderer, &mut elements, &bottom_layers);
+
+    elements
+}
+
+fn send_all_frame_callbacks(state: &WaylandState, frame_time: u32) {
+    for surface in state.xdg_shell_state.toplevel_surfaces() {
+        send_frames_surface_tree(surface.wl_surface(), frame_time);
+        for (popup, _) in PopupManager::popups_for_surface(surface.wl_surface()) {
+            send_frames_surface_tree(popup.wl_surface(), frame_time);
+        }
+    }
+    for out in &state.outputs {
+        let layer_surfaces = collect_layer_surfaces(
+            out,
+            &[
+                WlrLayer::Overlay,
+                WlrLayer::Top,
+                WlrLayer::Bottom,
+                WlrLayer::Background,
+            ],
+        );
+        for (ls, _) in layer_surfaces {
+            send_frames_surface_tree(ls.wl_surface(), frame_time);
+            for (popup, _) in PopupManager::popups_for_surface(ls.wl_surface()) {
+                send_frames_surface_tree(popup.wl_surface(), frame_time);
+            }
+        }
+    }
+    for x11 in state.x11_surfaces.values() {
+        if let Some(surface) = x11.wl_surface() {
+            send_frames_surface_tree(&surface, frame_time);
+        }
+    }
+    for x11 in &state.x11_override_redirect {
+        if let Some(surface) = x11.wl_surface() {
+            send_frames_surface_tree(&surface, frame_time);
+        }
+    }
+    for lock in state.lock_surfaces.values() {
+        send_frames_surface_tree(lock.wl_surface(), frame_time);
+    }
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status {
+        if cursor_surface.alive() {
+            send_frames_surface_tree(cursor_surface, frame_time);
+        }
+    }
+}
+
+fn fulfill_pending_screenshot(
+    renderer: &mut GlesRenderer,
+    state: &mut WaylandState,
+    target_output: &Output,
+    output_loc: (i32, i32),
+    size: Size<i32, Physical>,
+) {
+    let pending = state
+        .shell_state
+        .lock()
+        .ok()
+        .and_then(|mut s| s.pending_screenshot.take());
+    let Some(pending) = pending else {
+        return;
+    };
+    let path = pending.lock().ok().map(|p| p.path.clone());
+    let Some(path) = path else {
+        return;
+    };
+    let elements = build_scene_elements_for_output(
+        renderer,
+        state,
+        target_output,
+        output_loc,
+        size.w,
+        size.h,
+        true,
+    );
+    let outcome = screencopy::capture_png_to_path(renderer, size, &elements, &path)
+        .map_err(|e| e.to_string());
+    if let Ok(mut guard) = pending.lock() {
+        guard.result = Some(outcome);
+    };
 }
 
 fn refresh_status_widgets(shell_state: &Arc<Mutex<ShellState>>) {
@@ -1465,18 +3009,31 @@ fn refresh_status_widgets(shell_state: &Arc<Mutex<ShellState>>) {
         .unwrap_or_else(|| "--:--".to_string());
 
     if let Ok(mut shell) = shell_state.lock() {
+        let mut any_changed = false;
         for (id, text, click) in [
             ("waybar-volume", volume, Some("pavucontrol")),
             ("waybar-backlight", brightness, None),
             ("waybar-battery", battery, None),
             ("waybar-clock", clock, None),
         ] {
-            shell.bar.push_widget(crate::ui::bar::BarWidget {
-                id: id.to_string(),
-                icon: None,
-                text,
-                click: click.map(str::to_string),
-            });
+            let changed = shell
+                .bar
+                .widgets
+                .iter()
+                .find(|w| w.id == id)
+                .is_none_or(|w| w.text != text);
+            if changed {
+                any_changed = true;
+                shell.bar.push_widget(crate::ui::bar::BarWidget {
+                    id: id.to_string(),
+                    icon: None,
+                    text,
+                    click: click.map(str::to_string),
+                });
+            }
+        }
+        if any_changed {
+            shell.wake_compositor();
         }
     }
 }
@@ -1491,6 +3048,7 @@ fn process_keyboard_key(
         return;
     };
     let pressed = key_state == smithay::backend::input::KeyState::Pressed;
+    let mut intercepted = false;
     keyboard.input::<(), _>(
         state,
         keycode,
@@ -1498,10 +3056,27 @@ fn process_keyboard_key(
         0.into(),
         time,
         |state, modifiers, key| {
+            let raw_code = keycode.raw();
             if !pressed {
+                if state.intercepted_keycodes.remove(&raw_code) {
+                    return FilterResult::Intercept(());
+                }
                 return FilterResult::Forward;
             }
             let symbol = key.modified_sym();
+            if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12)
+                .contains(&symbol.raw())
+            {
+                let vt = (symbol.raw() - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+                if let Some(physical) = state.physical.as_mut() {
+                    if let Err(error) = physical.change_vt(vt) {
+                        error!("Failed to switch to VT {vt}: {error:#}");
+                    }
+                }
+                state.intercepted_keycodes.insert(raw_code);
+                intercepted = true;
+                return FilterResult::Intercept(());
+            }
             let name = match symbol.raw() {
                 keysyms::KEY_Return | keysyms::KEY_KP_Enter => "return".to_string(),
                 keysyms::KEY_Tab => "tab".to_string(),
@@ -1512,6 +3087,10 @@ fn process_keyboard_key(
                 keysyms::KEY_Right => "right".to_string(),
                 keysyms::KEY_Up => "up".to_string(),
                 keysyms::KEY_Down => "down".to_string(),
+                keysyms::KEY_equal => "equal".to_string(),
+                keysyms::KEY_plus => "plus".to_string(),
+                keysyms::KEY_comma | keysyms::KEY_less => "comma".to_string(),
+                keysyms::KEY_period | keysyms::KEY_greater => "period".to_string(),
                 _ => key
                     .raw_latin_sym_or_raw_current_sym()
                     .and_then(|symbol| symbol.key_char())
@@ -1529,7 +3108,7 @@ fn process_keyboard_key(
                 crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
             });
             info!(
-                "TTY keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
+                "Keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
                 key,
                 symbol.raw(),
                 name,
@@ -1537,52 +3116,145 @@ fn process_keyboard_key(
                 consumed
             );
             if consumed {
+                state.intercepted_keycodes.insert(raw_code);
+                intercepted = true;
                 FilterResult::Intercept(())
             } else {
                 FilterResult::Forward
             }
         },
     );
+    if intercepted {
+        state.sync_seat_focus();
+    }
+}
+
+fn surface_under_layer(
+    output: &Output,
+    layers: &[WlrLayer],
+    location: Point<f64, Logical>,
+) -> Option<(WlSurface, Point<f64, Logical>, Option<u32>)> {
+    for (ls, loc) in collect_layer_surfaces(output, layers) {
+        for (popup, rel_loc) in PopupManager::popups_for_surface(ls.wl_surface()) {
+            let offset = surface_geometry_offset(popup.wl_surface());
+            let origin: Point<i32, Logical> =
+                (loc.x + rel_loc.x - offset.x, loc.y + rel_loc.y - offset.y).into();
+            if let Some((surf, surf_loc)) = under_from_surface_tree(
+                popup.wl_surface(),
+                location,
+                origin,
+                WindowSurfaceType::ALL,
+            ) {
+                return Some((surf, surf_loc.to_f64(), None));
+            }
+        }
+        if let Some((surf, surf_loc)) =
+            under_from_surface_tree(ls.wl_surface(), location, loc, WindowSurfaceType::ALL)
+        {
+            return Some((surf, surf_loc.to_f64(), None));
+        }
+    }
+    None
 }
 
 fn surface_under_pointer(
     state: &WaylandState,
     location: Point<f64, Logical>,
-) -> Option<(WlSurface, Point<f64, Logical>)> {
-    for (surface, popup_geometry) in state.popup_locations.iter().rev() {
-        if location.x >= popup_geometry.loc.x as f64
-            && location.y >= popup_geometry.loc.y as f64
-            && location.x < (popup_geometry.loc.x + popup_geometry.size.w) as f64
-            && location.y < (popup_geometry.loc.y + popup_geometry.size.h) as f64
-        {
-            return Some((
-                surface.wl_surface().clone(),
-                (popup_geometry.loc.x as f64, popup_geometry.loc.y as f64).into(),
-            ));
+) -> Option<(WlSurface, Point<f64, Logical>, Option<u32>)> {
+    let active_output = state.output_at_point(location);
+    let out_loc = active_output.current_location();
+    let local_location: Point<f64, Logical> =
+        (location.x - out_loc.x as f64, location.y - out_loc.y as f64).into();
+
+    if state.session_locked {
+        if let Some(lock) = state.lock_surfaces.get(active_output.name().as_str()) {
+            if let Some((surf, surf_loc)) = under_from_surface_tree(
+                lock.wl_surface(),
+                local_location,
+                (0, 0),
+                WindowSurfaceType::ALL,
+            ) {
+                return Some((surf, surf_loc.to_f64() + out_loc.to_f64(), None));
+            }
+            return Some((lock.wl_surface().clone(), out_loc.to_f64(), None));
+        }
+        return None;
+    }
+
+    if let Some((surf, surf_loc, id)) = surface_under_layer(
+        active_output,
+        &[WlrLayer::Overlay, WlrLayer::Top],
+        local_location,
+    ) {
+        return Some((surf, surf_loc + out_loc.to_f64(), id));
+    }
+
+    for x11 in state.x11_override_redirect.iter().rev() {
+        if let Some(surf) = x11.wl_surface() {
+            let loc = x11.geometry().loc;
+            if let Some((hit, hit_loc)) =
+                under_from_surface_tree(&surf, location, loc, WindowSurfaceType::ALL)
+            {
+                return Some((hit, hit_loc.to_f64(), None));
+            }
         }
     }
-    let shell = state.shell_state.lock().ok()?;
-    shell.windows.iter().rev().find_map(|window| {
-        let [x, y, width, height] = window.geometry;
-        if !window.visible
-            || location.x < x as f64
-            || location.y < y as f64
-            || location.x >= (x + width) as f64
-            || location.y >= (y + height) as f64
-        {
-            return None;
+
+    let windows = state
+        .shell_state
+        .lock()
+        .ok()
+        .map(|shell| ordered_visible_windows(&shell))
+        .unwrap_or_default();
+
+    for window in &windows {
+        let Some(toplevel_surface) = state.window_wl_surface(window.id) else {
+            continue;
+        };
+        let client_rect = crate::wm::client_geometry(window.geometry, window.fullscreen);
+        for (popup, rel_loc) in PopupManager::popups_for_surface(&toplevel_surface) {
+            let offset = surface_geometry_offset(popup.wl_surface());
+            let origin: Point<i32, Logical> = (
+                client_rect[0] + rel_loc.x - offset.x,
+                client_rect[1] + rel_loc.y - offset.y,
+            )
+                .into();
+            if let Some((surf, surf_loc)) = under_from_surface_tree(
+                popup.wl_surface(),
+                location,
+                origin,
+                WindowSurfaceType::ALL,
+            ) {
+                return Some((surf, surf_loc.to_f64(), Some(window.id)));
+            }
         }
-        let surface = state
-            .window_map
-            .iter()
-            .find(|(_, id)| **id == window.id)
-            .map(|(surface, _)| surface.clone())?;
+    }
+
+    for window in &windows {
+        if !point_in_rect(location, window.geometry) {
+            continue;
+        }
+        let Some(surface) = state.window_wl_surface(window.id) else {
+            continue;
+        };
+        let client_rect = crate::wm::client_geometry(window.geometry, window.fullscreen);
         let offset = surface_geometry_offset(&surface);
-        Some((
-            surface,
-            ((x - offset.x) as f64, (y - offset.y) as f64).into(),
-        ))
-    })
+        let origin: Point<i32, Logical> =
+            (client_rect[0] - offset.x, client_rect[1] - offset.y).into();
+        if let Some((surf, surf_loc)) =
+            under_from_surface_tree(&surface, location, origin, WindowSurfaceType::ALL)
+        {
+            return Some((surf, surf_loc.to_f64(), Some(window.id)));
+        }
+        return Some((surface, origin.to_f64(), Some(window.id)));
+    }
+
+    surface_under_layer(
+        active_output,
+        &[WlrLayer::Bottom, WlrLayer::Background],
+        local_location,
+    )
+    .map(|(surf, surf_loc, id)| (surf, surf_loc + out_loc.to_f64(), id))
 }
 
 fn forward_pointer_axis<B: InputBackend>(state: &mut WaylandState, event: B::PointerAxisEvent)
@@ -1626,6 +3298,7 @@ fn surface_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
 
 impl Drop for WaylandServer {
     fn drop(&mut self) {
+        self.status_stop.store(true, Ordering::Relaxed);
         info!(
             "Dropping WaylandServer (cleaning up {})",
             self.socket_path.display()
