@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# twm-screenshot [region|window|screen]
+# Captures using grim + slurp (or twmctl window geometry / twmctl screenshot)
+# and copies the PNG to the Wayland clipboard.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+OUT_DIR="${SCREENSHOT_DIR:-$HOME/Pictures/Screenshots}"
+mkdir -p "$OUT_DIR"
+
+notify() { notify-send "twm Screenshot" "$1" 2>/dev/null || true; }
+
+save_clip() {
+    local file="$1"
+    if command -v wl-copy >/dev/null 2>&1; then
+        wl-copy < "$file"
+    fi
+    notify "$file"
+    echo "$file"
+}
+
+fuzzel_twm() {
+    fuzzel --dmenu \
+        --background=282923f5 --text-color=f8f8f2ff \
+        --match-color=a6e22eff --selection-color=3a392fff \
+        --selection-text-color=66d9efff --border-color=a6e22eff \
+        --border-width=2 --border-radius=8 \
+        "$@"
+}
+
+file="$OUT_DIR/$(date +'%Y-%m-%d_%H-%M-%S')_$RANDOM.png"
+
+case "${1:-region}" in
+    region)
+        geom="$(slurp)" || { notify "Cancelled"; exit 1; }
+        grim -g "$geom" "$file"
+        save_clip "$file"
+        ;;
+    window)
+        if [[ -n "${TWM_IPC_SOCKET:-}" || -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/twm-ipc.sock" ]]; then
+            rows="$(twmctl get windows | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+wins = data.get("result", [])
+for w in wins:
+    if not w.get("visible", True): continue
+    g = w.get("geometry", [0, 0, 1, 1])
+    title = (w.get("title") or "").replace("|", "/")
+    app = (w.get("app_id") or "window").replace("|", "/")
+    print(f"{app} | {title[:60]} | {g[0]},{g[1]} {g[2]}x{g[3]}")
+' 2>/dev/null || true)"
+            [[ -n "$rows" ]] || { notify "No visible windows"; exit 1; }
+            chosen="$(printf '%s\n' "$rows" | fuzzel_twm -p 'twm window: ')" || exit 1
+            geom="$(printf '%s' "$chosen" | awk -F'|' '{gsub(/^[ \t]+|[ \t]+$/, "", $NF); print $NF}')"
+            [[ -n "$geom" ]] || exit 1
+            grim -g "$geom" "$file"
+            save_clip "$file"
+        else
+            notify "No running twm IPC socket found"
+            exit 1
+        fi
+        ;;
+    screen)
+        if command -v grim >/dev/null 2>&1 && grim "$file" 2>/dev/null; then
+            save_clip "$file"
+        else
+            twmctl screenshot --output "$file" >/dev/null
+            save_clip "$file"
+        fi
+        ;;
+    *)
+        echo "usage: $(basename "$0") [region|window|screen]" >&2
+        exit 2
+        ;;
+esac

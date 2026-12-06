@@ -103,6 +103,7 @@ pub mod method {
     pub const DOCK: &str = "dock";
     pub const RADIAL_MENU: &str = "radial_menu";
     pub const OSK: &str = "osk";
+    pub const SYSMENU: &str = "sysmenu";
 }
 
 // ---------------------------------------------------------------------------

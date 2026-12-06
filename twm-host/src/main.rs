@@ -33,15 +33,19 @@ mod backend;
 )]
 struct Args {
     /// Run on a physical DRM/KMS output (the default backend)
-    #[arg(long, default_value_t = false, conflicts_with_all = ["headless", "winit"])]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["headless", "winit", "headless_gpu"])]
     drm: bool,
 
     /// Run in headless mode (no real display, for testing)
-    #[arg(long, default_value_t = false, conflicts_with = "winit")]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["winit", "headless_gpu"])]
     headless: bool,
 
+    /// Run in GPU-accelerated offscreen headless mode (60Hz virtual output)
+    #[arg(long, default_value_t = false, conflicts_with_all = ["winit", "headless"])]
+    headless_gpu: bool,
+
     /// Run in winit nested mode (render into an existing window)
-    #[arg(long, default_value_t = false, conflicts_with = "headless")]
+    #[arg(long, default_value_t = false, conflicts_with_all = ["headless", "headless_gpu"])]
     winit: bool,
 
     /// Wayland socket name (e.g. wayland-1 or custom test socket name)
@@ -265,7 +269,7 @@ struct FootDaemon {
     control_path: PathBuf,
     retry_at: Instant,
     status_written_at: Instant,
-    frame_latencies_us: Vec<u64>,
+    frame_latencies_us: std::collections::VecDeque<u64>,
     frame_drops: u64,
 }
 
@@ -280,8 +284,8 @@ impl FootDaemon {
             status_path: PathBuf::from(format!("{ipc_path}.foot.json")),
             control_path: PathBuf::from(format!("{ipc_path}.foot.command")),
             retry_at: Instant::now(),
-            status_written_at: Instant::now() - Duration::from_secs(1),
-            frame_latencies_us: Vec::new(),
+            status_written_at: Instant::now() - Duration::from_secs(10),
+            frame_latencies_us: std::collections::VecDeque::with_capacity(600),
             frame_drops: 0,
         }
     }
@@ -291,15 +295,18 @@ impl FootDaemon {
             "start" => {
                 self.enabled = true;
                 self.retry_at = Instant::now();
+                self.status_written_at = Instant::now() - Duration::from_secs(20);
             }
             "stop" => {
                 self.enabled = false;
                 self.terminate();
+                self.status_written_at = Instant::now() - Duration::from_secs(20);
             }
             "restart" => {
                 self.enabled = true;
                 self.terminate();
                 self.retry_at = Instant::now();
+                self.status_written_at = Instant::now() - Duration::from_secs(20);
             }
             _ => {}
         }
@@ -364,9 +371,14 @@ impl FootDaemon {
                 }
             }
         }
-        // Status is consumed by control clients and does not need to be
-        // serialized and written on every 60 Hz compositor tick.
-        if self.status_written_at.elapsed() < Duration::from_secs(1) {
+        // Status is consumed by control clients; write immediately on first tick or
+        // when enabled/commanded, otherwise avoid waking disk I/O every second.
+        let min_interval = if self.enabled {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(10)
+        };
+        if self.status_written_at.elapsed() < min_interval {
             return;
         }
         self.status_written_at = Instant::now();
@@ -381,19 +393,20 @@ impl FootDaemon {
 
     fn record_backend_tick(&mut self, latency: Duration) {
         let latency_us = latency.as_micros().min(u64::MAX as u128) as u64;
-        self.frame_latencies_us.push(latency_us);
-        if self.frame_latencies_us.len() > 600 {
-            self.frame_latencies_us.remove(0);
+        if self.frame_latencies_us.len() >= 600 {
+            self.frame_latencies_us.pop_front();
         }
+        self.frame_latencies_us.push_back(latency_us);
     }
 
+    #[allow(dead_code)]
     fn record_frame_deadline_miss(&mut self) {
         self.frame_drops = self.frame_drops.saturating_add(1);
     }
 
     fn snapshot(&self) -> FootStatus {
         let pid = self.child.as_ref().map(Child::id);
-        let mut samples = self.frame_latencies_us.clone();
+        let mut samples: Vec<u64> = self.frame_latencies_us.iter().copied().collect();
         samples.sort_unstable();
         let backend_tick_latencies_us = LatencySummary {
             min: samples.first().copied().unwrap_or(0),
@@ -674,15 +687,17 @@ impl Supervisor {
             }
         }
 
-        let winit_tick_interval = Duration::from_millis(2);
-        let is_winit = backend.mode() == backend::BackendMode::Winit;
+        let mut foot_check_at = Instant::now() - Duration::from_secs(1);
 
         loop {
             let tick_started = Instant::now();
-            self.foot.tick();
-            if let Some(ref mut child) = startup_child {
-                if let Ok(Some(_)) = child.try_wait() {
-                    startup_child = None;
+            if foot_check_at.elapsed() >= Duration::from_millis(50) {
+                foot_check_at = Instant::now();
+                self.foot.tick();
+                if let Some(ref mut child) = startup_child {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        startup_child = None;
+                    }
                 }
             }
             // Check quit
@@ -720,19 +735,10 @@ impl Supervisor {
             backend.tick();
             self.foot.record_backend_tick(frame_started.elapsed());
 
-            // Tick the shell (DRM and headless block efficiently in calloop)
+            // Tick the shell (all backends block efficiently inside calloop)
             unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
 
-            let elapsed = tick_started.elapsed();
-            if is_winit {
-                if elapsed < winit_tick_interval {
-                    std::thread::sleep(winit_tick_interval - elapsed);
-                } else if elapsed > Duration::from_millis(16) {
-                    self.foot.record_frame_deadline_miss();
-                }
-            } else if elapsed > Duration::from_millis(40) {
-                self.foot.record_frame_deadline_miss();
-            }
+            let _ = tick_started;
         }
 
         if let Some(mut child) = startup_child.take() {
@@ -889,6 +895,8 @@ fn main() -> Result<()> {
     // Determine backend mode
     let backend_mode = if args.drm {
         backend::BackendMode::Drm
+    } else if args.headless_gpu {
+        backend::BackendMode::HeadlessGpu
     } else if args.headless {
         backend::BackendMode::Headless
     } else if args.winit {

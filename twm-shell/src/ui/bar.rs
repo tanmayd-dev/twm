@@ -102,6 +102,7 @@ impl BarState {
             "float" | "floating" | "><>" => "><>",
             "monocle" | "[m]" => "[M]",
             "grid" | "###" => "###",
+            "dwindle" | "[@]" => "[@]",
             _ => "[]=",
         }
     }
@@ -122,7 +123,39 @@ pub fn widget_label(widget: &BarWidget) -> String {
 pub fn widgets_start_x(width: i32, widgets: &[BarWidget]) -> i32 {
     let total_width: i32 = widgets
         .iter()
-        .map(|widget| (widget_label(widget).chars().count() as i32 * 6 + 12).max(30))
+        .map(|widget| {
+            let box_w = (widget_label(widget).chars().count() as i32 * 6 + 12).max(28);
+            box_w + 4
+        })
         .sum();
-    (width - 190 - total_width).max(300)
+    (width - 34 - total_width).max(300)
+}
+
+/// Geometry of a bar tag pill `[x, y, w, h]` for 0-based `index` (`0..9`).
+pub fn tag_pill_rect(bar_height: i32, index: usize) -> [i32; 4] {
+    let tag_y = ((bar_height - 18) / 2).max(1);
+    [6 + index as i32 * 24, tag_y, 20, 18]
+}
+
+/// Geometry of the bar layout symbol pill `[x, y, w, h]`.
+pub fn layout_pill_rect(bar_height: i32) -> [i32; 4] {
+    let tag_y = ((bar_height - 18) / 2).max(1);
+    [224, tag_y, 38, 18]
+}
+
+/// Exact pixel rectangles `[x, y, w, h]` for each visible status widget in the bar.
+pub fn widget_rects(width: i32, bar_height: i32, widgets: &[BarWidget]) -> Vec<(usize, [i32; 4])> {
+    let tag_y = ((bar_height - 18) / 2).max(1);
+    let mut x = widgets_start_x(width, widgets);
+    let mut out = Vec::with_capacity(widgets.len());
+    for (idx, widget) in widgets.iter().enumerate() {
+        let label_len = widget_label(widget).chars().count() as i32;
+        let box_w = (label_len * 6 + 12).max(28);
+        if x + box_w > width - 32 {
+            break;
+        }
+        out.push((idx, [x, tag_y, box_w, 18]));
+        x += box_w + 4;
+    }
+    out
 }

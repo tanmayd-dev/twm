@@ -362,6 +362,7 @@ mod tests {
             visible: true,
             floating_geometry: None,
             output_name: String::new(),
+            scratchpad: false,
         });
         state.focused_id = 1;
 

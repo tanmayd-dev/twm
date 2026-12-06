@@ -1,4 +1,4 @@
-//! dwl / dwm-style layout engine.
+//! dwl / dwm-style layout engine + dwindle spiral & configurable gaps.
 //!
 //! Implements:
 //! - `[]=` (Tile): Master-stack layout. Master window(s) occupy `mfact * width`,
@@ -6,6 +6,7 @@
 //! - `><>` (Float): Floating windows retain arbitrary `[x, y, w, h]` geometry.
 //! - `[M]` (Monocle): All visible windows maximized to the output work area (minus status bar).
 //! - `###` (Grid): Equal subdivision grid layout for multi-window overview.
+//! - `[@]` (Dwindle): Recursive binary Fibonacci spiral partitioning.
 
 use crate::WindowEntry;
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ pub enum LayoutKind {
     Float,
     Monocle,
     Grid,
+    Dwindle,
 }
 
 impl std::str::FromStr for LayoutKind {
@@ -28,6 +30,7 @@ impl std::str::FromStr for LayoutKind {
             "float" | "><>" | "floating" => Ok(LayoutKind::Float),
             "monocle" | "[m]" => Ok(LayoutKind::Monocle),
             "grid" | "###" => Ok(LayoutKind::Grid),
+            "dwindle" | "[@]" | "spiral" => Ok(LayoutKind::Dwindle),
             other => Err(format!("Unknown layout: {other}")),
         }
     }
@@ -46,6 +49,7 @@ impl LayoutKind {
             LayoutKind::Float => "float",
             LayoutKind::Monocle => "monocle",
             LayoutKind::Grid => "grid",
+            LayoutKind::Dwindle => "dwindle",
         }
     }
 
@@ -55,6 +59,7 @@ impl LayoutKind {
             LayoutKind::Float => "><>",
             LayoutKind::Monocle => "[M]",
             LayoutKind::Grid => "###",
+            LayoutKind::Dwindle => "[@]",
         }
     }
 }
@@ -81,6 +86,19 @@ impl WorkArea {
             height,
         }
     }
+
+    pub fn inset(self, pad: i32) -> Self {
+        if pad <= 0 {
+            return self;
+        }
+        let p = pad.min((self.width - 1) / 2).min((self.height - 1) / 2).max(0);
+        WorkArea {
+            x: self.x + p,
+            y: self.y + p,
+            width: (self.width - 2 * p).max(1),
+            height: (self.height - 2 * p).max(1),
+        }
+    }
 }
 
 /// Helper: evenly distribute `total` pixels across `count` partitions without rounding drift.
@@ -101,10 +119,31 @@ pub fn split_dimension(total: i32, count: usize) -> Vec<(i32, i32)> {
     res
 }
 
-/// Compute pixel-exact geometries for each visible window.
-///
-/// Output geometry is `[x, y, width, height]`.
-/// Bar reservation starts at `y = output_geometry[1] + bar_height`.
+fn default_floating_rect(work: WorkArea) -> [i32; 4] {
+    let w = (work.width * 3 / 5).max(400).min(work.width);
+    let h = (work.height * 3 / 5).max(300).min(work.height);
+    let x = work.x + (work.width - w) / 2;
+    let y = work.y + (work.height - h) / 2;
+    [x, y, w, h]
+}
+
+/// Apply inner gap inset to a tiled cell.
+#[inline]
+fn apply_cell_gap(rect: [i32; 4], gap: i32) -> [i32; 4] {
+    if gap <= 0 {
+        return rect;
+    }
+    let half = gap / 2;
+    let g2 = half * 2;
+    [
+        rect[0] + half,
+        rect[1] + half,
+        (rect[2] - g2).max(40),
+        (rect[3] - g2).max(40),
+    ]
+}
+
+/// Compute pixel-exact geometries for each visible window (zero gaps).
 pub fn calculate_geometries(
     layout: LayoutKind,
     windows: &[&WindowEntry],
@@ -113,17 +152,43 @@ pub fn calculate_geometries(
     mfact: f32,
     nmaster: u32,
 ) -> Vec<[i32; 4]> {
+    calculate_geometries_with_gaps(
+        layout,
+        windows,
+        output_geometry,
+        bar_height,
+        mfact,
+        nmaster,
+        0,
+        0,
+    )
+}
+
+/// Compute pixel-exact geometries for each visible window with inner/outer gaps.
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_geometries_with_gaps(
+    layout: LayoutKind,
+    windows: &[&WindowEntry],
+    output_geometry: [i32; 4],
+    bar_height: u32,
+    mfact: f32,
+    nmaster: u32,
+    gaps_inner: i32,
+    gaps_outer: i32,
+) -> Vec<[i32; 4]> {
     if windows.is_empty() {
         return Vec::new();
     }
 
-    let work = WorkArea::new(output_geometry, bar_height);
+    let raw_work = WorkArea::new(output_geometry, bar_height);
+    let work = if layout == LayoutKind::Monocle {
+        raw_work
+    } else {
+        raw_work.inset(gaps_outer)
+    };
     let mut results = vec![[0, 0, 0, 0]; windows.len()];
 
-    // Separate windows that bypass normal tiling:
-    // 1. Fullscreen windows cover the whole output area [0, 0, W, H]
-    // 2. Floating windows (when layout is NOT Float) keep their floating geometry
-    let mut tiled_indices = Vec::new();
+    let mut tiled_indices = Vec::with_capacity(windows.len());
 
     for (i, win) in windows.iter().enumerate() {
         if win.fullscreen {
@@ -133,11 +198,7 @@ pub fn calculate_geometries(
                 if win.geometry[2] > 0 && win.geometry[3] > 0 {
                     win.geometry
                 } else {
-                    let w = (work.width * 3 / 5).max(400).min(work.width);
-                    let h = (work.height * 3 / 5).max(300).min(work.height);
-                    let x = work.x + (work.width - w) / 2;
-                    let y = work.y + (work.height - h) / 2;
-                    [x, y, w, h]
+                    default_floating_rect(raw_work)
                 }
             });
         } else {
@@ -150,19 +211,23 @@ pub fn calculate_geometries(
     }
 
     let n = tiled_indices.len();
+    let cell_gap = if n <= 1 || layout == LayoutKind::Monocle {
+        0
+    } else {
+        gaps_inner
+    };
 
     match layout {
         LayoutKind::Tile => {
             let m_count = (nmaster as usize).max(1);
             if n <= m_count {
-                // All visible windows occupy master width (full work area)
                 let h_splits = split_dimension(work.height, n);
                 for (slot, &idx) in tiled_indices.iter().enumerate() {
                     let (y_off, h) = h_splits[slot];
-                    results[idx] = [work.x, work.y + y_off, work.width, h];
+                    results[idx] =
+                        apply_cell_gap([work.x, work.y + y_off, work.width, h], cell_gap);
                 }
             } else {
-                // Master-stack split
                 let master_w = ((work.width as f32) * mfact).round() as i32;
                 let stack_w = work.width - master_w;
 
@@ -172,20 +237,24 @@ pub fn calculate_geometries(
                 let master_h_splits = split_dimension(work.height, master_indices.len());
                 for (slot, &idx) in master_indices.iter().enumerate() {
                     let (y_off, h) = master_h_splits[slot];
-                    results[idx] = [work.x, work.y + y_off, master_w, h];
+                    results[idx] =
+                        apply_cell_gap([work.x, work.y + y_off, master_w, h], cell_gap);
                 }
 
                 let stack_h_splits = split_dimension(work.height, stack_indices.len());
                 for (slot, &idx) in stack_indices.iter().enumerate() {
                     let (y_off, h) = stack_h_splits[slot];
-                    results[idx] = [work.x + master_w, work.y + y_off, stack_w, h];
+                    results[idx] = apply_cell_gap(
+                        [work.x + master_w, work.y + y_off, stack_w, h],
+                        cell_gap,
+                    );
                 }
             }
         }
 
         LayoutKind::Monocle => {
             for &idx in &tiled_indices {
-                results[idx] = [work.x, work.y, work.width, work.height];
+                results[idx] = [raw_work.x, raw_work.y, raw_work.width, raw_work.height];
             }
         }
 
@@ -196,11 +265,7 @@ pub fn calculate_geometries(
                     if win.geometry[2] > 0 && win.geometry[3] > 0 {
                         win.geometry
                     } else {
-                        let w = (work.width * 3 / 5).max(400).min(work.width);
-                        let h = (work.height * 3 / 5).max(300).min(work.height);
-                        let x = work.x + (work.width - w) / 2;
-                        let y = work.y + (work.height - h) / 2;
-                        [x, y, w, h]
+                        default_floating_rect(raw_work)
                     }
                 });
             }
@@ -222,7 +287,30 @@ pub fn calculate_geometries(
                 let col_splits = split_dimension(work.width, windows_in_this_row);
                 let (x_off, w) = col_splits[c];
                 let (y_off, h) = row_splits[r];
-                results[idx] = [work.x + x_off, work.y + y_off, w, h];
+                results[idx] =
+                    apply_cell_gap([work.x + x_off, work.y + y_off, w, h], cell_gap);
+            }
+        }
+
+        LayoutKind::Dwindle => {
+            let mut rx = work.x;
+            let mut ry = work.y;
+            let mut rw = work.width;
+            let mut rh = work.height;
+            for (slot, &idx) in tiled_indices.iter().enumerate() {
+                if slot == n - 1 {
+                    results[idx] = apply_cell_gap([rx, ry, rw, rh], cell_gap);
+                } else if slot % 2 == 0 {
+                    let w1 = ((rw as f32) * mfact).round() as i32;
+                    results[idx] = apply_cell_gap([rx, ry, w1, rh], cell_gap);
+                    rx += w1;
+                    rw = (rw - w1).max(1);
+                } else {
+                    let h1 = ((rh as f32) * 0.5).round() as i32;
+                    results[idx] = apply_cell_gap([rx, ry, rw, h1], cell_gap);
+                    ry += h1;
+                    rh = (rh - h1).max(1);
+                }
             }
         }
     }
@@ -247,6 +335,7 @@ mod tests {
             visible: true,
             floating_geometry: None,
             output_name: String::new(),
+            scratchpad: false,
         }
     }
 
@@ -280,9 +369,7 @@ mod tests {
             1,
         );
         assert_eq!(geoms.len(), 2);
-        // Master gets 55% of 1920 = 1056 width
         assert_eq!(geoms[0], [0, 24, 1056, 1056]);
-        // Stack gets 1920 - 1056 = 864 width
         assert_eq!(geoms[1], [1056, 24, 864, 1056]);
     }
 
@@ -344,6 +431,25 @@ mod tests {
         assert_eq!(geoms[1], [960, 24, 960, 528]);
         assert_eq!(geoms[2], [0, 552, 960, 528]);
         assert_eq!(geoms[3], [960, 552, 960, 528]);
+    }
+
+    #[test]
+    fn test_dwindle_layout_three_windows() {
+        let w1 = make_test_window(1);
+        let w2 = make_test_window(2);
+        let w3 = make_test_window(3);
+        let windows = [&w1, &w2, &w3];
+        let geoms = calculate_geometries(
+            LayoutKind::Dwindle,
+            &windows,
+            [0, 0, 1920, 1080],
+            24,
+            0.55,
+            1,
+        );
+        assert_eq!(geoms[0], [0, 24, 1056, 1056]);
+        assert_eq!(geoms[1], [1056, 24, 864, 528]);
+        assert_eq!(geoms[2], [1056, 552, 864, 528]);
     }
 
     #[test]

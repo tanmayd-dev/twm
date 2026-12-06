@@ -132,6 +132,9 @@ pub struct ShellState {
     /// Virtual on-screen keyboard overlay state
     #[serde(default)]
     pub osk: crate::ui::osk::OskState,
+    /// Native system/power menu overlay state
+    #[serde(default)]
+    pub sysmenu: crate::ui::sysmenu::SysMenuState,
     /// Gamepad state
     #[serde(default)]
     pub gamepad: crate::input::gamepad::GamepadState,
@@ -144,11 +147,14 @@ pub struct ShellState {
     /// Flag indicating that toplevel geometries/states need reconfiguring
     #[serde(skip)]
     pub pending_configures: bool,
-    /// Starting geometries for the current 160 ms ease-out layout transition.
+    /// Starting geometries for the current ease-out layout transition.
     #[serde(skip)]
     pub animation_from: Vec<(u32, [i32; 4])>,
     #[serde(skip)]
     pub animation_started: Option<std::time::Instant>,
+    /// Invisible micro-animations, hover, and press feedback state.
+    #[serde(skip)]
+    pub ui_anim: crate::ui::anim::UiAnimations,
     /// Wakeup handle into `WaylandServer`'s calloop event loop.
     #[serde(skip)]
     pub wakeup: Option<smithay::reexports::calloop::ping::Ping>,
@@ -161,6 +167,18 @@ pub struct ShellState {
     /// Live GPU framebuffer screenshot request fulfilled on the compositor render pass.
     #[serde(skip)]
     pub pending_screenshot: Option<Arc<Mutex<PendingScreenshot>>>,
+    /// Real GPU frame render latencies (microseconds) when GPU backend is active.
+    #[serde(default)]
+    pub render_latencies_us: std::collections::VecDeque<u64>,
+    /// True when running on a GPU backend (DRM, Winit, or Headless-GPU).
+    #[serde(default)]
+    pub gpu_backend_active: bool,
+    /// Runtime configuration loaded from ~/.config/twm/config.
+    #[serde(default)]
+    pub runtime_config: crate::config::RuntimeConfig,
+    /// Live status-widget refresh signal shared with background status watcher.
+    #[serde(skip, default = "default_status_refresh")]
+    pub status_refresh: Arc<(Mutex<StatusControl>, std::sync::Condvar)>,
     /// Compile-time layout signature used to verify hot-reload ABI compatibility.
     #[serde(default)]
     pub abi_version: u64,
@@ -202,6 +220,23 @@ pub(crate) fn check_handoff_abi(state: &ShellState) -> bool {
     state.wayland_server_ptr == 0 || state.abi_version == shell_abi_version()
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StatusControl {
+    pub seq: u64,
+    pub stop: bool,
+}
+
+pub fn default_status_refresh() -> Arc<(Mutex<StatusControl>, std::sync::Condvar)> {
+    Arc::new((Mutex::new(StatusControl::default()), std::sync::Condvar::new()))
+}
+
+pub fn signal_status_refresh(ctrl: &Arc<(Mutex<StatusControl>, std::sync::Condvar)>) {
+    if let Ok(mut guard) = ctrl.0.lock() {
+        guard.seq = guard.seq.wrapping_add(1);
+    }
+    ctrl.1.notify_all();
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct OutputLayoutInfo {
     pub name: String,
@@ -241,11 +276,15 @@ fn default_gamepad_mode() -> String {
 
 impl ShellState {
     pub fn new() -> Self {
+        let runtime_config = crate::config::RuntimeConfig::load();
+        let mut bar = crate::ui::bar::BarState::new(1920);
+        bar.visible = runtime_config.bar_visible;
+        bar.geometry[3] = runtime_config.bar_height as i32;
         ShellState {
             active_tags: 1, // tag 1 active by default
             windows: Vec::new(),
             focused_id: 0,
-            layout: "tile".to_string(),
+            layout: runtime_config.default_layout.clone(),
             power_mode: "desktop".to_string(),
             direct_scanout: false,
             game_candidate: None,
@@ -260,10 +299,10 @@ impl ShellState {
             output: default_output(),
             output_size: default_output_size(),
             status: default_status(),
-            mfact: default_mfact(),
-            nmaster: default_nmaster(),
+            mfact: runtime_config.mfact,
+            nmaster: runtime_config.nmaster,
             focus_stack: Vec::new(),
-            bar: crate::ui::bar::BarState::new(1920),
+            bar,
             dock: crate::ui::dock::DockState::new(1920, 1080),
             spotlight: crate::ui::spotlight::SpotlightState::new(1920, 1080),
             battery: crate::ui::battery::BatteryState::new(),
@@ -273,18 +312,28 @@ impl ShellState {
             input_injection_active: false,
             radial_menu: crate::ui::radial::RadialMenuState::new(),
             osk: crate::ui::osk::OskState::new(1920, 1080),
+            sysmenu: crate::ui::sysmenu::SysMenuState::new(1920, 1080),
             gamepad: crate::input::gamepad::GamepadState::new(),
             tablet: crate::input::tablet::TabletState::new(),
             pending_closes: Vec::new(),
             pending_configures: false,
             animation_from: Vec::new(),
             animation_started: None,
+            ui_anim: crate::ui::anim::UiAnimations::default(),
             wakeup: None,
             work_area: None,
             outputs: Vec::new(),
             pending_screenshot: None,
+            render_latencies_us: std::collections::VecDeque::with_capacity(600),
+            gpu_backend_active: false,
+            runtime_config,
+            status_refresh: default_status_refresh(),
             abi_version: shell_abi_version(),
         }
+    }
+
+    pub fn request_status_refresh(&self) {
+        signal_status_refresh(&self.status_refresh);
     }
 
     pub fn wake_compositor(&self) {
@@ -302,21 +351,81 @@ impl ShellState {
 
     pub fn effective_bar_height(&self) -> u32 {
         if self.bar.visible {
-            crate::config::BAR_HEIGHT
+            self.runtime_config.bar_height
         } else {
             0
         }
     }
 
+    pub fn animation_duration_secs(&self) -> f32 {
+        (self.runtime_config.animation_ms as f32 / 1000.0).max(0.001)
+    }
+
+    #[inline]
+    pub fn anim_scale(&self) -> f32 {
+        crate::ui::anim::UiAnimations::scale_from_ms(self.runtime_config.animation_ms)
+    }
+
+    /// Synchronize transient UI micro-animations against current shell state.
+    pub fn sync_ui_animations(&mut self, now: std::time::Instant) {
+        let scale = self.anim_scale();
+        let any_fullscreen = self
+            .windows
+            .iter()
+            .any(|w| w.fullscreen && w.visible);
+        let visible_windows = self
+            .windows
+            .iter()
+            .filter(|w| crate::wm::is_entry_visible(w, self.active_tags))
+            .count();
+        let bar_wanted = !any_fullscreen && self.bar.visible;
+        let dock_wanted = self.dock.is_visible(visible_windows);
+        let spotlight_wanted = self.spotlight.visible;
+        let sysmenu_wanted = self.sysmenu.visible;
+        let radial_wanted = self.radial_menu.visible;
+        let osk_wanted = self.osk.visible;
+        let battery_wanted = self.battery.perimeter_border.active;
+        let focused_id = self.focused_id;
+        let sysmenu_sel = self.sysmenu.selected_index;
+        let spotlight_sel = self.spotlight.selected_index;
+
+        self.ui_anim.sync_state(
+            now,
+            scale,
+            bar_wanted,
+            dock_wanted,
+            spotlight_wanted,
+            sysmenu_wanted,
+            radial_wanted,
+            osk_wanted,
+            battery_wanted,
+            focused_id,
+            sysmenu_sel,
+            spotlight_sel,
+        );
+    }
+
+    /// True if any window geometry transition or invisible UI micro-animation is active.
+    pub fn is_animating(&self, now: std::time::Instant) -> bool {
+        if self.runtime_config.animation_ms == 0 {
+            return false;
+        }
+        self.animation_started.is_some() || self.ui_anim.is_active(now, self.anim_scale())
+    }
+
     pub fn animated_geometry(&self, window: &WindowEntry, now: std::time::Instant) -> [i32; 4] {
+        if self.runtime_config.animation_ms == 0 {
+            return window.geometry;
+        }
         let Some(started) = self.animation_started else {
             return window.geometry;
         };
         let Some((_, from)) = self.animation_from.iter().find(|(id, _)| *id == window.id) else {
             return window.geometry;
         };
-        let progress = (now.duration_since(started).as_secs_f32() / 0.16).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - progress) * (1.0 - progress);
+        let progress =
+            (now.duration_since(started).as_secs_f32() / self.animation_duration_secs()).clamp(0.0, 1.0);
+        let eased = crate::ui::anim::ease_out_cubic(progress);
         std::array::from_fn(|i| {
             (from[i] as f32 + (window.geometry[i] - from[i]) as f32 * eased).round() as i32
         })
@@ -340,6 +449,9 @@ pub struct WindowEntry {
     /// Output connector/name owning this window in multi-output setups (empty = primary).
     #[serde(default)]
     pub output_name: String,
+    /// True if window is hidden in the compositor scratchpad.
+    #[serde(default)]
+    pub scratchpad: bool,
 }
 
 fn default_true() -> bool {
@@ -667,6 +779,7 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         return std::ptr::null_mut();
     }
     shell_state.abi_version = shell_abi_version();
+    shell_state.runtime_config = crate::config::RuntimeConfig::load();
     shell_state.reload_count += 1;
     shell_state.bar.close_button_rect = [shell_state.output_size[0] - 25, 2, 22, 20];
     info!(
@@ -683,6 +796,7 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         .unwrap_or_else(crate::ipc::server::ipc_socket_path);
 
     let wayland_server_ptr = shell_state.wayland_server_ptr;
+    let gpu_active = shell_state.gpu_backend_active;
 
     let state_arc = Arc::new(Mutex::new(shell_state));
     let observer = Arc::new(ObserverHub::new());
@@ -695,14 +809,16 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
 
     // Reattach live WaylandServer if preserved across reload
     if wayland_server_ptr != 0 {
+        if gpu_active {
+            // Re-populate Smithay's per-.so EGL FFI table before touching live
+            // EGLContext/EGLDisplay/GlesRenderer objects owned by WaylandServer.
+            if let Err(e) = smithay::backend::egl::ffi::make_sure_egl_is_loaded() {
+                error!("Failed to load EGL FFI symbols during hot-reload resume: {e:?}");
+            }
+        }
         let srv_ptr = wayland_server_ptr as *mut WaylandServer;
         unsafe {
-            (*srv_ptr).state.shell_state = Arc::clone(&state_arc);
-            (*srv_ptr).state.observer = Arc::clone(&observer);
-            (*srv_ptr).state.needs_render = true;
-            if let Ok(mut s) = state_arc.lock() {
-                s.wakeup = Some((*srv_ptr).wakeup_ping.clone());
-            }
+            (*srv_ptr).reattach_shell_state(Arc::clone(&state_arc), Arc::clone(&observer));
         }
         handle.wayland_server = Some(srv_ptr);
         info!("WaylandServer successfully reattached after hot-reload.");

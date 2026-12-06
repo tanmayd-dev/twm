@@ -64,6 +64,11 @@ enum Command {
         #[command(subcommand)]
         action: Option<OskSubcommand>,
     },
+    /// Native system menu overlay control
+    Sysmenu {
+        #[command(subcommand)]
+        action: Option<SysmenuSubcommand>,
+    },
     /// Trigger a zero-downtime hot reload
     Reload,
     /// Gracefully quit the compositor
@@ -150,9 +155,18 @@ enum DispatchSubcommand {
     SetMaster { id: Option<u32> },
     /// Set the active layout
     SetLayout {
-        /// tile | float | monocle | grid
+        /// tile | float | monocle | grid | dwindle
         layout: String,
     },
+    /// Set inner and outer window gaps
+    SetGaps {
+        inner: i32,
+        outer: i32,
+    },
+    /// Move focused window to/from scratchpad
+    ScratchpadMove,
+    /// Toggle scratchpad window visibility
+    ScratchpadToggle,
     /// Tag (workspace) operations
     Tag {
         #[command(subcommand)]
@@ -216,6 +230,13 @@ enum OskSubcommand {
     Toggle,
     Navigate { d_row: i32, d_col: i32 },
     Press,
+}
+
+#[derive(Subcommand, Debug)]
+enum SysmenuSubcommand {
+    Show,
+    Hide,
+    Toggle,
 }
 
 #[derive(Subcommand, Debug)]
@@ -316,6 +337,11 @@ enum BarSubcommand {
 fn socket_path(override_path: Option<&PathBuf>) -> PathBuf {
     if let Some(p) = override_path {
         return p.clone();
+    }
+    if let Ok(sock) = env::var("TWM_IPC_SOCKET") {
+        if !sock.is_empty() {
+            return PathBuf::from(sock);
+        }
     }
     if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir).join("twm-ipc.sock");
@@ -441,6 +467,15 @@ fn main() -> Result<()> {
                 DispatchSubcommand::SetLayout { layout } => {
                     json!({"action": "set_layout", "layout": layout})
                 }
+                DispatchSubcommand::SetGaps { inner, outer } => {
+                    json!({"action": "set_gaps", "inner": inner, "outer": outer})
+                }
+                DispatchSubcommand::ScratchpadMove => {
+                    json!({"action": "scratchpad_move"})
+                }
+                DispatchSubcommand::ScratchpadToggle => {
+                    json!({"action": "scratchpad_toggle"})
+                }
                 DispatchSubcommand::Tag { op } => match op {
                     TagSubcommand::View { tag } => {
                         json!({"action": "tag", "op": "view", "tag": tag})
@@ -517,6 +552,17 @@ fn main() -> Result<()> {
                 None => json!({"op": "status"}),
             };
             let resp = send_request(&sock, "osk", params)?;
+            pretty_print(&resp);
+        }
+
+        // ---- System menu ----
+        Command::Sysmenu { action } => {
+            let params = match action {
+                Some(SysmenuSubcommand::Show) => json!({"op": "show"}),
+                Some(SysmenuSubcommand::Hide) => json!({"op": "hide"}),
+                Some(SysmenuSubcommand::Toggle) | None => json!({"op": "toggle"}),
+            };
+            let resp = send_request(&sock, "sysmenu", params)?;
             pretty_print(&resp);
         }
 

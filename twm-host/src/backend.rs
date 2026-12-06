@@ -13,6 +13,8 @@ pub enum BackendMode {
     Headless = 1,
     /// Render into an existing Wayland/X11 window (nested)
     Winit = 2,
+    /// Offscreen GPU-accelerated GBM/EGL/GLES compositor (60Hz virtual output)
+    HeadlessGpu = 3,
 }
 
 /// Headless backend utilizing Smithay's Pixman CPU renderer.
@@ -31,10 +33,7 @@ impl HeadlessBackend {
         Ok(HeadlessBackend { renderer, size })
     }
 
-    /// Run frame / render dispatch cycle.
-    pub fn tick(&mut self) {
-        // Frame pacing / headless rendering cycle
-    }
+    pub fn tick(&mut self) {}
 }
 
 /// Winit nested backend (renders inside an existing Wayland or X11 window).
@@ -43,8 +42,6 @@ pub struct WinitBackend {}
 
 impl WinitBackend {
     pub fn new() -> Result<Self> {
-        // The shell owns the nested graphics backend alongside Wayland surfaces,
-        // so the host supervisor does not create a second window here.
         info!("Selecting Winit nested backend; graphics are initialized by the shell");
         Ok(WinitBackend {})
     }
@@ -62,9 +59,20 @@ impl DrmBackend {
         Ok(DrmBackend)
     }
 
-    pub fn tick(&mut self) {
-        // Events are handled via the notifier if needed
+    pub fn tick(&mut self) {}
+}
+
+/// Marker for the offscreen GBM/EGL GPU headless backend, owned by the shell.
+#[allow(dead_code)]
+pub struct HeadlessGpuBackend;
+
+impl HeadlessGpuBackend {
+    pub fn new() -> Result<Self> {
+        info!("Selecting HeadlessGpu backend; the shell initializes GBM/EGL offscreen rendering");
+        Ok(HeadlessGpuBackend)
     }
+
+    pub fn tick(&mut self) {}
 }
 
 /// A type-erased handle to whatever backend is active.
@@ -72,6 +80,7 @@ pub enum BackendHandle {
     Headless(HeadlessBackend),
     Winit(WinitBackend),
     Drm(DrmBackend),
+    HeadlessGpu(HeadlessGpuBackend),
 }
 
 impl BackendHandle {
@@ -80,24 +89,26 @@ impl BackendHandle {
             BackendMode::Headless => Ok(BackendHandle::Headless(HeadlessBackend::new()?)),
             BackendMode::Winit => Ok(BackendHandle::Winit(WinitBackend::new()?)),
             BackendMode::Drm => Ok(BackendHandle::Drm(DrmBackend::new()?)),
+            BackendMode::HeadlessGpu => Ok(BackendHandle::HeadlessGpu(HeadlessGpuBackend::new()?)),
         }
     }
 
-    /// Drive one frame / event dispatch cycle.
+    #[allow(dead_code)]
     pub fn mode(&self) -> BackendMode {
         match self {
             BackendHandle::Headless(_) => BackendMode::Headless,
             BackendHandle::Winit(_) => BackendMode::Winit,
             BackendHandle::Drm(_) => BackendMode::Drm,
+            BackendHandle::HeadlessGpu(_) => BackendMode::HeadlessGpu,
         }
     }
 
-    /// Drive one frame / event dispatch cycle.
     pub fn tick(&mut self) {
         match self {
             BackendHandle::Headless(b) => b.tick(),
             BackendHandle::Winit(b) => b.tick(),
             BackendHandle::Drm(b) => b.tick(),
+            BackendHandle::HeadlessGpu(b) => b.tick(),
         }
     }
 }

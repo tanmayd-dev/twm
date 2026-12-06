@@ -242,7 +242,7 @@ pub(crate) fn complete_screencopy(
                 .render(&mut target, output_size, Transform::Normal)
                 .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
             frame
-                .clear(Color32F::new(0.08, 0.10, 0.14, 1.0), &[full_damage])
+                .clear(Color32F::new(0.157, 0.161, 0.137, 1.0), &[full_damage])
                 .map_err(|e| anyhow::anyhow!("clear failed: {e:?}"))?;
             let _ = draw_render_elements(&mut frame, 1.0, elements, &[full_damage])
                 .map_err(|e| anyhow::anyhow!("draw_render_elements failed: {e:?}"))?;
@@ -329,7 +329,7 @@ pub(crate) fn capture_png_to_path(
             .render(&mut target, output_size, Transform::Normal)
             .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
         frame
-            .clear(Color32F::new(0.08, 0.10, 0.14, 1.0), &[full_damage])
+            .clear(Color32F::new(0.157, 0.161, 0.137, 1.0), &[full_damage])
             .map_err(|e| anyhow::anyhow!("clear failed: {e:?}"))?;
         let _ = draw_render_elements(&mut frame, 1.0, elements, &[full_damage])
             .map_err(|e| anyhow::anyhow!("draw_render_elements failed: {e:?}"))?;

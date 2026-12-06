@@ -9,6 +9,7 @@
 //! - `osk`: Gamepad-navigable virtual on-screen keyboard overlay
 //! - `render`: In-memory framebuffer compositing and PNG screenshot capture
 
+pub mod anim;
 pub mod bar;
 pub mod battery;
 pub mod dock;
@@ -16,10 +17,13 @@ pub mod osk;
 pub mod radial;
 pub mod render;
 pub mod spotlight;
+pub mod sysmenu;
 
+pub use anim::{HoverTarget, UiAnimations};
 pub use bar::BarState;
 pub use battery::BatteryState;
 pub use dock::DockState;
 pub use osk::OskState;
 pub use radial::RadialMenuState;
 pub use spotlight::SpotlightState;
+pub use sysmenu::SysMenuState;

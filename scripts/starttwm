@@ -7,6 +7,11 @@ export QT_WAYLAND_DISABLE_WINDOWDECORATION=1
 export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-twm:wlroots}"
 export MOZ_ENABLE_WAYLAND=1
 export _JAVA_AWT_WM_NONREPARENTING=1
+# Ask toolkit clients to use their dark color scheme for this session.
+export GTK_THEME="${GTK_THEME:-Adwaita:dark}"
+export COLOR_SCHEME="${COLOR_SCHEME:-prefer-dark}"
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-qt5ct}"
+export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 install_prefix="$(dirname -- "$script_dir")"
 default_shell_lib="$install_prefix/lib/libtwm_shell.so"
@@ -42,7 +47,7 @@ backend_selected=0
 startup_selected=0
 for arg in "$@"; do
     case "$arg" in
-        --drm|--winit|--headless) backend_selected=1 ;;
+        --drm|--winit|--headless|--headless-gpu) backend_selected=1 ;;
         --startup|-s|--startup=*) startup_selected=1 ;;
     esac
 done
@@ -54,8 +59,8 @@ fi
 if (( backend_selected )); then
     exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"
 else
-    # Keep redirected starts inside an existing graphical session by default.
-    if [ -t 0 ]; then
+    # Keep nested launches inside an existing graphical session by default.
+    if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" && -t 0 ]]; then
         exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"
     else
         exec "$host" --winit --shell-lib "$TWM_SHELL_LIB" "$@"

@@ -1,10 +1,10 @@
-//! Window manager core: Tag bitmask system, focus stack, and layout dispatch.
+//! Window manager core: Tag bitmask system, focus stack, scratchpad, and layout dispatch.
 //!
 //! # 9-Tag Bitmask System
 //! - Tags 1..=9 correspond to bits `1 << 0` through `1 << 8`.
 //! - Each window has a `tag` bitmask indicating which tag(s) it belongs to.
 //! - The compositor maintains `active_tags` representing the active view mask.
-//! - A window is visible if `(window.tag & active_tags) != 0`.
+//! - A window is visible if `(window.tag & active_tags) != 0` and not hidden in scratchpad.
 //!
 //! # Focus Stack
 //! - Tracks most recently used (MRU) focus history.
@@ -21,6 +21,11 @@ use std::sync::Arc;
 /// Check if a window is visible under the given active tag mask.
 pub fn is_window_visible(window_tag_mask: u32, active_tag_mask: u32) -> bool {
     (window_tag_mask & active_tag_mask) != 0
+}
+
+#[inline]
+pub fn is_entry_visible(w: &WindowEntry, active_tag_mask: u32) -> bool {
+    !w.scratchpad && is_window_visible(w.tag, active_tag_mask)
 }
 
 /// Convert a 1-based tag number (1..=9) to a bitmask `1 << (tag - 1)`.
@@ -52,15 +57,14 @@ pub fn find_top_visible(
 ) -> Option<u32> {
     for &id in focus_stack {
         if let Some(w) = windows.iter().find(|w| w.id == id) {
-            if is_window_visible(w.tag, active_tags) {
+            if is_entry_visible(w, active_tags) {
                 return Some(id);
             }
         }
     }
-    // Fallback: first visible window in windows list
     windows
         .iter()
-        .find(|w| is_window_visible(w.tag, active_tags))
+        .find(|w| is_entry_visible(w, active_tags))
         .map(|w| w.id)
 }
 
@@ -103,19 +107,22 @@ pub fn update_focus(
 /// Compute the client surface geometry inside a window's outer slot `rect`.
 ///
 /// Fullscreen windows occupy the full slot without borders; normal tiled and
-/// floating windows are inset by `BORDER_WIDTH` on every edge so borders
+/// floating windows are inset by `border_width` on every edge so borders
 /// frame the surface without overlapping client pixels.
-pub fn client_geometry(rect: [i32; 4], fullscreen: bool) -> [i32; 4] {
-    if fullscreen {
+pub fn client_geometry_with_border(rect: [i32; 4], fullscreen: bool, border_width: i32) -> [i32; 4] {
+    if fullscreen || border_width <= 0 {
         return rect;
     }
-    let bw = crate::config::BORDER_WIDTH as i32;
     [
-        rect[0] + bw,
-        rect[1] + bw,
-        (rect[2] - 2 * bw).max(1),
-        (rect[3] - 2 * bw).max(1),
+        rect[0] + border_width,
+        rect[1] + border_width,
+        (rect[2] - 2 * border_width).max(1),
+        (rect[3] - 2 * border_width).max(1),
     ]
+}
+
+pub fn client_geometry(rect: [i32; 4], fullscreen: bool) -> [i32; 4] {
+    client_geometry_with_border(rect, fullscreen, crate::config::BORDER_WIDTH as i32)
 }
 
 /// Effective output rectangle and bar height for one monitor's layout pass.
@@ -130,7 +137,65 @@ fn layout_area_for(rect: [i32; 4], work_area: Option<[i32; 4]>, bar_h: u32) -> (
     }
 }
 
-/// Apply `calculate_geometries` to a subset of `state.windows` indices.
+/// Predict the tiled client geometry for a newly opening window so the very first
+/// `xdg_toplevel.configure` already carries the exact final tiled dimensions.
+pub fn predict_next_client_size(state: &ShellState) -> [i32; 2] {
+    let bar_h = state.effective_bar_height();
+    let rect = state
+        .outputs
+        .iter()
+        .find(|o| o.name == state.output)
+        .or_else(|| state.outputs.first())
+        .map(|o| o.rect)
+        .unwrap_or_else(|| state.output_geometry());
+    let work_area = state
+        .outputs
+        .iter()
+        .find(|o| o.name == state.output)
+        .or_else(|| state.outputs.first())
+        .and_then(|o| o.work_area)
+        .or(state.work_area);
+    let (area, eff_bar) = layout_area_for(rect, work_area, bar_h);
+    let layout_kind: LayoutKind = state.layout.parse().unwrap_or(LayoutKind::Tile);
+    let dummy = WindowEntry {
+        id: u32::MAX,
+        tag: state.active_tags.max(1),
+        visible: true,
+        output_name: state.output.clone(),
+        ..WindowEntry::default()
+    };
+    let mut refs: Vec<&WindowEntry> = state
+        .windows
+        .iter()
+        .filter(|w| is_entry_visible(w, state.active_tags))
+        .collect();
+    refs.push(&dummy);
+    let computed = layout::calculate_geometries_with_gaps(
+        layout_kind,
+        &refs,
+        area,
+        eff_bar,
+        state.mfact,
+        state.nmaster,
+        state.runtime_config.gaps_inner,
+        state.runtime_config.gaps_outer,
+    );
+    let slot = computed.last().copied().unwrap_or(area);
+    let bw = effective_border_width(state, refs.len(), layout_kind);
+    let client = client_geometry_with_border(slot, false, bw);
+    [client[2].max(1), client[3].max(1)]
+}
+
+pub fn effective_border_width(state: &ShellState, visible_tiled_count: usize, layout: LayoutKind) -> i32 {
+    if state.runtime_config.smart_borders && (visible_tiled_count <= 1 || layout == LayoutKind::Monocle) {
+        0
+    } else {
+        state.runtime_config.border_width as i32
+    }
+}
+
+/// Apply `calculate_geometries_with_gaps` to a subset of `state.windows` indices.
+#[allow(clippy::too_many_arguments)]
 fn apply_layout_indices(
     layout_kind: LayoutKind,
     windows: &mut [WindowEntry],
@@ -139,18 +204,22 @@ fn apply_layout_indices(
     bar_height: u32,
     mfact: f32,
     nmaster: u32,
+    gaps_inner: i32,
+    gaps_outer: i32,
 ) {
     if indices.is_empty() {
         return;
     }
     let refs: Vec<&WindowEntry> = indices.iter().map(|&i| &windows[i]).collect();
-    let computed = layout::calculate_geometries(
+    let computed = layout::calculate_geometries_with_gaps(
         layout_kind,
         &refs,
         output_geometry,
         bar_height,
         mfact,
         nmaster,
+        gaps_inner,
+        gaps_outer,
     );
     for (slot, &win_idx) in indices.iter().enumerate() {
         windows[win_idx].geometry = computed[slot];
@@ -186,7 +255,7 @@ pub fn recompute_current_layout(state: &mut ShellState) {
     let layout_kind: LayoutKind = state.layout.parse().unwrap_or(LayoutKind::Tile);
 
     for w in state.windows.iter_mut() {
-        w.visible = is_window_visible(w.tag, state.active_tags);
+        w.visible = is_entry_visible(w, state.active_tags);
     }
 
     let outputs = state.outputs.clone();
@@ -202,14 +271,13 @@ pub fn recompute_current_layout(state: &mut ShellState) {
                 if !w.visible {
                     return false;
                 }
-                let belongs = if w.output_name.is_empty()
+                if w.output_name.is_empty()
                     || !outputs.iter().any(|candidate| candidate.name == w.output_name)
                 {
                     &out.name == primary_name
                 } else {
                     w.output_name == out.name
-                };
-                belongs
+                }
             })
             .map(|(i, _)| i)
             .collect();
@@ -228,6 +296,8 @@ pub fn recompute_current_layout(state: &mut ShellState) {
             eff_bar,
             state.mfact,
             state.nmaster,
+            state.runtime_config.gaps_inner,
+            state.runtime_config.gaps_outer,
         );
     }
 
@@ -246,6 +316,12 @@ fn finish_layout_animation(
     previous_geometries: &[(u32, [i32; 4])],
     now: std::time::Instant,
 ) {
+    if state.runtime_config.animation_ms == 0 {
+        state.animation_from.clear();
+        state.animation_started = None;
+        state.pending_configures = true;
+        return;
+    }
     state.animation_from = state
         .windows
         .iter()
@@ -254,7 +330,8 @@ fn finish_layout_animation(
                 .iter()
                 .find(|(id, _)| *id == window.id)?
                 .1;
-            (from != window.geometry).then_some((window.id, from))
+            // Do not animate freshly created [0,0,0,0] or unchanged geometries
+            (from != window.geometry && from[2] > 0 && from[3] > 0).then_some((window.id, from))
         })
         .collect();
     state.animation_started = (!state.animation_from.is_empty()).then_some(now);
@@ -271,12 +348,10 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
         .collect();
     let layout_kind: LayoutKind = state.layout.parse().unwrap_or(LayoutKind::Tile);
 
-    // Update visibility flags
     for w in state.windows.iter_mut() {
-        w.visible = is_window_visible(w.tag, state.active_tags);
+        w.visible = is_entry_visible(w, state.active_tags);
     }
 
-    // Collect visible windows
     let visible_indices: Vec<usize> = state
         .windows
         .iter()
@@ -300,6 +375,8 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
         bar_height,
         state.mfact,
         state.nmaster,
+        state.runtime_config.gaps_inner,
+        state.runtime_config.gaps_outer,
     );
 
     finish_layout_animation(state, &previous_geometries, now);
@@ -315,7 +392,7 @@ mod tests {
             id: 1,
             title: "Win 1".to_string(),
             app_id: "app1".to_string(),
-            tag: 1, // tag 1
+            tag: 1,
             geometry: [0, 0, 0, 0],
             floating: false,
             fullscreen: false,
@@ -323,12 +400,13 @@ mod tests {
             visible: true,
             floating_geometry: None,
             output_name: String::new(),
+            scratchpad: false,
         });
         s.windows.push(WindowEntry {
             id: 2,
             title: "Win 2".to_string(),
             app_id: "app2".to_string(),
-            tag: 2, // tag 2 (bitmask 2)
+            tag: 2,
             geometry: [0, 0, 0, 0],
             floating: false,
             fullscreen: false,
@@ -336,6 +414,7 @@ mod tests {
             visible: true,
             floating_geometry: None,
             output_name: String::new(),
+            scratchpad: false,
         });
         s
     }
@@ -345,16 +424,13 @@ mod tests {
         let mut s = make_test_state();
         let obs = Arc::new(ObserverHub::new());
 
-        // Both windows in focus stack: [2, 1]
         push_focus(&mut s.focus_stack, 1);
         push_focus(&mut s.focus_stack, 2);
 
-        // When active_tags = 1 (tag 1 only)
         s.active_tags = 1;
         update_focus(&mut s, &obs, None);
         assert_eq!(s.focused_id, 1, "Win 1 should be focused on tag 1");
 
-        // Switch to tag 2
         s.active_tags = 2;
         update_focus(&mut s, &obs, None);
         assert_eq!(s.focused_id, 2, "Win 2 should be focused on tag 2");
@@ -363,7 +439,7 @@ mod tests {
     #[test]
     fn test_recompute_layout_updates_geometries() {
         let mut s = make_test_state();
-        s.active_tags = 1 | 2; // both tags active
+        s.active_tags = 1 | 2;
         recompute_layout(&mut s, [0, 0, 1920, 1080], 24);
 
         assert_eq!(s.windows[0].geometry, [0, 24, 1056, 1056]);
@@ -385,12 +461,13 @@ mod tests {
             visible: true,
             floating_geometry: None,
             output_name: String::new(),
+            scratchpad: false,
         });
         recompute_layout(&mut s, [0, 0, 1920, 1080], 24);
         let target = s.windows[0].geometry;
         let half = s.animated_geometry(
             &s.windows[0],
-            std::time::Instant::now() + std::time::Duration::from_millis(80),
+            std::time::Instant::now() + std::time::Duration::from_millis(40),
         );
         assert_eq!(s.animation_from[0].1, [300, 200, 500, 400]);
         assert_ne!(half, target);

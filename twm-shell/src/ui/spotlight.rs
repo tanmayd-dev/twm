@@ -1,10 +1,13 @@
 //! Spotlight HUD (`twm-shell/src/ui/spotlight.rs`)
 //!
 //! Modal floating overlay centered on screen (`[x, y, 600, 320]`).
-//! Triggered via `twmctl spotlight show|hide|toggle|query "<text>"`.
-//! Filters applications, active windows, and evaluates calculator expressions.
+//! Triggered via `twmctl spotlight show|hide|toggle|query "<text>"` or `Super+Shift+P`.
+//! Filters installed XDG `.desktop` applications, active windows, and evaluates math expressions.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::OnceLock;
 
 /// Matching candidate returned by Spotlight query.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,48 +25,134 @@ pub struct SpotlightCandidate {
 /// Static catalog item for installed applications.
 #[derive(Debug, Clone)]
 pub struct AppEntry {
-    pub name: &'static str,
-    pub exec: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub exec: String,
+    pub description: String,
+    pub search_blob: String,
 }
 
-pub const APP_CATALOG: &[AppEntry] = &[
-    AppEntry {
-        name: "Foot Terminal",
-        exec: "foot",
-        description: "Fast, lightweight Wayland terminal emulator",
-    },
-    AppEntry {
-        name: "Zen Browser",
-        exec: "zen",
-        description: "Focused and extensible modern web browser",
-    },
-    AppEntry {
-        name: "Files",
-        exec: "files",
-        description: "File manager and directory browser",
-    },
-    AppEntry {
-        name: "Krita",
-        exec: "krita",
-        description: "Digital painting and creative sketching studio",
-    },
-    AppEntry {
-        name: "Steam",
-        exec: "steam",
-        description: "Gaming platform and Proton runner",
-    },
-    AppEntry {
-        name: "PineconeMC",
-        exec: "pineconemc",
-        description: "Voxel game sandbox client",
-    },
-    AppEntry {
-        name: "Htop",
-        exec: "htop",
-        description: "Interactive system process viewer",
-    },
+pub const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
+    ("Foot Terminal", "foot", "Fast, lightweight Wayland terminal emulator"),
+    ("Zen Browser", "zen-browser", "Focused and extensible modern web browser"),
+    ("Files", "nautilus", "File manager and directory browser"),
+    ("Krita", "krita", "Digital painting and creative sketching studio"),
+    ("Steam", "steam", "Gaming platform and Proton runner"),
+    ("PineconeMC", "pineconemc", "Voxel game sandbox client"),
+    ("Htop", "foot -e htop", "Interactive system process viewer"),
 ];
+
+static DESKTOP_CATALOG: OnceLock<Vec<AppEntry>> = OnceLock::new();
+
+fn clean_exec_field(raw: &str) -> String {
+    let mut out = Vec::new();
+    for tok in raw.split_whitespace() {
+        if tok.starts_with('%') && tok.len() == 2 {
+            continue;
+        }
+        out.push(tok);
+    }
+    out.join(" ")
+}
+
+fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<AppEntry>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut in_entry = false;
+        let mut name = None;
+        let mut exec = None;
+        let mut comment = None;
+        let mut keywords = None;
+        let mut no_display = false;
+        let mut hidden = false;
+        let mut entry_type = String::new();
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_entry = trimmed == "[Desktop Entry]";
+                continue;
+            }
+            if !in_entry || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                match k.trim() {
+                    "Type" => entry_type = v.trim().to_string(),
+                    "Name" if name.is_none() => name = Some(v.trim().to_string()),
+                    "Exec" if exec.is_none() => exec = Some(clean_exec_field(v.trim())),
+                    "Comment" if comment.is_none() => comment = Some(v.trim().to_string()),
+                    "Keywords" if keywords.is_none() => keywords = Some(v.trim().to_string()),
+                    "NoDisplay" => no_display = v.trim().eq_ignore_ascii_case("true"),
+                    "Hidden" => hidden = v.trim().eq_ignore_ascii_case("true"),
+                    _ => {}
+                }
+            }
+        }
+        if no_display || hidden || (!entry_type.is_empty() && entry_type != "Application") {
+            continue;
+        }
+        if let (Some(name), Some(exec)) = (name, exec) {
+            if exec.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let desc = comment.unwrap_or_else(|| exec.clone());
+            let kw = keywords.unwrap_or_default();
+            let search_blob = format!(
+                "{} {} {} {}",
+                name.to_ascii_lowercase(),
+                exec.to_ascii_lowercase(),
+                desc.to_ascii_lowercase(),
+                kw.to_ascii_lowercase()
+            );
+            out.push(AppEntry {
+                name,
+                exec,
+                description: desc,
+                search_blob,
+            });
+        }
+    }
+}
+
+pub fn app_catalog() -> &'static [AppEntry] {
+    DESKTOP_CATALOG.get_or_init(|| {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for &(name, exec, desc) in BUILTIN_CATALOG {
+            seen.insert(name.to_ascii_lowercase());
+            out.push(AppEntry {
+                name: name.to_string(),
+                exec: exec.to_string(),
+                description: desc.to_string(),
+                search_blob: format!(
+                    "{} {} {}",
+                    name.to_ascii_lowercase(),
+                    exec.to_ascii_lowercase(),
+                    desc.to_ascii_lowercase()
+                ),
+            });
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            scan_desktop_dir(
+                &Path::new(&home).join(".local/share/applications"),
+                &mut seen,
+                &mut out,
+            );
+        }
+        scan_desktop_dir(Path::new("/usr/local/share/applications"), &mut seen, &mut out);
+        scan_desktop_dir(Path::new("/usr/share/applications"), &mut seen, &mut out);
+        out
+    })
+}
 
 /// State of the Spotlight HUD.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +161,8 @@ pub struct SpotlightState {
     pub geometry: [i32; 4], // [x, y, 600, 320]
     pub query: String,
     pub candidates: Vec<SpotlightCandidate>,
+    #[serde(default)]
+    pub selected_index: usize,
 }
 
 impl Default for SpotlightState {
@@ -92,19 +183,69 @@ impl SpotlightState {
             geometry: [x, y, width, height],
             query: String::new(),
             candidates: Vec::new(),
+            selected_index: 0,
         }
     }
 
     pub fn show(&mut self) {
         self.visible = true;
+        self.selected_index = 0;
+        if self.query.is_empty() && self.candidates.is_empty() {
+            let _ = self.query("", &[]);
+        }
     }
 
     pub fn hide(&mut self) {
         self.visible = false;
+        self.query.clear();
+        self.selected_index = 0;
     }
 
     pub fn toggle(&mut self) {
-        self.visible = !self.visible;
+        if self.visible {
+            self.hide();
+        } else {
+            self.show();
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.candidates.is_empty() {
+            self.selected_index = (self.selected_index + 1) % self.candidates.len();
+        }
+    }
+
+    pub fn select_prev(&mut self) {
+        if !self.candidates.is_empty() {
+            self.selected_index =
+                (self.selected_index + self.candidates.len() - 1) % self.candidates.len();
+        }
+    }
+
+    pub fn selected_candidate(&self) -> Option<&SpotlightCandidate> {
+        self.candidates
+            .get(self.selected_index)
+            .or_else(|| self.candidates.first())
+    }
+
+    /// Return the visible candidate index under pointer coordinates, if any.
+    pub fn item_at(&self, px: f64, py: f64) -> Option<usize> {
+        if !self.visible || self.candidates.is_empty() {
+            return None;
+        }
+        let [sx, sy, sw, _] = self.geometry;
+        if px < (sx + 14) as f64 || px >= (sx + sw - 14) as f64 || py < (sy + 64) as f64 {
+            return None;
+        }
+        let max_rows = 6usize;
+        let start_idx = self.selected_index.saturating_sub(max_rows - 1);
+        let rel_y = py - (sy + 64) as f64;
+        let row = (rel_y / 40.0).floor() as usize;
+        if row >= max_rows || (rel_y % 40.0) >= 34.0 {
+            return None;
+        }
+        let idx = start_idx + row;
+        (idx < self.candidates.len()).then_some(idx)
     }
 
     pub fn input_char(&mut self, c: char, windows: &[crate::WindowEntry]) {
@@ -126,6 +267,7 @@ impl SpotlightState {
     /// Process search query and return matching candidates.
     pub fn query(&mut self, text: &str, windows: &[crate::WindowEntry]) -> Vec<SpotlightCandidate> {
         self.query = text.to_string();
+        self.selected_index = 0;
         let trimmed = text.trim();
         let mut results = Vec::new();
 
@@ -147,23 +289,7 @@ impl SpotlightState {
 
         let query_lower = trimmed.to_lowercase();
 
-        // 2. Applications
-        for app in APP_CATALOG {
-            if query_lower.is_empty()
-                || app.name.to_lowercase().contains(&query_lower)
-                || app.exec.to_lowercase().contains(&query_lower)
-            {
-                results.push(SpotlightCandidate {
-                    name: app.name.to_string(),
-                    kind: "application".to_string(),
-                    exec: Some(app.exec.to_string()),
-                    id: None,
-                    description: Some(app.description.to_string()),
-                });
-            }
-        }
-
-        // 3. Active Windows
+        // 2. Active Windows (prioritized when matching)
         for w in windows {
             if query_lower.is_empty()
                 || w.title.to_lowercase().contains(&query_lower)
@@ -180,6 +306,30 @@ impl SpotlightState {
                     id: Some(w.id),
                     description: Some(format!("app_id: {}, tag: {}", w.app_id, w.tag)),
                 });
+            }
+        }
+
+        // 3. Applications (exact prefix matches first, then substring)
+        let catalog = app_catalog();
+        let mut prefix_matches = Vec::new();
+        let mut sub_matches = Vec::new();
+        for app in catalog {
+            if query_lower.is_empty() || app.name.to_ascii_lowercase().starts_with(&query_lower) {
+                prefix_matches.push(app);
+            } else if app.search_blob.contains(&query_lower) {
+                sub_matches.push(app);
+            }
+        }
+        for app in prefix_matches.into_iter().chain(sub_matches) {
+            results.push(SpotlightCandidate {
+                name: app.name.clone(),
+                kind: "application".to_string(),
+                exec: Some(app.exec.clone()),
+                id: None,
+                description: Some(app.description.clone()),
+            });
+            if results.len() >= 24 {
+                break;
             }
         }
 
@@ -203,11 +353,13 @@ fn tokenize(expr: &str) -> Option<Vec<Token>> {
     if clean.is_empty() {
         return None;
     }
-    // Must contain at least one digit and only valid characters
     if !clean.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
-    if !clean.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-*/%().".contains(c)) {
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_whitespace() || "+-*/%().".contains(c))
+    {
         return None;
     }
 
@@ -261,7 +413,6 @@ impl<'a> Parser<'a> {
         tok
     }
 
-    // expr = term (( '+' | '-' ) term)*
     fn parse_expr(&mut self) -> Option<f64> {
         let mut val = self.parse_term()?;
         while let Some(Token::Op(op)) = self.peek() {
@@ -281,7 +432,6 @@ impl<'a> Parser<'a> {
         Some(val)
     }
 
-    // term = factor (( '*' | '/' | '%' ) factor)*
     fn parse_term(&mut self) -> Option<f64> {
         let mut val = self.parse_factor()?;
         while let Some(Token::Op(op)) = self.peek() {
@@ -309,7 +459,6 @@ impl<'a> Parser<'a> {
         Some(val)
     }
 
-    // factor = unary
     fn parse_factor(&mut self) -> Option<f64> {
         if let Some(Token::Op('+')) = self.peek() {
             self.next();
@@ -322,7 +471,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // primary = Num | '(' expr ')'
     fn parse_primary(&mut self) -> Option<f64> {
         match self.next()? {
             Token::Num(n) => Some(*n),

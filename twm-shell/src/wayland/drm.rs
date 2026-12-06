@@ -223,6 +223,10 @@ impl PhysicalBackend {
         self.renderer.dmabuf_formats()
     }
 
+    pub(crate) fn drm_fd(&self) -> DrmDeviceFd {
+        self.output_manager.device().device_fd().clone()
+    }
+
     /// Re-scan DRM connectors after udev hotplug events, adding newly connected
     /// monitors and removing disconnected ones. Returns `true` if the active
     /// output set changed.
@@ -273,28 +277,33 @@ impl PhysicalBackend {
         Ok(changed)
     }
 
-    pub(crate) fn present_output(&mut self, index: usize, elements: &[SurfaceElement]) -> Result<bool> {
+    pub(crate) fn present_output(
+        &mut self,
+        index: usize,
+        elements: &[SurfaceElement],
+    ) -> Result<(bool, bool)> {
         if !self.output_manager.device().is_active() {
-            return Ok(false);
+            return Ok((false, false));
         }
         let Some(out) = self.outputs.get_mut(index) else {
-            return Ok(false);
+            return Ok((false, false));
         };
         if out.frame_pending {
-            return Ok(false);
+            return Ok((false, false));
         }
         let result = out
             .surface
             .render_frame(
                 &mut self.renderer,
                 elements,
-                [0.08, 0.10, 0.14, 1.0],
+                [0.157, 0.161, 0.137, 1.0],
                 FrameFlags::DEFAULT,
             )
             .map_err(|error| anyhow!("DRM frame rendering failed: {error:?}"))?;
         if result.is_empty {
-            return Ok(false);
+            return Ok((false, false));
         }
+        let is_direct_scanout = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
         if result.needs_sync() {
             if let PrimaryPlaneElement::Swapchain(element) = result.primary_element {
                 element
@@ -307,7 +316,7 @@ impl PhysicalBackend {
             .queue_frame(())
             .map_err(|error| anyhow!("failed to queue DRM frame: {error:?}"))?;
         out.frame_pending = true;
-        Ok(true)
+        Ok((true, is_direct_scanout))
     }
 
     pub fn frame_submitted(&mut self, crtc: control::crtc::Handle) -> Result<()> {

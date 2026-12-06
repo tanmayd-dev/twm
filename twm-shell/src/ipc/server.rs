@@ -50,6 +50,8 @@ pub struct IpcServer {
     listener_thread: Option<thread::JoinHandle<()>>,
     /// Setting this to true causes the listener thread to stop after the next loop check
     stop_flag: Arc<AtomicBool>,
+    /// Pipe write fd used to wake the poll()ing listener thread immediately on stop()
+    wake_write_fd: Option<std::os::unix::io::OwnedFd>,
     /// Socket path — removed when the server drops
     socket_path: PathBuf,
     /// Inode of the socket file when bound, to prevent unlinking replacement sockets
@@ -104,11 +106,23 @@ impl IpcServer {
         let connection_threads = Arc::new(Mutex::new(Vec::new()));
         let connection_threads_clone = Arc::clone(&connection_threads);
 
+        let (wake_read_fd, wake_write_fd) = nix::unistd::pipe()
+            .map(|(r, w)| (Some(r), Some(w)))
+            .unwrap_or((None, None));
+        if let Some(ref r) = wake_read_fd {
+            use std::os::unix::io::AsRawFd;
+            let flags = unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFL) };
+            if flags >= 0 {
+                unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+            }
+        }
+
         let handle = thread::Builder::new()
             .name("twm-ipc-listener".to_string())
             .spawn(move || {
                 listener_loop(
                     listener,
+                    wake_read_fd,
                     state,
                     observer,
                     stop_flag_clone,
@@ -121,6 +135,7 @@ impl IpcServer {
         Ok(IpcServer {
             listener_thread: Some(handle),
             stop_flag,
+            wake_write_fd,
             socket_path,
             bound_ino,
             active_streams,
@@ -131,6 +146,11 @@ impl IpcServer {
     /// Signal the listener thread to shut down, terminate client streams, and join all threads.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(ref wfd) = self.wake_write_fd {
+            use std::os::unix::io::AsRawFd;
+            let byte = [1u8; 1];
+            unsafe { libc::write(wfd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        }
 
         // 1. Join listener thread first so NO new connections are accepted
         if let Some(h) = self.listener_thread.take() {
@@ -172,12 +192,17 @@ impl Drop for IpcServer {
 
 fn listener_loop(
     listener: UnixListener,
+    wake_read_fd: Option<std::os::unix::io::OwnedFd>,
     state: Arc<Mutex<ShellState>>,
     observer: Arc<ObserverHub>,
     stop_flag: Arc<AtomicBool>,
     active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
     conn_threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) {
+    use std::os::unix::io::AsRawFd;
+    let listener_fd = listener.as_raw_fd();
+    let wake_fd = wake_read_fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
+
     while !stop_flag.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -204,14 +229,34 @@ fn listener_loop(
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(std::time::Duration::from_millis(20));
+                if wake_fd >= 0 {
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: listener_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                    if (fds[1].revents & libc::POLLIN) != 0 {
+                        let mut drain = [0u8; 64];
+                        unsafe { libc::read(wake_fd, drain.as_mut_ptr().cast(), drain.len()) };
+                    }
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
             Err(e) => {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
                 warn!("Transient IPC accept error: {e}");
-                thread::sleep(std::time::Duration::from_millis(20));
+                thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     }
@@ -305,9 +350,22 @@ fn handle_connection(
             return; // connection is now event-only
         }
 
+        let mutates_visual_state = !matches!(
+            method,
+            method::PING
+                | method::GET_STATE
+                | method::GET_WINDOWS
+                | method::GET_FOCUS
+                | method::GET_TAGS
+                | method::GET_POWER_MODE
+                | method::METRICS
+                | method::INSPECT_SCENE
+        );
         let response = dispatch_request(request, &state, &observer);
-        if let Ok(s) = state.lock() {
-            s.wake_compositor();
+        if mutates_visual_state {
+            if let Ok(s) = state.lock() {
+                s.wake_compositor();
+            }
         }
         match response {
             Ok(resp) => {
@@ -654,17 +712,48 @@ fn dispatch_request(
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
                 .unwrap_or(json!({"status":"stopped","pid":null,"restart_count":0,"uptime_seconds":0,"memory_rss_kib":null,"backend_tick_latencies_us":{"min":0,"avg":0,"p99":0,"samples":0},"frame_drops":0,"host_rss_kib":null}));
-            let scanout_reason = "active DRM/KMS scanout is not implemented by the current backend";
+            let gpu_render = if s.gpu_backend_active && !s.render_latencies_us.is_empty() {
+                let mut r_samples: Vec<u64> = s.render_latencies_us.iter().copied().collect();
+                r_samples.sort_unstable();
+                let r_min = r_samples.first().copied().unwrap_or(0);
+                let r_avg = r_samples.iter().sum::<u64>() / r_samples.len() as u64;
+                let r_p99 = r_samples
+                    .get(r_samples.len().saturating_sub(1).saturating_mul(99) / 100)
+                    .copied()
+                    .unwrap_or(0);
+                json!({
+                    "available": true,
+                    "min": r_min,
+                    "avg": r_avg,
+                    "p99": r_p99,
+                    "samples": r_samples.len(),
+                })
+            } else {
+                json!({
+                    "available": false,
+                    "min": null,
+                    "avg": null,
+                    "p99": null,
+                    "samples": 0,
+                    "reason": "backend does not expose presented frame rendering",
+                })
+            };
+            let actual_scanout = s.direct_scanout && s.gpu_backend_active;
+            let scanout_reason = if actual_scanout {
+                "direct KMS scanout active"
+            } else {
+                "active DRM/KMS scanout is not implemented by the current backend"
+            };
             Ok(Response::ok(
                 id,
                 json!({
-                    "render_latencies_us": {"available": false, "min": null, "avg": null, "p99": null, "samples": 0, "reason": "backend does not expose presented frame rendering"},
+                    "render_latencies_us": gpu_render,
                     "scene_composition_latencies_us": {"available": true, "min": composition_min, "avg": composition_avg, "p99": composition_p99, "samples": composition_samples.len()},
-                    "render_latency_us": {"available": false, "min": null, "avg": null, "p99": null},
+                    "render_latency_us": {"available": s.gpu_backend_active && !s.render_latencies_us.is_empty(), "min": gpu_render["min"], "avg": gpu_render["avg"], "p99": gpu_render["p99"]},
                     "backend_tick_latencies_us": foot["backend_tick_latencies_us"],
-                    "direct_scanout": false,
+                    "direct_scanout": actual_scanout,
                     "direct_scanout_requested": s.direct_scanout,
-                    "direct_scanout_detail": {"active": false, "requested": s.direct_scanout, "mode": "composited", "reason": scanout_reason},
+                    "direct_scanout_detail": {"active": actual_scanout, "requested": s.direct_scanout, "mode": if actual_scanout { "direct_kms" } else { "composited" }, "reason": scanout_reason},
                     "frame_drops": foot["frame_drops"],
                     "frame_drop_source": "host event-loop misses against its 16ms frame deadline; presentation timestamps are unavailable",
                     "scene_composition_latency_source": "on-demand CPU scene composition per metrics request; not frame presentation",
@@ -782,6 +871,12 @@ fn dispatch_request(
                             "geometry": s.osk.geometry,
                             "selected_key": s.osk.selected_key,
                         },
+                        "sysmenu": {
+                            "visible": s.sysmenu.visible,
+                            "geometry": s.sysmenu.geometry,
+                            "selected_index": s.sysmenu.selected_index,
+                            "selected_id": s.sysmenu.selected_id(),
+                        },
                     },
                 }),
             ))
@@ -798,7 +893,7 @@ fn dispatch_request(
                 let mut s = state.lock().map_err(|_| {
                     ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
                 })?;
-                if s.output != "HEADLESS-1" {
+                if s.gpu_backend_active {
                     let pending = Arc::new(Mutex::new(crate::PendingScreenshot {
                         path: std::path::PathBuf::from(&output_path),
                         result: None,
@@ -1230,6 +1325,45 @@ fn dispatch_request(
             }
         }
 
+        method::SYSMENU => {
+            let op = req.params.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            let [ow, oh] = s.output_size;
+            s.sysmenu.reposition(ow, oh);
+            match op {
+                "show" => {
+                    s.sysmenu.show();
+                    s.wake_compositor();
+                    Ok(Response::ok(id, json!({"success": true, "visible": true})))
+                }
+                "hide" => {
+                    s.sysmenu.hide();
+                    s.wake_compositor();
+                    Ok(Response::ok(id, json!({"success": true, "visible": false})))
+                }
+                "toggle" => {
+                    s.sysmenu.toggle();
+                    s.wake_compositor();
+                    Ok(Response::ok(
+                        id,
+                        json!({"success": true, "visible": s.sysmenu.visible}),
+                    ))
+                }
+                _ => Ok(Response::ok(
+                    id,
+                    json!({
+                        "success": true,
+                        "visible": s.sysmenu.visible,
+                        "geometry": s.sysmenu.geometry,
+                        "selected_index": s.sysmenu.selected_index,
+                        "selected_id": s.sysmenu.selected_id(),
+                    }),
+                )),
+            }
+        }
+
         unknown => Err(ErrorResponse::err(
             id,
             -32601,
@@ -1555,6 +1689,60 @@ fn handle_dispatch(
                 }
             }
             Err("Missing id or geometry [x, y, w, h]".to_string())
+        }
+
+        "set_gaps" => {
+            let inner = params
+                .get("inner")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(s.runtime_config.gaps_inner as i64) as i32;
+            let outer = params
+                .get("outer")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(s.runtime_config.gaps_outer as i64) as i32;
+            s.runtime_config.gaps_inner = inner.clamp(0, 64);
+            s.runtime_config.gaps_outer = outer.clamp(0, 128);
+            recompute_current_layout(&mut s);
+            Ok(json!({"success": true, "gaps_inner": s.runtime_config.gaps_inner, "gaps_outer": s.runtime_config.gaps_outer}))
+        }
+
+        "scratchpad_move" => {
+            let focused_id = s.focused_id;
+            if let Some(w) = s.windows.iter_mut().find(|w| w.id == focused_id) {
+                w.scratchpad = !w.scratchpad;
+                if w.scratchpad {
+                    w.floating = true;
+                }
+                let moved = w.scratchpad;
+                let wid = w.id;
+                update_focus(&mut s, observer, None);
+                recompute_current_layout(&mut s);
+                Ok(json!({"success": true, "id": wid, "scratchpad": moved}))
+            } else {
+                Ok(json!({"success": false, "reason": "No focused window"}))
+            }
+        }
+
+        "scratchpad_toggle" => {
+            let active_tags = s.active_tags.max(1);
+            let focused_id = s.focused_id;
+            if let Some(w) = s.windows.iter_mut().find(|w| w.scratchpad) {
+                let wid = w.id;
+                w.scratchpad = false;
+                w.tag = active_tags;
+                w.floating = true;
+                update_focus(&mut s, observer, Some(wid));
+                recompute_current_layout(&mut s);
+                Ok(json!({"success": true, "id": wid, "visible": true}))
+            } else if let Some(w) = s.windows.iter_mut().find(|w| w.id == focused_id) {
+                let wid = w.id;
+                w.scratchpad = true;
+                update_focus(&mut s, observer, None);
+                recompute_current_layout(&mut s);
+                Ok(json!({"success": true, "id": wid, "visible": false}))
+            } else {
+                Ok(json!({"success": false, "reason": "No scratchpad windows"}))
+            }
         }
 
         unknown => Err(format!("Unknown dispatch action: '{unknown}'")),
