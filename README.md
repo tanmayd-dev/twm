@@ -119,15 +119,15 @@ left, right, and middle click; tap-and-drag and drag lock are enabled as well.
 | `Super+Ctrl+Space` | Cycle tile, monocle, float, and grid layouts |
 | `Super+f` / `Super+Shift+Space` | Toggle fullscreen / floating |
 | `Super+h` / `Super+l` | Decrease / increase the master area |
-| `Super+d` / `Super+Shift+i` / `Super+=` | Remove / add a master window |
+| `Super+Shift+d` / `Super+Shift+i` | Remove / add a master window |
 | `Super+,` / `Super+.` | Focus previous / next monitor (`Shift` moves focused window) |
-| `Super+Left-Drag` / `Super+Right-Drag` | Move / resize floating windows with the pointer |
+| `Super+Left-Drag` / `Super+Right-Drag` | Move / resize floating windows (`Super+Shift+Left-Drag` also resizes) |
 | `Super+Ctrl+Arrow` or `Super+Ctrl+h/j/k/l` | Resize the focused window as a floating window |
-| `Super+q` | Close the focused window |
-| `Super+e/i/o/p/s/t/v/w` | Run the configured Emacs, network menu, project launcher, media, screenshot, tablet, clipboard, and browser actions |
+| `Super+q` / `Super+Shift+c` / `Ctrl+Alt+BackSpace` | Close the focused window |
+| `Super+d/e/i/m/n/o/p/s/t/u/v/w` | NotesToday, Emacs, nmtui, mathypad, nvim, t3code, play-pause, screenshot, tablet, NotesIndex, clipmenu, zen-browser |
+| `Super+-` / `Super+=` (and `Shift` / `XF86` keys) | Volume down/up (`Super+-`/`=`), brightness down/up (`Super+Shift+-`/`=` or `XF86MonBrightness*`) |
 | `Super+b` | Toggle the status bar |
 | `Super+Shift+p` | Open Spotlight; type to search, Enter to open, Escape to close |
-| `Super+Shift+c` | Close the focused window |
 | `Super+Shift+q` | Quit the compositor |
 | `Ctrl+Alt+F1` … `Ctrl+Alt+F12` | Switch virtual terminals in DRM sessions |
 

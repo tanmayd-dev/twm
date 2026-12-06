@@ -273,17 +273,22 @@ impl WaylandState {
                         info!("Enabled tap-to-click for {}", device.name());
                     }
                 }
+                if device.config_dwt_is_available() {
+                    if let Err(error) = device.config_dwt_set_enabled(true) {
+                        log::debug!("Could not enable DWT for {}: {error:?}", device.name());
+                    }
+                }
             }
             InputEvent::Keyboard { event } => {
                 self.idle_notifier_state.notify_activity(&self.seat);
-                process_keyboard_key(self, event.key_code(), event.state(), event.time() as u32);
+                process_keyboard_key(self, event.key_code(), event.state(), event.time_msec());
             }
             InputEvent::PointerMotion { event } => {
                 self.idle_notifier_state.notify_activity(&self.seat);
                 let delta = event.delta();
                 self.pointer_location.x += delta.x;
                 self.pointer_location.y += delta.y;
-                self.route_pointer(event.time() as u32);
+                self.route_pointer(event.time_msec());
                 if let Some(pointer) = self.seat.get_pointer() {
                     pointer.relative_motion(
                         self,
@@ -301,14 +306,14 @@ impl WaylandState {
                 self.idle_notifier_state.notify_activity(&self.seat);
                 let size = self.total_output_bounds();
                 self.pointer_location = event.position_transformed(size);
-                self.route_pointer(event.time() as u32);
+                self.route_pointer(event.time_msec());
             }
             InputEvent::PointerButton { event } => {
                 self.idle_notifier_state.notify_activity(&self.seat);
                 self.handle_pointer_button(
                     event.button_code(),
                     event.state(),
-                    event.time() as u32,
+                    event.time_msec(),
                 );
             }
             InputEvent::PointerAxis { event } => {
@@ -324,20 +329,23 @@ impl WaylandState {
             // Tap-to-click may generate a button event without a new motion event.
             // Refresh pointer focus first so clicks target the surface under the cursor.
             self.route_pointer(time);
-            let super_held = self
+            let (super_held, shift_held) = self
                 .seat
                 .get_keyboard()
-                .map(|kbd| kbd.modifier_state().logo)
-                .unwrap_or(false);
+                .map(|kbd| {
+                    let mods = kbd.modifier_state();
+                    (mods.logo, mods.shift)
+                })
+                .unwrap_or((false, false));
             if super_held
                 && (button_code == 0x110 || button_code == 0x111)
-                && self.start_pointer_wm_grab(button_code, time)
+                && self.start_pointer_wm_grab(button_code, shift_held, time)
             {
                 return;
             }
             let target = surface_under_pointer(self, self.pointer_location).and_then(|(_, _, id)| id);
             let handled = self.handle_ui_click(self.pointer_location.x, self.pointer_location.y);
-            info!(
+            debug!(
                 "Pointer press at ({:.1}, {:.1}) target_window={target:?} ui_handled={handled}",
                 self.pointer_location.x, self.pointer_location.y
             );
@@ -360,7 +368,7 @@ impl WaylandState {
         }
     }
 
-    fn start_pointer_wm_grab(&mut self, button_code: u32, _time: u32) -> bool {
+    fn start_pointer_wm_grab(&mut self, button_code: u32, shift_held: bool, _time: u32) -> bool {
         let Some(pointer) = self.seat.get_pointer() else {
             return false;
         };
@@ -382,7 +390,7 @@ impl WaylandState {
             button: button_code,
             location: self.pointer_location,
         };
-        if button_code == 0x110 {
+        if button_code == 0x110 && !shift_held {
             let grab = grabs::MoveSurfaceGrab {
                 start_data,
                 window_id: window.id,
@@ -390,7 +398,7 @@ impl WaylandState {
             };
             pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
             true
-        } else if button_code == 0x111 {
+        } else if button_code == 0x111 || (button_code == 0x110 && shift_held) {
             let [x, y, w, h] = window.geometry;
             let right = self.pointer_location.x >= (x + w / 2) as f64;
             let bottom = self.pointer_location.y >= (y + h / 2) as f64;
@@ -482,7 +490,8 @@ impl WaylandState {
         };
         self.needs_render = true;
         if let Some(keyboard) = self.seat.get_keyboard() {
-            if !keyboard.is_grabbed() {
+            if !keyboard.is_grabbed() && keyboard.current_focus().as_ref() != target_surface.as_ref()
+            {
                 keyboard.set_focus(self, target_surface, SERIAL_COUNTER.next_serial());
             }
         }
@@ -581,17 +590,6 @@ impl WaylandState {
                 },
             );
             pointer.frame(self);
-        }
-        if let (Some((surface, _)), Some(keyboard)) = (focused, self.seat.get_keyboard()) {
-            if !keyboard.is_grabbed()
-                && !self
-                    .shell_state
-                    .lock()
-                    .ok()
-                    .is_some_and(|s| s.spotlight.visible)
-            {
-                keyboard.set_focus(self, Some(surface), SERIAL_COUNTER.next_serial());
-            }
         }
     }
 
@@ -862,20 +860,33 @@ impl WaylandState {
             if let Some((surf, _)) = self.window_map.iter().find(|(_, &id)| id == w.id) {
                 if let Some(toplevel) = self.known_toplevels.get(surf) {
                     let size = (client_rect[2], client_rect[3]);
-                    toplevel.with_pending_state(|state| {
-                        state.size = Some(size.into());
-                        if is_fullscreen {
-                            state.states.set(xdg_toplevel::State::Fullscreen);
-                        } else {
-                            state.states.unset(xdg_toplevel::State::Fullscreen);
+                    let changed = toplevel.with_pending_state(|state| {
+                        let mut dirty = false;
+                        if state.size != Some(size.into()) {
+                            state.size = Some(size.into());
+                            dirty = true;
                         }
-                        if is_focused {
-                            state.states.set(xdg_toplevel::State::Activated);
-                        } else {
-                            state.states.unset(xdg_toplevel::State::Activated);
+                        if is_fullscreen != state.states.contains(xdg_toplevel::State::Fullscreen) {
+                            if is_fullscreen {
+                                state.states.set(xdg_toplevel::State::Fullscreen);
+                            } else {
+                                state.states.unset(xdg_toplevel::State::Fullscreen);
+                            }
+                            dirty = true;
                         }
+                        if is_focused != state.states.contains(xdg_toplevel::State::Activated) {
+                            if is_focused {
+                                state.states.set(xdg_toplevel::State::Activated);
+                            } else {
+                                state.states.unset(xdg_toplevel::State::Activated);
+                            }
+                            dirty = true;
+                        }
+                        dirty
                     });
-                    toplevel.send_configure();
+                    if changed {
+                        toplevel.send_configure();
+                    }
                 }
             } else if let Some(x11) = self.x11_surfaces.get(&w.id) {
                 let _ = x11.set_fullscreen(is_fullscreen);
@@ -1896,7 +1907,7 @@ impl WaylandServer {
         let xwayland_shell_state = XWaylandShellState::new::<WaylandState>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
-        seat.add_keyboard(Default::default(), 200, 25)
+        seat.add_keyboard(Default::default(), 600, 25)
             .map_err(|e| anyhow!("Failed to initialize nested keyboard: {e}"))?;
         seat.add_pointer();
 
@@ -2041,10 +2052,7 @@ impl WaylandServer {
                 .handle()
                 .insert_source(
                     Generic::new(display_fd, Interest::READ, CalloopMode::Level),
-                    |_, _, state: &mut WaylandState| {
-                        state.needs_render = true;
-                        Ok(PostAction::Continue)
-                    },
+                    |_, _, _state: &mut WaylandState| Ok(PostAction::Continue),
                 )
                 .map_err(|e| anyhow!("Failed to register Wayland display fd source: {e}"))?;
         }
@@ -2242,100 +2250,41 @@ impl WaylandServer {
         })
     }
 
-    /// Dispatch pending Wayland requests and event loop timers.
-    pub fn dispatch(&mut self) -> Result<()> {
-        let nested_size = self
-            .state
-            .nested
-            .as_ref()
-            .map(|(backend, _)| backend.window_size());
-        if let Some((backend, mut event_loop)) = self.state.nested.take() {
-            let state = &mut self.state;
-            let mut close_requested = false;
-            event_loop.dispatch_new_events(|event| match event {
-                WinitEvent::CloseRequested => close_requested = true,
-                WinitEvent::Redraw => state.needs_render = true,
-                WinitEvent::Resized { size, .. } => {
-                    state.resize_output(size);
-                    state.needs_render = true;
-                }
-                WinitEvent::Input(InputEvent::Keyboard { event }) => {
-                    state.idle_notifier_state.notify_activity(&state.seat);
-                    process_keyboard_key(
-                        state,
-                        event.key_code(),
-                        event.state(),
-                        event.time() as u32,
-                    );
-                    state.needs_render = true;
-                }
-                WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
-                    state.idle_notifier_state.notify_activity(&state.seat);
-                    let physical_size = nested_size.unwrap_or_default();
-                    let size: Size<i32, Logical> = (physical_size.w, physical_size.h).into();
-                    state.pointer_location = event.position_transformed(size);
-                    state.route_pointer(event.time() as u32);
-                    state.needs_render = true;
-                }
-                WinitEvent::Input(InputEvent::PointerButton { event }) => {
-                    state.idle_notifier_state.notify_activity(&state.seat);
-                    state.handle_pointer_button(
-                        event.button_code(),
-                        event.state(),
-                        event.time() as u32,
-                    );
-                    state.needs_render = true;
-                }
-                WinitEvent::Input(InputEvent::PointerAxis { event }) => {
-                    state.idle_notifier_state.notify_activity(&state.seat);
-                    forward_pointer_axis::<winit::WinitInput>(state, event);
-                    state.needs_render = true;
-                }
-                _ => {}
+    fn accept_new_clients(&mut self) {
+        let Some(ref socket) = self.listening_socket else {
+            return;
+        };
+        while let Ok(Some(stream)) = socket.accept() {
+            debug!("Accepted new Wayland client stream");
+            let client_state = Arc::new(ClientState {
+                compositor_state: CompositorClientState::default(),
+                pid: std::sync::atomic::AtomicI32::new(0),
+                shell_state: Some(Arc::clone(&self.state.shell_state)),
             });
-            self.state.nested = Some((backend, event_loop));
-            if close_requested {
-                return Err(anyhow!("Nested compositor window was closed"));
-            }
-        }
-
-        // Accept incoming client connections
-        if let Some(ref socket) = self.listening_socket {
-            while let Ok(Some(stream)) = socket.accept() {
-                debug!("Accepted new Wayland client stream");
-                let client_state = Arc::new(ClientState {
-                    compositor_state: CompositorClientState::default(),
-                    pid: std::sync::atomic::AtomicI32::new(0),
-                    shell_state: Some(Arc::clone(&self.state.shell_state)),
-                });
-                match self
-                    .display
-                    .handle()
-                    .insert_client(stream, client_state.clone())
-                {
-                    Ok(client) => {
-                        if let Ok(cred) = client.get_credentials(&self.display.handle()) {
-                            let pid = cred.pid;
-                            client_state
-                                .pid
-                                .store(pid, std::sync::atomic::Ordering::Relaxed);
-                            if pid > 1 && pid != std::process::id() as i32 {
-                                if let Ok(mut s) = self.state.shell_state.lock() {
-                                    if !s.background_pids.contains(&pid) {
-                                        s.background_pids.push(pid);
-                                    }
+            match self.display.handle().insert_client(stream, client_state.clone()) {
+                Ok(client) => {
+                    if let Ok(cred) = client.get_credentials(&self.display.handle()) {
+                        let pid = cred.pid;
+                        client_state
+                            .pid
+                            .store(pid, std::sync::atomic::Ordering::Relaxed);
+                        if pid > 1 && pid != std::process::id() as i32 {
+                            if let Ok(mut s) = self.state.shell_state.lock() {
+                                if !s.background_pids.contains(&pid) {
+                                    s.background_pids.push(pid);
                                 }
                             }
                         }
                     }
-                    Err(e) => {
-                        error!("Failed to insert client into Wayland display: {e}");
-                    }
+                }
+                Err(e) => {
+                    error!("Failed to insert client into Wayland display: {e}");
                 }
             }
         }
+    }
 
-        // Process pending window actions queued by IPC/WM
+    fn process_pending_wm_actions(&mut self) {
         let (pending_closes, needs_configure) = if let Ok(mut s) = self.state.shell_state.lock() {
             let closes: Vec<u32> = std::mem::take(&mut s.pending_closes);
             let conf = s.pending_configures;
@@ -2363,23 +2312,83 @@ impl WaylandServer {
         }
         self.state.sync_seat_focus();
         self.state.popup_manager.cleanup();
+    }
 
-        // Dispatch requests from connected clients
+    fn flush_wayland(&mut self) {
         if let Err(error) = self.display.dispatch_clients(&mut self.state) {
             error!("Wayland client dispatch failed: {error}");
         }
-
-        // Flush buffered events to clients
         let _ = self.display.flush_clients();
+    }
 
-        let (animating, has_screenshot) = self
-            .state
-            .shell_state
-            .lock()
-            .map(|s| (s.animation_started.is_some(), s.pending_screenshot.is_some()))
-            .unwrap_or((false, false));
-
+    /// Dispatch pending Wayland requests and event loop timers.
+    pub fn dispatch(&mut self) -> Result<()> {
         if self.state.nested.is_some() {
+            let nested_size = self
+                .state
+                .nested
+                .as_ref()
+                .map(|(backend, _)| backend.window_size());
+            if let Some((backend, mut event_loop)) = self.state.nested.take() {
+                let state = &mut self.state;
+                let mut close_requested = false;
+                event_loop.dispatch_new_events(|event| match event {
+                    WinitEvent::CloseRequested => close_requested = true,
+                    WinitEvent::Redraw => state.needs_render = true,
+                    WinitEvent::Resized { size, .. } => {
+                        state.resize_output(size);
+                        state.needs_render = true;
+                    }
+                    WinitEvent::Input(InputEvent::Keyboard { event }) => {
+                        state.idle_notifier_state.notify_activity(&state.seat);
+                        if process_keyboard_key(
+                            state,
+                            event.key_code(),
+                            event.state(),
+                            event.time_msec(),
+                        ) {
+                            state.needs_render = true;
+                        }
+                    }
+                    WinitEvent::Input(InputEvent::PointerMotionAbsolute { event }) => {
+                        state.idle_notifier_state.notify_activity(&state.seat);
+                        let physical_size = nested_size.unwrap_or_default();
+                        let size: Size<i32, Logical> = (physical_size.w, physical_size.h).into();
+                        state.pointer_location = event.position_transformed(size);
+                        state.route_pointer(event.time_msec());
+                    }
+                    WinitEvent::Input(InputEvent::PointerButton { event }) => {
+                        state.idle_notifier_state.notify_activity(&state.seat);
+                        state.handle_pointer_button(
+                            event.button_code(),
+                            event.state(),
+                            event.time_msec(),
+                        );
+                    }
+                    WinitEvent::Input(InputEvent::PointerAxis { event }) => {
+                        state.idle_notifier_state.notify_activity(&state.seat);
+                        forward_pointer_axis::<winit::WinitInput>(state, event);
+                    }
+                    _ => {}
+                });
+                self.state.nested = Some((backend, event_loop));
+                if close_requested {
+                    return Err(anyhow!("Nested compositor window was closed"));
+                }
+            }
+
+            self.accept_new_clients();
+            self.process_pending_wm_actions();
+            // Flush input/focus/configure events to clients immediately before EGL swap.
+            self.flush_wayland();
+
+            let (animating, has_screenshot) = self
+                .state
+                .shell_state
+                .lock()
+                .map(|s| (s.animation_started.is_some(), s.pending_screenshot.is_some()))
+                .unwrap_or((false, false));
+
             if self.state.needs_render
                 || animating
                 || has_screenshot
@@ -2389,11 +2398,52 @@ impl WaylandServer {
                 if !animating {
                     self.state.needs_render = false;
                 }
+                let _ = self.display.flush_clients();
             }
             let _ = self
                 .event_loop
                 .dispatch(Some(Duration::ZERO), &mut self.state);
-        } else if self.state.physical.is_some() {
+            self.flush_wayland();
+            return Ok(());
+        }
+
+        if self.state.physical.is_some() {
+            let (animating, has_screenshot) = self
+                .state
+                .shell_state
+                .lock()
+                .map(|s| (s.animation_started.is_some(), s.pending_screenshot.is_some()))
+                .unwrap_or((false, false));
+            let frame_pending = self
+                .state
+                .physical
+                .as_ref()
+                .is_some_and(|p| p.is_frame_pending());
+            let want_frame = self.state.needs_render
+                || animating
+                || has_screenshot
+                || !self.state.pending_screencopies.is_empty();
+            let timeout = if want_frame && !frame_pending {
+                Duration::ZERO
+            } else if animating {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_millis(25)
+            };
+            // Wait for kernel/libinput/DRM/client socket events, then flush input to clients
+            // immediately before starting any GPU render or KMS fence wait.
+            let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
+
+            self.accept_new_clients();
+            self.process_pending_wm_actions();
+            self.flush_wayland();
+
+            let (animating, has_screenshot) = self
+                .state
+                .shell_state
+                .lock()
+                .map(|s| (s.animation_started.is_some(), s.pending_screenshot.is_some()))
+                .unwrap_or((false, false));
             let mut presented_or_clean = false;
             if self.state.needs_render
                 || animating
@@ -2413,32 +2463,24 @@ impl WaylandServer {
             if presented_or_clean {
                 self.state.needs_render = false;
             }
-            let frame_pending = self
-                .state
-                .physical
-                .as_ref()
-                .is_some_and(|p| p.is_frame_pending());
-            let timeout = if self.state.needs_render && !frame_pending {
-                Duration::ZERO
-            } else if animating {
-                Duration::from_millis(4)
-            } else {
-                Duration::from_millis(25)
-            };
-            let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
-        } else {
-            // Headless mode: fail any unsupported GPU screencopies cleanly and sleep briefly
-            for pending in self.state.pending_screencopies.drain(..) {
-                pending.frame.failed();
-            }
-            if let Some(locker) = self.state.pending_lock.take() {
-                locker.lock();
-            }
-            let _ = self
-                .event_loop
-                .dispatch(Some(Duration::from_millis(25)), &mut self.state);
+            let _ = self.display.flush_clients();
+            return Ok(());
         }
 
+        // Headless mode: clean up unsupported GPU screencopies and pump events.
+        for pending in self.state.pending_screencopies.drain(..) {
+            pending.frame.failed();
+        }
+        if let Some(locker) = self.state.pending_lock.take() {
+            locker.lock();
+        }
+        self.accept_new_clients();
+        self.process_pending_wm_actions();
+        self.flush_wayland();
+        let _ = self
+            .event_loop
+            .dispatch(Some(Duration::from_millis(25)), &mut self.state);
+        self.flush_wayland();
         Ok(())
     }
 
@@ -2565,6 +2607,7 @@ impl WaylandServer {
             }
 
             let mut presented_any = false;
+            let mut checked_ready = false;
             struct OutputRenderTarget {
                 index: usize,
                 output: Output,
@@ -2586,6 +2629,7 @@ impl WaylandServer {
                 if !physical.output_frame_ready(target.index) {
                     continue;
                 }
+                checked_ready = true;
                 let elements = build_scene_elements_for_output(
                     &mut physical.renderer,
                     &mut self.state,
@@ -2600,7 +2644,7 @@ impl WaylandServer {
                 }
             }
 
-            if presented_any {
+            if presented_any || (checked_ready && !physical.is_frame_pending()) {
                 if let Some(locker) = self.state.pending_lock.take() {
                     locker.lock();
                 }
@@ -3043,9 +3087,9 @@ fn process_keyboard_key(
     keycode: smithay::backend::input::Keycode,
     key_state: smithay::backend::input::KeyState,
     time: u32,
-) {
+) -> bool {
     let Some(keyboard) = state.seat.get_keyboard() else {
-        return;
+        return false;
     };
     let pressed = key_state == smithay::backend::input::KeyState::Pressed;
     let mut intercepted = false;
@@ -3079,7 +3123,7 @@ fn process_keyboard_key(
             }
             let name = match symbol.raw() {
                 keysyms::KEY_Return | keysyms::KEY_KP_Enter => "return".to_string(),
-                keysyms::KEY_Tab => "tab".to_string(),
+                keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => "tab".to_string(),
                 keysyms::KEY_space => "space".to_string(),
                 keysyms::KEY_Escape => "escape".to_string(),
                 keysyms::KEY_BackSpace => "backspace".to_string(),
@@ -3087,10 +3131,15 @@ fn process_keyboard_key(
                 keysyms::KEY_Right => "right".to_string(),
                 keysyms::KEY_Up => "up".to_string(),
                 keysyms::KEY_Down => "down".to_string(),
-                keysyms::KEY_equal => "equal".to_string(),
-                keysyms::KEY_plus => "plus".to_string(),
+                keysyms::KEY_minus | keysyms::KEY_underscore => "minus".to_string(),
+                keysyms::KEY_equal | keysyms::KEY_plus => "equal".to_string(),
                 keysyms::KEY_comma | keysyms::KEY_less => "comma".to_string(),
                 keysyms::KEY_period | keysyms::KEY_greater => "period".to_string(),
+                keysyms::KEY_XF86AudioRaiseVolume => "xf86audioraisevolume".to_string(),
+                keysyms::KEY_XF86AudioLowerVolume => "xf86audiolowervolume".to_string(),
+                keysyms::KEY_XF86AudioMute => "xf86audiomute".to_string(),
+                keysyms::KEY_XF86MonBrightnessUp => "xf86monbrightnessup".to_string(),
+                keysyms::KEY_XF86MonBrightnessDown => "xf86monbrightnessdown".to_string(),
                 _ => key
                     .raw_latin_sym_or_raw_current_sym()
                     .and_then(|symbol| symbol.key_char())
@@ -3107,7 +3156,7 @@ fn process_keyboard_key(
             let consumed = state.shell_state.lock().ok().is_some_and(|mut shell| {
                 crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
             });
-            info!(
+            debug!(
                 "Keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
                 key,
                 symbol.raw(),
@@ -3127,6 +3176,7 @@ fn process_keyboard_key(
     if intercepted {
         state.sync_seat_focus();
     }
+    intercepted
 }
 
 fn surface_under_layer(

@@ -674,7 +674,7 @@ impl Supervisor {
             }
         }
 
-        let winit_tick_interval = Duration::from_millis(8);
+        let winit_tick_interval = Duration::from_millis(2);
         let is_winit = backend.mode() == backend::BackendMode::Winit;
 
         loop {

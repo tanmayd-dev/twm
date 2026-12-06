@@ -3,12 +3,13 @@
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::wm::{is_window_visible, recompute_current_layout, update_focus};
 use crate::ShellState;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 const LOGO: u8 = 1;
 const CTRL: u8 = 2;
 const SHIFT: u8 = 4;
+const ALT: u8 = 8;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyModifiers(u8);
@@ -16,8 +17,11 @@ pub struct KeyModifiers(u8);
 impl KeyModifiers {
     pub const NONE: Self = Self(0);
     pub const LOGO: Self = Self(LOGO);
+    pub const ALT: Self = Self(ALT);
+    pub const CTRL_ALT: Self = Self(CTRL | ALT);
     pub const LOGO_SHIFT: Self = Self(LOGO | SHIFT);
     pub const LOGO_CTRL: Self = Self(LOGO | CTRL);
+    pub const LOGO_ALT: Self = Self(LOGO | ALT);
     pub const LOGO_CTRL_SHIFT: Self = Self(LOGO | CTRL | SHIFT);
 
     pub const fn new(logo: bool, ctrl: bool, shift: bool, alt: bool) -> Self {
@@ -25,7 +29,7 @@ impl KeyModifiers {
             (if logo { LOGO } else { 0 })
                 | (if ctrl { CTRL } else { 0 })
                 | (if shift { SHIFT } else { 0 })
-                | (if alt { 8 } else { 0 }),
+                | (if alt { ALT } else { 0 }),
         )
     }
 }
@@ -83,10 +87,19 @@ pub fn process_key_event(
     }
     let exact = |wanted| modifiers == wanted;
     match key.as_str() {
+        "d" if exact(KeyModifiers::LOGO) => run_terminal("nvim -c NotesToday"),
+        "d" if exact(KeyModifiers::LOGO_SHIFT) => {
+            state.nmaster = state.nmaster.saturating_sub(1).max(1)
+        }
         "e" if exact(KeyModifiers::LOGO) => run_shell("emacsclient -c -a ''"),
-        "i" if exact(KeyModifiers::LOGO) => run_shell("foot nmtui"),
+        "i" if exact(KeyModifiers::LOGO) => run_terminal("nmtui"),
+        "i" if exact(KeyModifiers::LOGO_SHIFT) => {
+            state.nmaster = state.nmaster.saturating_add(1).min(8)
+        }
+        "m" if exact(KeyModifiers::LOGO) => run_terminal("--app-id sp-math mathypad"),
+        "n" if exact(KeyModifiers::LOGO) => run_terminal("nvim"),
         "o" if exact(KeyModifiers::LOGO) => {
-            run_shell("foot --working-directory \"$HOME/.local/src\" t3code")
+            run_terminal("--working-directory \"$HOME/.local/src\" t3code")
         }
         "o" if exact(KeyModifiers::LOGO_SHIFT) => run_shell("\"$HOME/.local/bin/oc-select\""),
         "p" if exact(KeyModifiers::LOGO) => run_shell("playerctl play-pause"),
@@ -99,13 +112,15 @@ pub fn process_key_event(
             run_shell("\"$HOME/.local/bin/screenshot\" screen")
         }
         "t" if exact(KeyModifiers::LOGO) => state.tablet_confined = !state.tablet_confined,
+        "u" if exact(KeyModifiers::LOGO) => run_terminal("nvim -c NotesIndex"),
         "v" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/clipmenu\""),
         "v" if exact(KeyModifiers::LOGO_SHIFT) => run_shell("\"$HOME/.local/bin/clipmenu\" delete"),
         "w" if exact(KeyModifiers::LOGO) => run_shell("zen-browser"),
         "backspace" if exact(KeyModifiers::LOGO) => run_shell("\"$HOME/.local/bin/sysmenu\""),
+        "backspace" if exact(KeyModifiers::CTRL_ALT) => close_focused(state),
         "return" | "enter" if exact(KeyModifiers::LOGO) => {
             log::info!("Keybinding Super+Return: launching terminal");
-            spawn(&["foot"]);
+            run_terminal("");
         }
         "return" | "enter" if exact(KeyModifiers::LOGO_SHIFT) => {
             log::info!("Keybinding Super+Shift+Return: launching application menu");
@@ -113,8 +128,8 @@ pub fn process_key_event(
         }
         "j" if exact(KeyModifiers::LOGO) => focus_step(state, observer, 1),
         "k" if exact(KeyModifiers::LOGO) => focus_step(state, observer, -1),
-        "j" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_stack(state, 1),
-        "k" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_stack(state, -1),
+        "j" | "down" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_stack(state, 1),
+        "k" | "up" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_stack(state, -1),
         "q" if exact(KeyModifiers::LOGO) => close_focused(state),
         "q" if exact(KeyModifiers::LOGO_SHIFT) => {
             state.status = "quitting".into();
@@ -127,17 +142,38 @@ pub fn process_key_event(
         "space" if exact(KeyModifiers::LOGO_CTRL) => cycle_layout(state),
         "h" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact - 0.05).clamp(0.1, 0.9),
         "l" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact + 0.05).clamp(0.1, 0.9),
-        "d" if exact(KeyModifiers::LOGO) => state.nmaster = state.nmaster.saturating_sub(1).max(1),
-        "i" if exact(KeyModifiers::LOGO_SHIFT) => {
-            state.nmaster = state.nmaster.saturating_add(1).min(8)
-        }
-        "equal" | "plus" if exact(KeyModifiers::LOGO) => {
-            state.nmaster = state.nmaster.saturating_add(1).min(8)
-        }
         "left" | "h" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, -1, 0),
         "right" | "l" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 1, 0),
         "up" | "k" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, -1),
         "down" | "j" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, 0, 1),
+        "xf86audioraisevolume" if exact(KeyModifiers::NONE) => {
+            run_shell("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+")
+        }
+        "xf86audiolowervolume" if exact(KeyModifiers::NONE) => {
+            run_shell("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
+        }
+        "xf86audiomute" if exact(KeyModifiers::NONE) => {
+            run_shell("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle")
+        }
+        "xf86monbrightnessup" if exact(KeyModifiers::NONE) => {
+            run_shell("brightnessctl set +5%")
+        }
+        "xf86monbrightnessdown" if exact(KeyModifiers::NONE) => {
+            run_shell("brightnessctl set 5%-")
+        }
+        "minus" | "-" if exact(KeyModifiers::LOGO) => {
+            run_shell("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-")
+        }
+        "equal" | "=" if exact(KeyModifiers::LOGO) => {
+            run_shell("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+")
+        }
+        "minus" | "-" | "underscore" | "_" if exact(KeyModifiers::LOGO_SHIFT) => {
+            run_shell("brightnessctl set 5%-")
+        }
+        "equal" | "=" | "plus" | "+" if exact(KeyModifiers::LOGO_SHIFT) => {
+            run_shell("brightnessctl set +5%")
+        }
+        "minus" | "-" if exact(KeyModifiers::ALT) => run_shell("wtype —"),
         "b" if exact(KeyModifiers::LOGO) => state.bar.visible = !state.bar.visible,
         "comma" | "," | "less" | "<" if exact(KeyModifiers::LOGO) => {
             focus_monitor(state, observer, -1);
@@ -409,12 +445,15 @@ fn cycle_layout(state: &mut ShellState) {
 
 fn spawn(candidates: &[&str]) {
     for candidate in candidates {
-        match Command::new(candidate).spawn() {
-            Ok(child) => {
+        match Command::new(candidate).stdin(Stdio::null()).spawn() {
+            Ok(mut child) => {
                 log::info!(
                     "Started keybinding command {candidate:?} (pid {})",
                     child.id()
                 );
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
                 return;
             }
             Err(error) => {
@@ -426,9 +465,32 @@ fn spawn(candidates: &[&str]) {
 }
 
 fn run_shell(command: &str) {
-    if let Err(error) = Command::new("sh").arg("-c").arg(command).spawn() {
-        log::warn!("Could not run key binding command {command:?}: {error}");
+    match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => {
+            log::warn!("Could not run key binding command {command:?}: {error}");
+        }
     }
+}
+
+fn run_terminal(args: &str) {
+    let cmd = if args.is_empty() {
+        "if [ -S \"$XDG_RUNTIME_DIR/foot-${WAYLAND_DISPLAY:-wayland-0}.sock\" ] && command -v footclient >/dev/null 2>&1; then exec footclient; else exec foot; fi".to_string()
+    } else {
+        format!(
+            "if [ -S \"$XDG_RUNTIME_DIR/foot-${{WAYLAND_DISPLAY:-wayland-0}}.sock\" ] && command -v footclient >/dev/null 2>&1; then exec footclient {args}; else exec foot {args}; fi"
+        )
+    };
+    run_shell(&cmd);
 }
 
 #[cfg(test)]
@@ -514,7 +576,7 @@ mod tests {
         assert_eq!(state.windows[0].geometry[1], 0);
         assert_eq!(state.windows[0].geometry[3], 1080);
 
-        // Super+Shift+i and Super+equal increment nmaster; Super+d decrements
+        // Super+Shift+i increments nmaster; Super+Shift+d decrements
         assert_eq!(state.nmaster, 1);
         assert!(process_key_event(
             &mut state,
@@ -526,12 +588,30 @@ mod tests {
         assert!(process_key_event(
             &mut state,
             &observer,
-            "equal",
-            KeyModifiers::LOGO
+            "d",
+            KeyModifiers::LOGO_SHIFT
         ));
-        assert_eq!(state.nmaster, 3);
-        assert!(process_key_event(&mut state, &observer, "d", KeyModifiers::LOGO));
-        assert_eq!(state.nmaster, 2);
+        assert_eq!(state.nmaster, 1);
+
+        // dwl brightness & volume bindings are recognized
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "xf86monbrightnessup",
+            KeyModifiers::NONE
+        ));
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "minus",
+            KeyModifiers::LOGO_SHIFT
+        ));
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "equal",
+            KeyModifiers::LOGO_SHIFT
+        ));
 
         // Multi-monitor focus & tag move
         state.output = "DP-1".into();
