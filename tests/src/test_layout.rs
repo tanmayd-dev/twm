@@ -43,7 +43,7 @@ fn test_dwl_tiling_layouts_tags_and_window_control() -> Result<()> {
     let mut client2 = SyntheticClient::connect_and_map(
         &host.wayland_sock_path,
         "Editor 2",
-        "nvim",
+        "tim",
     )?;
     std::thread::sleep(Duration::from_millis(80));
 

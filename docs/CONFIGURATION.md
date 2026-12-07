@@ -1,6 +1,6 @@
 # `twm` Configuration & Customization Guide
 
-`twm` separates **runtime configuration** (reloaded live on `twmctl reload` or `SIGUSR1`) from **compiled defaults & compositor extensions** (rebuilt and hot-reloaded without dropping Wayland clients).
+`twm` follows a `dwm`-style compile-time configuration model: compositor settings, keybindings, window rules, and UI definitions live in Rust source (`twm-shell`) and are applied via rebuild + zero-downtime hot reload (`twmctl reload` or `SIGUSR1`) without dropping Wayland clients.
 
 ---
 
@@ -8,8 +8,7 @@
 
 | What you want to change | File / Location | Reload method |
 | :--- | :--- | :--- |
-| Gaps, borders, colors, layout, touchpad, rules, custom binds, swallowing, autostart | `~/.config/twm/config` (or `$TWM_CONFIG`) | `twmctl reload` / `kill -USR1 $(pidof twm-host)` |
-| Built-in fallback constants (colors, bar height, mfact, tag count) | [`twm-shell/src/config.rs`](../twm-shell/src/config.rs) | Rebuild `twm-shell` + `twmctl reload` |
+| Gaps, borders, colors, layout, input, swallowing, window rules, custom binds, autostart | [`twm-shell/src/config.rs`](../twm-shell/src/config.rs) | Rebuild `twm-shell` + `twmctl reload` |
 | Default `Super+*` keybindings & script bindings | [`twm-shell/src/input/keyboard.rs`](../twm-shell/src/input/keyboard.rs) | Rebuild `twm-shell` + `twmctl reload` |
 | Nested menus & System Menu (`Super+n`, `Super+BackSpace`) | [`twm-shell/src/ui/sysmenu.rs`](../twm-shell/src/ui/sysmenu.rs) | Rebuild `twm-shell` + `twmctl reload` |
 | Spotlight built-in application catalog | [`twm-shell/src/ui/spotlight.rs`](../twm-shell/src/ui/spotlight.rs) | Rebuild `twm-shell` + `twmctl reload` |
@@ -19,56 +18,9 @@
 
 ---
 
-## 1. Runtime Config (`~/.config/twm/config`)
+## 1. Compile-Time Config (`twm-shell/src/config.rs`)
 
-`twm-shell` checks, in order:
-1. `$TWM_CONFIG`
-2. `$XDG_CONFIG_HOME/twm/config`
-3. `$HOME/.config/twm/config`
-
-Example `~/.config/twm/config`:
-
-```ini
-# Appearance & Layout
-gaps_inner = 4
-gaps_outer = 8
-border_width = 2
-smart_borders = true
-border_focused = #66d9ef
-border_normal = #49483e
-bar_height = 24
-bar_visible = true
-mfact = 0.55
-nmaster = 1
-default_layout = tile
-animation_ms = 110
-
-# Input & Touchpad
-repeat_delay = 300
-repeat_rate = 40
-focus_follows_mouse = true
-natural_scroll = true
-tap_to_click = true
-accel_profile = adaptive
-pointer_speed = 0.0
-
-# Window Swallowing (process-tree /proc/<pid>/stat)
-swallow_enable = true
-swallow_terminals = foot, footclient, kitty, alacritty, wezterm, ghostty, st
-swallow_exclude = pavucontrol
-
-# Window Rules (match app_id or title substring)
-windowrule = float, pavucontrol
-windowrule = tag:2, zen-browser
-windowrule = noswallow, xwaylandvideobridge
-
-# Custom Keybindings
-bind = Super+Alt+t, foot
-
-# Autostart & Out-of-process IPC Plugins
-exec = foot --server
-plugin = ~/.config/twm/plugins/my-bar-widget.sh
-```
+All core compositor constants (`BORDER_WIDTH`, `SMART_BORDERS`, `GAPS_INNER`, `GAPS_OUTER`, `COLOR_*`, `BAR_HEIGHT`, `MASTER_FACTOR`, `DEFAULT_LAYOUT`, `ANIMATION_MS`, `REPEAT_DELAY`, `REPEAT_RATE`, `FOCUS_FOLLOWS_MOUSE`, `NATURAL_SCROLL`, `TAP_TO_CLICK`, `ACCEL_PROFILE`, `POINTER_SPEED`, `SWALLOW_*`, `WINDOW_RULES`, `CUSTOM_BINDS`, `AUTOSTART_COMMANDS`) are `pub const` values in [`twm-shell/src/config.rs`](../twm-shell/src/config.rs).
 
 ---
 
@@ -82,7 +34,7 @@ Scripts are resolved in order:
 
 Included modular scripts in [`scripts/modules/`](../scripts/modules/):
 - `twm-terminal`: Launches `footclient` when `foot --server` is running, otherwise `foot`.
-- `twm-nvim`: Opens empty `nvim` or a project under `~/.local/src`.
+- `twm-nvim`: Opens empty `tim`, a project under `~/.local/src`, fuzzy-find (`--find`), or notes (`today`/`index`).
 - `twm-opencode`: Launches `antigravity` in `~/.local/src` or `oc-select`.
 - `twm-clipmenu`: Clipboard history picker / delete helper.
 

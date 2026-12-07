@@ -165,16 +165,16 @@ impl SysMenuState {
         s
     }
 
-    /// Build the `Super+n` nested Neovim launcher menu:
-    /// `empty -> nvim`, `project -> ls ~/.local/src -> open project in nvim`.
-    pub fn open_nvim_menu(&mut self, output_w: i32, output_h: i32) {
+    /// Build the `Super+n` nested `tim` launcher menu:
+    /// `empty -> tim`, `project -> ls ~/.local/src -> tim .`, `find -> tim --find`, `today`, `index`.
+    pub fn open_tim_menu(&mut self, output_w: i32, output_h: i32) {
         let items = vec![
             SysMenuItem {
                 id: "empty".into(),
                 label: "empty".into(),
-                hint: "Open nvim".into(),
+                hint: "Open tim".into(),
                 action: MenuAction::Terminal {
-                    args: "nvim".into(),
+                    args: "tim".into(),
                 },
             },
             SysMenuItem {
@@ -184,12 +184,39 @@ impl SysMenuState {
                 action: MenuAction::DynamicList {
                     title: "Projects (~/.local/src)".into(),
                     list_command: "ls -1A \"$HOME/.local/src\" 2>/dev/null".into(),
-                    on_select: "--working-directory \"$HOME/.local/src/\"{} nvim".into(),
+                    on_select: "--working-directory \"$HOME/.local/src/\"{} tim .".into(),
                     in_terminal: true,
                 },
             },
+            SysMenuItem {
+                id: "find".into(),
+                label: "find".into(),
+                hint: "Find file in ~/.local/src ->".into(),
+                action: MenuAction::DynamicList {
+                    title: "Find in Project (~/.local/src)".into(),
+                    list_command: "ls -1A \"$HOME/.local/src\" 2>/dev/null".into(),
+                    on_select: "--working-directory \"$HOME/.local/src/\"{} tim --find".into(),
+                    in_terminal: true,
+                },
+            },
+            SysMenuItem {
+                id: "today".into(),
+                label: "today".into(),
+                hint: "Today's diary note".into(),
+                action: MenuAction::Terminal {
+                    args: "tim --notes-today".into(),
+                },
+            },
+            SysMenuItem {
+                id: "index".into(),
+                label: "index".into(),
+                hint: "Notes index".into(),
+                action: MenuAction::Terminal {
+                    args: "tim --notes-index".into(),
+                },
+            },
         ];
-        self.open_custom("Neovim", items, output_w, output_h);
+        self.open_custom("Tim", items, output_w, output_h);
     }
 
     pub fn open_custom(
@@ -467,14 +494,17 @@ mod tests {
     }
 
     #[test]
-    fn nested_menu_push_pop_and_nvim_menu() {
+    fn nested_menu_push_pop_and_tim_menu() {
         let mut menu = SysMenuState::new(1920, 1080);
-        menu.open_nvim_menu(1920, 1080);
+        menu.open_tim_menu(1920, 1080);
         assert!(menu.visible);
-        assert_eq!(menu.title, "Neovim");
-        assert_eq!(menu.items.len(), 2);
+        assert_eq!(menu.title, "Tim");
+        assert_eq!(menu.items.len(), 5);
         assert_eq!(menu.items[0].id, "empty");
         assert_eq!(menu.items[1].id, "project");
+        assert_eq!(menu.items[2].id, "find");
+        assert_eq!(menu.items[3].id, "today");
+        assert_eq!(menu.items[4].id, "index");
 
         menu.push_page(
             "Projects (~/.local/src)",
@@ -488,10 +518,10 @@ mod tests {
         assert_eq!(menu.title, "Projects (~/.local/src)");
         assert_eq!(menu.stack.len(), 1);
 
-        // First pop returns to Neovim root
+        // First pop returns to Tim root
         assert!(menu.pop_or_hide(1920, 1080));
         assert!(menu.visible);
-        assert_eq!(menu.title, "Neovim");
+        assert_eq!(menu.title, "Tim");
         assert!(menu.stack.is_empty());
 
         // Second pop hides menu

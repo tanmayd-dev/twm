@@ -18,7 +18,7 @@ fn test_e2e_full_validation() -> Result<()> {
 
     let mut first = SyntheticClient::connect_and_map(&host.wayland_sock_path, "terminal", "foot")?;
     std::thread::sleep(Duration::from_millis(50));
-    let mut second = SyntheticClient::connect_and_map(&host.wayland_sock_path, "editor", "nvim")?;
+    let mut second = SyntheticClient::connect_and_map(&host.wayland_sock_path, "editor", "tim")?;
     std::thread::sleep(Duration::from_millis(100));
     let windows = host.twmctl(&["get", "windows"])?;
     assert_eq!(windows.as_array().map(Vec::len), Some(2));

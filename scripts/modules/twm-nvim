@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Modular Neovim launcher: empty session or project directory under ~/.local/src.
+# Modular tim editor launcher: empty session, project directory under ~/.local/src, find, or notes.
 set -euo pipefail
 
 term="$(dirname -- "${BASH_SOURCE[0]}")/twm-terminal"
@@ -9,17 +9,28 @@ fi
 
 case "${1:-empty}" in
     empty|"")
-        exec "$term" nvim
+        exec "$term" tim
         ;;
-    project)
+    today)
+        exec "$term" tim --notes-today
+        ;;
+    index)
+        exec "$term" tim --notes-index
+        ;;
+    project|find)
+        mode="$1"
         dir="${2:-}"
         if [[ -z "$dir" ]]; then
             dir="$(ls -1A "$HOME/.local/src" 2>/dev/null | fuzzel --dmenu --prompt='Project> ' || true)"
         fi
         [[ -n "$dir" ]] || exit 0
-        exec "$term" --working-directory "$HOME/.local/src/$dir" nvim .
+        if [[ "$mode" == "find" ]]; then
+            exec "$term" --working-directory "$HOME/.local/src/$dir" tim --find
+        else
+            exec "$term" --working-directory "$HOME/.local/src/$dir" tim .
+        fi
         ;;
     *)
-        exec "$term" --working-directory "$1" nvim .
+        exec "$term" --working-directory "$1" tim .
         ;;
 esac

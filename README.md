@@ -11,7 +11,7 @@
 - **Window Swallowing:** Process-tree (`/proc/<pid>/stat`) terminal swallowing hides parent terminals (`foot`, `footclient`, `kitty`, `alacritty`, `wezterm`, `ghostty`, `st`) when they spawn a GUI window, and restores & refocuses them on close.
 - **Native Unokai UI Overlays:**
   - **Spotlight HUD (`Super+Shift+p` / `Super+Shift+Return`):** Fuzzy window/app launcher and built-in arithmetic calculator (`+`, `-`, `*`, `/`, `%`, `()`).
-  - **Nested Menus (`Super+n`, `Super+BackSpace`):** Stack-based Unokai overlay supporting static submenus and dynamic command-driven lists (e.g. `Super+n` → `empty` / `project` → `~/.local/src` → `nvim`).
+  - **Nested Menus (`Super+n`, `Super+BackSpace`):** Stack-based Unokai overlay supporting static submenus and dynamic command-driven lists (e.g. `Super+n` → `empty` / `project` / `find` → `~/.local/src` → `tim`, plus `today` / `index`).
   - **Status Bar, Empty-Workspace Dock & Low-Battery Perimeter Alert.**
 - **Modular Scripts & IPC:** Out-of-process scripts in [`scripts/modules/`](scripts/modules/) and `~/.config/twm/scripts/`, plus NDJSON IPC via `twmctl`.
 - **Multi-Backend:** Direct DRM/KMS + libseat + libinput for TTY/display managers, nested Winit for desktop testing, and Headless/Headless-GPU for CI.
@@ -25,7 +25,7 @@ twm/
 ├── twm-host/                 # Static supervisor binary (dlopen + SIGUSR1 hot-reload)
 ├── twm-shell/                # Hot-reloadable compositor shell (cdylib + rlib)
 │   └── src/
-│       ├── config.rs         # Compiled defaults & ~/.config/twm/config parser
+│       ├── config.rs         # Compile-time configuration constants
 │       ├── input/            # Keyboard bindings, gamepad mode, Wacom tablet
 │       ├── ipc/              # NDJSON UNIX socket server & event observer hub
 │       ├── power/            # Game mode, direct scanout markers, scratchpad
@@ -40,7 +40,7 @@ twm/
 │   ├── twm-screenshot        # Region / window / screen capture helper
 │   └── modules/              # Modular user-overridable helper scripts
 ├── docs/
-│   ├── CONFIGURATION.md      # Complete map of runtime & compiled config locations
+│   ├── CONFIGURATION.md      # Complete map of compiled config locations
 │   ├── PLAN.md               # Architecture specification & implementation plan
 │   └── HANDOFF.md            # Session verification & milestone handoff notes
 └── tests/                    # Autonomous headless & IPC integration test suite
@@ -82,7 +82,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Configuration
 
-See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for the full reference of runtime options (`~/.config/twm/config`), compiled defaults (`twm-shell/src/config.rs`), keybindings (`twm-shell/src/input/keyboard.rs`), nested menus (`twm-shell/src/ui/sysmenu.rs`), and modular scripts (`scripts/modules/`).
+See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for the full reference of compiled configuration (`twm-shell/src/config.rs`), keybindings (`twm-shell/src/input/keyboard.rs`), nested menus (`twm-shell/src/ui/sysmenu.rs`), and modular scripts (`scripts/modules/`).
 
 ---
 
@@ -93,8 +93,8 @@ See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for the full reference of
 | `Super+Return` | Launch terminal (`footclient` / `foot`) |
 | `Super+Shift+p` / `Super+Shift+Return` | Toggle Spotlight HUD (apps, windows, calculator) |
 | `Super+BackSpace` | Toggle System Menu |
-| `Super+n` | Open nested Neovim menu (`empty` → `nvim`, `project` → `~/.local/src` → `nvim`) |
-| `Super+d` / `Super+u` | Open `nvim -c NotesToday` / `nvim -c NotesIndex` |
+| `Super+n` | Open nested `tim` editor menu (`empty` → `tim`, `project` → `~/.local/src` → `tim .`, `find` → `tim --find`, `today`, `index`) |
+| `Super+d` / `Super+u` | Open `tim --notes-today` / `tim --notes-index` |
 | `Super+o` / `Super+Shift+o` | Launch `antigravity` in `~/.local/src` / `oc-select` |
 | `Super+e` / `Super+i` / `Super+m` / `Super+w` | Emacs, `nmtui`, `mathypad`, `zen-browser` |
 | `Super+s` / `Super+Shift+s` / `Super+Ctrl+Shift+s` | Screenshot (region / window / screen) |
