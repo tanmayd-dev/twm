@@ -1713,21 +1713,6 @@ fn handle_dispatch(
             Err("Missing id or geometry [x, y, w, h]".to_string())
         }
 
-        "set_gaps" => {
-            let inner = params
-                .get("inner")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(s.runtime_config.gaps_inner as i64) as i32;
-            let outer = params
-                .get("outer")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(s.runtime_config.gaps_outer as i64) as i32;
-            s.runtime_config.gaps_inner = inner.clamp(0, 64);
-            s.runtime_config.gaps_outer = outer.clamp(0, 128);
-            recompute_current_layout(&mut s);
-            Ok(json!({"success": true, "gaps_inner": s.runtime_config.gaps_inner, "gaps_outer": s.runtime_config.gaps_outer}))
-        }
-
         "scratchpad_move" => {
             let focused_id = s.focused_id;
             if let Some(w) = s.windows.iter_mut().find(|w| w.id == focused_id) {

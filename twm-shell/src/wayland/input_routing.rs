@@ -133,12 +133,10 @@ pub(super) fn process_keyboard_key(
             if consumed {
                 state.intercepted_keycodes.insert(raw_code);
                 if is_repeatable_compositor_key(&name, overlay_text_input) {
-                    let (delay_ms, rate_hz) = state
-                        .shell_state
-                        .lock()
-                        .ok()
-                        .map(|s| (s.runtime_config.repeat_delay, s.runtime_config.repeat_rate))
-                        .unwrap_or((300, 40));
+                    let (delay_ms, rate_hz) = (
+                        crate::config::REPEAT_DELAY,
+                        crate::config::REPEAT_RATE,
+                    );
                     let interval = Duration::from_millis((1000 / rate_hz.max(1)) as u64);
                     state.active_key_repeat = Some(ActiveKeyRepeat {
                         name,

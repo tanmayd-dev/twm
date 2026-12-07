@@ -45,18 +45,27 @@ pub fn process_key_event(
 ) -> bool {
     let key = key.to_ascii_lowercase();
     if state.spotlight.visible {
-        if modifiers != KeyModifiers::NONE && modifiers != KeyModifiers::SHIFT {
+        if modifiers != KeyModifiers::NONE
+            && modifiers != KeyModifiers::SHIFT
+            && modifiers != KeyModifiers::CTRL
+        {
+            return true;
+        }
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            if step < 0 {
+                state.spotlight.select_prev();
+            } else {
+                state.spotlight.select_next();
+            }
             return true;
         }
         match key.as_str() {
-            "escape" => state.spotlight.hide(),
-            "up" => state.spotlight.select_prev(),
-            "down" | "tab" => state.spotlight.select_next(),
-            "backspace" => {
+            "escape" if modifiers == KeyModifiers::NONE => state.spotlight.hide(),
+            "backspace" if modifiers == KeyModifiers::NONE => {
                 let windows = state.windows.clone();
                 state.spotlight.backspace(&windows);
             }
-            "return" | "enter" => {
+            "return" | "enter" if modifiers == KeyModifiers::NONE => {
                 let candidate = state.spotlight.selected_candidate().cloned();
                 state.spotlight.hide();
                 if let Some(candidate) = candidate {
@@ -87,7 +96,7 @@ pub fn process_key_event(
                     }
                 }
             }
-            _ => {
+            _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
                 if let Some(character) =
                     spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT)
                 {
@@ -100,6 +109,7 @@ pub fn process_key_event(
                     return true;
                 }
             }
+            _ => return true,
         }
         return true;
     }
@@ -109,6 +119,14 @@ pub fn process_key_event(
             && modifiers != KeyModifiers::CTRL
             && modifiers != KeyModifiers::LOGO
         {
+            return true;
+        }
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            if step < 0 {
+                state.sysmenu.select_prev();
+            } else {
+                state.sysmenu.select_next();
+            }
             return true;
         }
         let [ow, oh] = state.output_size;
@@ -123,10 +141,6 @@ pub fn process_key_event(
                     state.sysmenu.pop_or_hide(ow, oh);
                 }
             }
-            "up" if modifiers == KeyModifiers::NONE => state.sysmenu.select_prev(),
-            "k" if modifiers == KeyModifiers::CTRL => state.sysmenu.select_prev(),
-            "down" | "tab" if modifiers == KeyModifiers::NONE => state.sysmenu.select_next(),
-            "j" if modifiers == KeyModifiers::CTRL => state.sysmenu.select_next(),
             "return" | "enter" | "right" if modifiers == KeyModifiers::NONE => {
                 let idx = state.sysmenu.selected_index;
                 crate::telemetry::inc("feature.overlay.sysmenu.activate");
@@ -166,10 +180,6 @@ pub fn process_key_event(
     let exact = |wanted| modifiers == wanted;
     let mut needs_relayout = true;
     match key.as_str() {
-        "d" if exact(KeyModifiers::LOGO) => {
-            run_terminal("tim --notes-today");
-            needs_relayout = false;
-        }
         "d" if exact(KeyModifiers::LOGO_SHIFT) => {
             state.nmaster = state.nmaster.saturating_sub(1).max(1)
         }
@@ -228,10 +238,6 @@ pub fn process_key_event(
         "t" if exact(KeyModifiers::LOGO) => {
             state.tablet_confined = !state.tablet_confined;
             crate::telemetry::inc("feature.wm.tablet_confinement_toggle");
-            needs_relayout = false;
-        }
-        "u" if exact(KeyModifiers::LOGO) => {
-            run_terminal("tim --notes-index");
             needs_relayout = false;
         }
         "v" if exact(KeyModifiers::LOGO) => {
@@ -843,6 +849,16 @@ fn run_shell(command: &str) {
     spawn_shell_command(command, None);
 }
 
+fn overlay_nav_step(key: &str, modifiers: KeyModifiers) -> Option<i8> {
+    match key {
+        "up" if modifiers == KeyModifiers::NONE => Some(-1),
+        "k" if modifiers == KeyModifiers::CTRL => Some(-1),
+        "down" | "tab" if modifiers == KeyModifiers::NONE => Some(1),
+        "j" if modifiers == KeyModifiers::CTRL => Some(1),
+        _ => None,
+    }
+}
+
 fn spotlight_char_for_key(key: &str, shift: bool) -> Option<char> {
     match key {
         "space" => Some(' '),
@@ -1246,5 +1262,21 @@ mod tests {
         // Mod+0 on filtered list with <10 items does nothing; Mod+1 activates 1st item
         assert!(process_key_event(&mut state, &observer, "0", KeyModifiers::LOGO));
         assert!(state.sysmenu.visible);
+    }
+
+    #[test]
+    fn spotlight_navigates_with_ctrl_jk() {
+        let (mut state, observer) = state_with_windows();
+        let windows = state.windows.clone();
+        state.spotlight.show();
+        state.spotlight.query("", &windows);
+        assert!(state.spotlight.candidates.len() >= 2);
+        assert_eq!(state.spotlight.selected_index, 0);
+
+        assert!(process_key_event(&mut state, &observer, "j", KeyModifiers::CTRL));
+        assert_eq!(state.spotlight.selected_index, 1);
+
+        assert!(process_key_event(&mut state, &observer, "k", KeyModifiers::CTRL));
+        assert_eq!(state.spotlight.selected_index, 0);
     }
 }

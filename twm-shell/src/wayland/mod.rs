@@ -318,18 +318,10 @@ impl FingerAxisFilter {
 
 impl WaylandState {
     fn handle_libinput_event(&mut self, event: InputEvent<LibinputInputBackend>) {
-        let (natural_scroll, tap_to_click, accel_profile, pointer_speed) = self
-            .shell_state
-            .lock()
-            .map(|s| {
-                (
-                    s.runtime_config.natural_scroll,
-                    s.runtime_config.tap_to_click,
-                    s.runtime_config.accel_profile.clone(),
-                    s.runtime_config.pointer_speed,
-                )
-            })
-            .unwrap_or((true, true, "adaptive".to_string(), 0.0));
+        let natural_scroll = crate::config::NATURAL_SCROLL;
+        let tap_to_click = crate::config::TAP_TO_CLICK;
+        let accel_profile = crate::config::ACCEL_PROFILE;
+        let pointer_speed = crate::config::POINTER_SPEED;
 
         match event {
             InputEvent::DeviceAdded { mut device } => {
@@ -645,9 +637,9 @@ impl WaylandState {
                     .unwrap_or(crate::ui::HoverTarget::None)
             } else if shell.bar.visible
                 && y >= 0.0
-                && y < shell.runtime_config.bar_height as f64
+                && y < crate::config::BAR_HEIGHT as f64
             {
-                let bh = shell.runtime_config.bar_height as i32;
+                let bh = crate::config::BAR_HEIGHT as i32;
                 if shell.bar.is_close_button_hit(x, y) {
                     crate::ui::HoverTarget::BarClose
                 } else if let Some(tag_idx) = (0..crate::config::NUM_TAGS).find(|&idx| {
@@ -736,13 +728,13 @@ impl WaylandState {
         let hit = surface_under_pointer(self, self.pointer_location);
         let target_id = hit.as_ref().and_then(|(_, _, id)| *id);
         let focused = hit.map(|(surface, local, _)| (surface, local));
-        let (old_focus, ffm) = self
+        let old_focus = self
             .shell_state
             .lock()
             .ok()
-            .map(|shell| (shell.focused_id, shell.runtime_config.focus_follows_mouse))
-            .unwrap_or((0, true));
-        if ffm {
+            .map(|shell| shell.focused_id)
+            .unwrap_or(0);
+        if crate::config::FOCUS_FOLLOWS_MOUSE {
             if let Some(id) = target_id {
                 if id != old_focus {
                     if let Ok(mut shell) = self.shell_state.lock() {
@@ -833,9 +825,9 @@ impl WaylandState {
                 handled = true;
             } else if shell.bar.visible
                 && y >= 0.0
-                && y < shell.runtime_config.bar_height as f64
+                && y < crate::config::BAR_HEIGHT as f64
             {
-                let bh = shell.runtime_config.bar_height as i32;
+                let bh = crate::config::BAR_HEIGHT as i32;
                 if shell.bar.is_close_button_hit(x, y) {
                     shell
                         .ui_anim
@@ -1068,10 +1060,10 @@ impl WaylandState {
         let mut is_fullscreen = false;
         let mut override_tag: Option<u32> = None;
 
-        if let Ok(s) = self.shell_state.lock() {
+        {
             let app_lower = app_id_str.to_ascii_lowercase();
             let title_lower = title_str.to_ascii_lowercase();
-            for rule in &s.runtime_config.window_rules {
+            for rule in crate::config::WINDOW_RULES {
                 let m = rule.matcher.to_ascii_lowercase();
                 if app_lower.contains(&m) || title_lower.contains(&m) {
                     if let Some(f) = rule.floating {
@@ -1354,7 +1346,6 @@ pub struct WaylandServer {
     status_refresh: Arc<(Mutex<crate::StatusControl>, Condvar)>,
     status_shell: Arc<Mutex<Arc<Mutex<ShellState>>>>,
     pactl_pid: Arc<Mutex<Option<u32>>>,
-    plugin_pids: Vec<u32>,
     pub wakeup_ping: ping::Ping,
 }
 
@@ -1420,18 +1411,12 @@ impl WaylandServer {
             Display::new().map_err(|e| anyhow!("Failed to create wayland Display: {e}"))?;
         let dh = display.handle();
 
-        let (repeat_delay, repeat_rate, autostart_cmds, plugin_cmds, status_refresh) = shell_state
+        let status_refresh = shell_state
             .lock()
-            .map(|s| {
-                (
-                    s.runtime_config.repeat_delay,
-                    s.runtime_config.repeat_rate,
-                    s.runtime_config.autostart.clone(),
-                    s.runtime_config.plugin_commands(),
-                    Arc::clone(&s.status_refresh),
-                )
-            })
-            .unwrap_or_else(|_| (300, 40, Vec::new(), Vec::new(), crate::default_status_refresh()));
+            .map(|s| Arc::clone(&s.status_refresh))
+            .unwrap_or_else(|_| crate::default_status_refresh());
+        let repeat_delay = crate::config::REPEAT_DELAY;
+        let repeat_rate = crate::config::REPEAT_RATE;
 
         // Initialize Smithay compositor globals
         let compositor_state = CompositorState::new::<WaylandState>(&dh);
@@ -1943,7 +1928,7 @@ impl WaylandServer {
             let size = physical.size();
             if let Ok(mut s) = shell_state.lock() {
                 s.output_size = [size.0, size.1];
-                s.bar.geometry = [0, 0, size.0, s.runtime_config.bar_height as i32];
+                s.bar.geometry = [0, 0, size.0, crate::config::BAR_HEIGHT as i32];
                 s.bar.close_button_rect = [size.0 - 25, 2, 22, 20];
             }
             wayland_state.sync_shell_outputs();
@@ -1951,14 +1936,13 @@ impl WaylandServer {
             let size = gpu.size;
             if let Ok(mut s) = shell_state.lock() {
                 s.output_size = [size.w, size.h];
-                s.bar.geometry = [0, 0, size.w, s.runtime_config.bar_height as i32];
+                s.bar.geometry = [0, 0, size.w, crate::config::BAR_HEIGHT as i32];
                 s.bar.close_button_rect = [size.w - 25, 2, 22, 20];
             }
             wayland_state.sync_shell_outputs();
         }
 
-        let mut plugin_pids = Vec::new();
-        if backend_mode != 1 {
+        if backend_mode != 1 && !crate::config::AUTOSTART_COMMANDS.is_empty() {
             let child_wayland = std::env::var("XDG_RUNTIME_DIR")
                 .ok()
                 .and_then(|dir| {
@@ -1968,24 +1952,13 @@ impl WaylandServer {
                         .map(|p| p.to_string_lossy().to_string())
                 })
                 .unwrap_or_else(|| socket_path.to_string_lossy().to_string());
-            for cmd in autostart_cmds {
+            for cmd in crate::config::AUTOSTART_COMMANDS {
                 let _ = std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(&cmd)
+                    .arg(cmd)
                     .env("WAYLAND_DISPLAY", &child_wayland)
                     .stdin(std::process::Stdio::null())
                     .spawn();
-            }
-            for plugin in plugin_cmds {
-                if let Ok(child) = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&plugin)
-                    .env("WAYLAND_DISPLAY", &child_wayland)
-                    .stdin(std::process::Stdio::null())
-                    .spawn()
-                {
-                    plugin_pids.push(child.id());
-                }
             }
         }
 
@@ -2078,7 +2051,6 @@ impl WaylandServer {
             status_refresh,
             status_shell,
             pactl_pid,
-            plugin_pids,
             wakeup_ping,
         })
     }
@@ -2713,11 +2685,6 @@ impl Drop for WaylandServer {
                 unsafe {
                     libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
-            }
-        }
-        for pid in self.plugin_pids.drain(..) {
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }
         }
         info!(

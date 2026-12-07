@@ -163,11 +163,6 @@ enum DispatchSubcommand {
         /// tile | float | monocle | grid | dwindle
         layout: String,
     },
-    /// Set inner and outer window gaps
-    SetGaps {
-        inner: i32,
-        outer: i32,
-    },
     /// Move focused window to/from scratchpad
     ScratchpadMove,
     /// Toggle scratchpad window visibility
@@ -494,9 +489,6 @@ fn main() -> Result<()> {
                 }
                 DispatchSubcommand::SetLayout { layout } => {
                     json!({"action": "set_layout", "layout": layout})
-                }
-                DispatchSubcommand::SetGaps { inner, outer } => {
-                    json!({"action": "set_gaps", "inner": inner, "outer": outer})
                 }
                 DispatchSubcommand::ScratchpadMove => {
                     json!({"action": "scratchpad_move"})

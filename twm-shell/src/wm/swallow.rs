@@ -6,7 +6,6 @@
 //! inherits its tag, output, and tiling slot. When the child closes, the
 //! terminal is unswallowed and refocused.
 
-use crate::config::RuntimeConfig;
 use crate::{ShellState, WindowEntry};
 
 /// Read the parent PID (`ppid`) of `pid` from `/proc/<pid>/stat`.
@@ -44,33 +43,31 @@ pub fn ancestor_pids(pid: i32) -> Vec<i32> {
 
 /// Return true if `app_id` matches one of the configured terminal identifiers
 /// or a `swallow` window rule.
-pub fn is_terminal_swallower(app_id: &str, title: &str, cfg: &RuntimeConfig) -> bool {
+pub fn is_terminal_swallower(app_id: &str, title: &str) -> bool {
     let app_lower = app_id.to_ascii_lowercase();
     let title_lower = title.to_ascii_lowercase();
-    for rule in &cfg.window_rules {
+    for rule in crate::config::WINDOW_RULES {
         let m = rule.matcher.to_ascii_lowercase();
         if (app_lower.contains(&m) || title_lower.contains(&m)) && rule.swallow == Some(true) {
             return true;
         }
     }
     !app_lower.is_empty()
-        && cfg
-            .swallow_terminals
+        && crate::config::SWALLOW_TERMINALS
             .iter()
             .any(|term| app_lower == *term || app_lower.ends_with(&format!(".{term}")))
 }
 
-fn is_swallow_excluded(app_id: &str, title: &str, cfg: &RuntimeConfig) -> bool {
+fn is_swallow_excluded(app_id: &str, title: &str) -> bool {
     let app_lower = app_id.to_ascii_lowercase();
     let title_lower = title.to_ascii_lowercase();
-    if cfg
-        .swallow_exclude
+    if crate::config::SWALLOW_EXCLUDE
         .iter()
         .any(|ex| !ex.is_empty() && (app_lower.contains(ex) || title_lower.contains(ex)))
     {
         return true;
     }
-    cfg.window_rules.iter().any(|rule| {
+    crate::config::WINDOW_RULES.iter().any(|rule| {
         let m = rule.matcher.to_ascii_lowercase();
         rule.swallow == Some(false) && (app_lower.contains(&m) || title_lower.contains(&m))
     })
@@ -87,11 +84,11 @@ pub fn try_swallow_with_ancestors(
     new_entry: &mut WindowEntry,
     ancestors: &[i32],
 ) -> bool {
-    if !state.runtime_config.swallow_enable || ancestors.is_empty() {
+    if !crate::config::SWALLOW_ENABLE || ancestors.is_empty() {
         return false;
     }
-    if is_terminal_swallower(&new_entry.app_id, &new_entry.title, &state.runtime_config)
-        || is_swallow_excluded(&new_entry.app_id, &new_entry.title, &state.runtime_config)
+    if is_terminal_swallower(&new_entry.app_id, &new_entry.title)
+        || is_swallow_excluded(&new_entry.app_id, &new_entry.title)
     {
         return false;
     }
@@ -101,7 +98,7 @@ pub fn try_swallow_with_ancestors(
             && w.swallowed_by.is_none()
             && !w.scratchpad
             && w.pid.is_some_and(|p| ancestors.contains(&p))
-            && is_terminal_swallower(&w.app_id, &w.title, &state.runtime_config)
+            && is_terminal_swallower(&w.app_id, &w.title)
     };
 
     // Prefer the currently focused terminal (important for footclient/foot --server

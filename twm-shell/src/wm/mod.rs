@@ -178,8 +178,8 @@ pub fn predict_next_client_size(state: &ShellState) -> [i32; 2] {
         eff_bar,
         state.mfact,
         state.nmaster,
-        state.runtime_config.gaps_inner,
-        state.runtime_config.gaps_outer,
+        crate::config::GAPS_INNER,
+        crate::config::GAPS_OUTER,
     );
     let slot = computed.last().copied().unwrap_or(area);
     let bw = effective_border_width(state, refs.len(), layout_kind);
@@ -187,11 +187,11 @@ pub fn predict_next_client_size(state: &ShellState) -> [i32; 2] {
     [client[2].max(1), client[3].max(1)]
 }
 
-pub fn effective_border_width(state: &ShellState, visible_tiled_count: usize, layout: LayoutKind) -> i32 {
-    if state.runtime_config.smart_borders && (visible_tiled_count <= 1 || layout == LayoutKind::Monocle) {
+pub fn effective_border_width(_state: &ShellState, visible_tiled_count: usize, layout: LayoutKind) -> i32 {
+    if crate::config::SMART_BORDERS && (visible_tiled_count <= 1 || layout == LayoutKind::Monocle) {
         0
     } else {
-        state.runtime_config.border_width as i32
+        crate::config::BORDER_WIDTH as i32
     }
 }
 
@@ -297,8 +297,8 @@ pub fn recompute_current_layout(state: &mut ShellState) {
             eff_bar,
             state.mfact,
             state.nmaster,
-            state.runtime_config.gaps_inner,
-            state.runtime_config.gaps_outer,
+            crate::config::GAPS_INNER,
+            crate::config::GAPS_OUTER,
         );
     }
 
@@ -322,7 +322,7 @@ fn finish_layout_animation(
     previous_geometries: &[(u32, [i32; 4])],
     now: std::time::Instant,
 ) {
-    if state.runtime_config.animation_ms == 0 {
+    if crate::config::ANIMATION_MS == 0 {
         state.animation_from.clear();
         state.animation_started = None;
         state.pending_configures = true;
@@ -381,8 +381,8 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
         bar_height,
         state.mfact,
         state.nmaster,
-        state.runtime_config.gaps_inner,
-        state.runtime_config.gaps_outer,
+        crate::config::GAPS_INNER,
+        crate::config::GAPS_OUTER,
     );
 
     finish_layout_animation(state, &previous_geometries, now);

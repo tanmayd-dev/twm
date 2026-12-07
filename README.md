@@ -94,7 +94,6 @@ See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for the full reference of
 | `Super+Shift+p` / `Super+Shift+Return` | Toggle Spotlight HUD (apps, windows, calculator) |
 | `Super+BackSpace` | Toggle System Menu |
 | `Super+n` | Open nested `tim` editor menu (`empty` → `tim`, `project` → `~/.local/src` → `tim .`, `find` → `tim --find`, `today`, `index`) |
-| `Super+d` / `Super+u` | Open `tim --notes-today` / `tim --notes-index` |
 | `Super+o` / `Super+Shift+o` | Launch `antigravity` in `~/.local/src` / `oc-select` |
 | `Super+e` / `Super+i` / `Super+m` / `Super+w` | Emacs, `nmtui`, `mathypad`, `zen-browser` |
 | `Super+s` / `Super+Shift+s` / `Super+Ctrl+Shift+s` | Screenshot (region / window / screen) |

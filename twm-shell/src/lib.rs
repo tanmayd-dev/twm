@@ -180,9 +180,6 @@ pub struct ShellState {
     /// Backend mode from `twm-host` (0=DRM, 1=Headless, 2=Winit, 3=HeadlessGpu).
     #[serde(default)]
     pub backend_mode: u32,
-    /// Runtime configuration loaded from ~/.config/twm/config.
-    #[serde(default)]
-    pub runtime_config: crate::config::RuntimeConfig,
     /// Live status-widget refresh signal shared with background status watcher.
     #[serde(skip, default = "default_status_refresh")]
     pub status_refresh: Arc<(Mutex<StatusControl>, std::sync::Condvar)>,
@@ -283,15 +280,14 @@ fn default_gamepad_mode() -> String {
 
 impl ShellState {
     pub fn new() -> Self {
-        let runtime_config = crate::config::RuntimeConfig::load();
         let mut bar = crate::ui::bar::BarState::new(1920);
-        bar.visible = runtime_config.bar_visible;
-        bar.geometry[3] = runtime_config.bar_height as i32;
+        bar.visible = crate::config::BAR_VISIBLE;
+        bar.geometry[3] = crate::config::BAR_HEIGHT as i32;
         ShellState {
             active_tags: 1, // tag 1 active by default
             windows: Vec::new(),
             focused_id: 0,
-            layout: runtime_config.default_layout.clone(),
+            layout: crate::config::DEFAULT_LAYOUT.to_string(),
             power_mode: "desktop".to_string(),
             direct_scanout: false,
             game_candidate: None,
@@ -306,8 +302,8 @@ impl ShellState {
             output: default_output(),
             output_size: default_output_size(),
             status: default_status(),
-            mfact: runtime_config.mfact,
-            nmaster: runtime_config.nmaster,
+            mfact: crate::config::MASTER_FACTOR,
+            nmaster: crate::config::MASTER_COUNT,
             focus_stack: Vec::new(),
             bar,
             dock: crate::ui::dock::DockState::new(1920, 1080),
@@ -334,7 +330,6 @@ impl ShellState {
             render_latencies_us: std::collections::VecDeque::with_capacity(600),
             gpu_backend_active: false,
             backend_mode: 0,
-            runtime_config,
             status_refresh: default_status_refresh(),
             abi_version: shell_abi_version(),
         }
@@ -359,19 +354,19 @@ impl ShellState {
 
     pub fn effective_bar_height(&self) -> u32 {
         if self.bar.visible {
-            self.runtime_config.bar_height
+            crate::config::BAR_HEIGHT
         } else {
             0
         }
     }
 
     pub fn animation_duration_secs(&self) -> f32 {
-        (self.runtime_config.animation_ms as f32 / 1000.0).max(0.001)
+        (crate::config::ANIMATION_MS as f32 / 1000.0).max(0.001)
     }
 
     #[inline]
     pub fn anim_scale(&self) -> f32 {
-        crate::ui::anim::UiAnimations::scale_from_ms(self.runtime_config.animation_ms)
+        crate::ui::anim::UiAnimations::scale_from_ms(crate::config::ANIMATION_MS)
     }
 
     /// Synchronize transient UI micro-animations against current shell state.
@@ -415,14 +410,14 @@ impl ShellState {
 
     /// True if any window geometry transition or invisible UI micro-animation is active.
     pub fn is_animating(&self, now: std::time::Instant) -> bool {
-        if self.runtime_config.animation_ms == 0 {
+        if crate::config::ANIMATION_MS == 0 {
             return false;
         }
         self.animation_started.is_some() || self.ui_anim.is_active(now, self.anim_scale())
     }
 
     pub fn animated_geometry(&self, window: &WindowEntry, now: std::time::Instant) -> [i32; 4] {
-        if self.runtime_config.animation_ms == 0 {
+        if crate::config::ANIMATION_MS == 0 {
             return window.geometry;
         }
         let Some(started) = self.animation_started else {
@@ -804,7 +799,6 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         return std::ptr::null_mut();
     }
     shell_state.abi_version = shell_abi_version();
-    shell_state.runtime_config = crate::config::RuntimeConfig::load();
     shell_state.reload_count += 1;
     crate::telemetry::init_session(shell_state.backend_mode, &shell_state.layout);
     crate::telemetry::inc("feature.wm.hot_reload");

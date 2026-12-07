@@ -52,9 +52,9 @@ for arg in "$@"; do
     esac
 done
 
-if (( ! startup_selected )) && command -v foot >/dev/null 2>&1; then
-    set -- "$@" --startup foot
-fi
+# if (( ! startup_selected )) && command -v foot >/dev/null 2>&1; then
+#     set -- "$@" --startup foot
+# fi
 
 if (( backend_selected )); then
     exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"

@@ -51,9 +51,9 @@ pub(super) fn ordered_visible_slots(shell: &ShellState) -> Vec<WindowSlot> {
             fullscreen: w.fullscreen,
             focused: w.focused,
             border_color: if w.focused {
-                shell.runtime_config.border_focused
+                crate::config::BORDER_FOCUSED_RGBA
             } else {
-                shell.runtime_config.border_normal
+                crate::config::BORDER_NORMAL_RGBA
             },
             alpha: 1.0,
         })
@@ -220,8 +220,8 @@ pub(super) fn build_scene_elements_for_output(
                     shell.layout.parse().unwrap_or(crate::wm::LayoutKind::Tile);
                 let tiled_count = shell.windows.iter().filter(|w| w.visible && !w.floating).count();
                 let bw = crate::wm::effective_border_width(&shell, tiled_count, layout_kind);
-                let fc = shell.runtime_config.border_focused;
-                let nc = shell.runtime_config.border_normal;
+                let fc = crate::config::BORDER_FOCUSED_RGBA;
+                let nc = crate::config::BORDER_NORMAL_RGBA;
                 for mut slot in ordered_visible_slots(&shell) {
                     if let Some(w_ref) = shell.windows.iter().find(|w| w.id == slot.id) {
                         let mut geom = shell.animated_geometry(w_ref, frame_now);

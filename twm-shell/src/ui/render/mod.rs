@@ -275,7 +275,7 @@ pub(crate) fn render_bar_and_dock(
         let mut caches = caches.borrow_mut();
 
         if anim.bar.should_draw(now, scale) && !any_fullscreen {
-            let bh = state.runtime_config.bar_height as i32;
+            let bh = crate::config::BAR_HEIGHT as i32;
             let bar_alpha = anim.bar.alpha(now, scale);
             let bar_dy = -((1.0 - bar_alpha) * (bh as f32 * 0.45)).round() as i32;
 
@@ -390,7 +390,7 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
                 &mut buffer,
                 size,
                 [wx, wy, ww, wh],
-                state.runtime_config.border_width as i32,
+                crate::config::BORDER_WIDTH as i32,
                 border_color,
             );
         }
