@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Modular opencode / antigravity launcher for twm.
+set -euo pipefail
+
+term="$(dirname -- "${BASH_SOURCE[0]}")/twm-terminal"
+if [[ ! -x "$term" ]]; then
+    term="foot"
+fi
+
+case "${1:-antigravity}" in
+    select)
+        if [[ -x "$HOME/.local/bin/oc-select" ]]; then
+            exec "$HOME/.local/bin/oc-select"
+        fi
+        ;;
+    *)
+        exec "$term" --working-directory "$HOME/.local/src" antigravity
+        ;;
+esac

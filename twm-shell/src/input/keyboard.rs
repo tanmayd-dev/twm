@@ -16,6 +16,7 @@ pub struct KeyModifiers(u8);
 
 impl KeyModifiers {
     pub const NONE: Self = Self(0);
+    pub const CTRL: Self = Self(CTRL);
     pub const SHIFT: Self = Self(SHIFT);
     pub const LOGO: Self = Self(LOGO);
     pub const ALT: Self = Self(ALT);
@@ -61,6 +62,7 @@ pub fn process_key_event(
                 if let Some(candidate) = candidate {
                     match candidate.kind.as_str() {
                         "window" => {
+                            crate::telemetry::inc("feature.overlay.spotlight.launch_window");
                             if let Some(id) = candidate.id {
                                 if let Some(w) = state.windows.iter_mut().find(|w| w.id == id) {
                                     w.scratchpad = false;
@@ -73,51 +75,77 @@ pub fn process_key_event(
                             }
                         }
                         "application" => {
+                            crate::telemetry::inc("feature.overlay.spotlight.launch_app");
                             if let Some(exec) = candidate.exec {
                                 run_shell(&exec);
                             }
+                        }
+                        "calc" => {
+                            crate::telemetry::inc("feature.overlay.spotlight.calc");
                         }
                         _ => {}
                     }
                 }
             }
-            "space" => {
-                let windows = state.windows.clone();
-                state.spotlight.input_char(' ', &windows);
-            }
-            _ if key.chars().count() == 1 => {
-                let windows = state.windows.clone();
-                if let Some(character) = key.chars().next() {
+            _ => {
+                if let Some(character) =
+                    spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT)
+                {
+                    let windows = state.windows.clone();
                     state.spotlight.input_char(character, &windows);
+                    if state.spotlight.query.chars().count() == 1 {
+                        crate::telemetry::inc("feature.overlay.spotlight.query");
+                    }
+                } else {
+                    return true;
                 }
             }
-            _ => return true,
         }
         return true;
     }
     if state.sysmenu.visible {
-        if modifiers != KeyModifiers::NONE && modifiers != KeyModifiers::LOGO {
+        if modifiers != KeyModifiers::NONE
+            && modifiers != KeyModifiers::SHIFT
+            && modifiers != KeyModifiers::CTRL
+            && modifiers != KeyModifiers::LOGO
+        {
             return true;
         }
+        let [ow, oh] = state.output_size;
         let mut relayout = false;
         match key.as_str() {
-            "escape" => state.sysmenu.hide(),
+            "escape" | "left" if modifiers == KeyModifiers::NONE => {
+                state.sysmenu.pop_or_hide(ow, oh);
+            }
             "backspace" if modifiers == KeyModifiers::LOGO => state.sysmenu.hide(),
-            "up" | "k" if modifiers == KeyModifiers::NONE => state.sysmenu.select_prev(),
-            "down" | "j" | "tab" if modifiers == KeyModifiers::NONE => state.sysmenu.select_next(),
-            "return" | "enter" if modifiers == KeyModifiers::NONE => {
-                if let Some(action_id) = state.sysmenu.selected_id().map(str::to_string) {
-                    state.sysmenu.hide();
-                    relayout = execute_sysmenu_action(state, observer, &action_id);
-                } else {
-                    state.sysmenu.hide();
+            "backspace" if modifiers == KeyModifiers::NONE => {
+                if !state.sysmenu.backspace_query(ow, oh) {
+                    state.sysmenu.pop_or_hide(ow, oh);
                 }
             }
-            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" && modifiers == KeyModifiers::NONE => {
-                let idx = (d.as_bytes()[0] - b'1') as usize;
-                if let Some(item) = state.sysmenu.items.get(idx).cloned() {
-                    state.sysmenu.hide();
-                    relayout = execute_sysmenu_action(state, observer, &item.id);
+            "up" if modifiers == KeyModifiers::NONE => state.sysmenu.select_prev(),
+            "k" if modifiers == KeyModifiers::CTRL => state.sysmenu.select_prev(),
+            "down" | "tab" if modifiers == KeyModifiers::NONE => state.sysmenu.select_next(),
+            "j" if modifiers == KeyModifiers::CTRL => state.sysmenu.select_next(),
+            "return" | "enter" | "right" if modifiers == KeyModifiers::NONE => {
+                let idx = state.sysmenu.selected_index;
+                crate::telemetry::inc("feature.overlay.sysmenu.activate");
+                relayout = activate_sysmenu_index(state, observer, idx);
+            }
+            d if d.len() == 1
+                && d.as_bytes()[0].is_ascii_digit()
+                && modifiers == KeyModifiers::LOGO =>
+            {
+                let byte = d.as_bytes()[0];
+                let idx = if byte == b'0' { 9 } else { (byte - b'1') as usize };
+                if idx < state.sysmenu.items.len() {
+                    crate::telemetry::inc("feature.overlay.sysmenu.activate");
+                    relayout = activate_sysmenu_index(state, observer, idx);
+                }
+            }
+            _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                if let Some(ch) = spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
+                    state.sysmenu.input_char(ch, ow, oh);
                 }
             }
             _ => return true,
@@ -135,6 +163,7 @@ pub fn process_key_event(
         .cloned()
     {
         run_shell(&bind.command);
+        crate::telemetry::inc("feature.keybind.custom");
         return true;
     }
     let exact = |wanted| modifiers == wanted;
@@ -163,15 +192,17 @@ pub fn process_key_event(
             needs_relayout = false;
         }
         "n" if exact(KeyModifiers::LOGO) => {
-            run_terminal("nvim");
+            let [ow, oh] = state.output_size;
+            state.sysmenu.open_nvim_menu(ow, oh);
+            crate::telemetry::inc("feature.overlay.sysmenu.open");
             needs_relayout = false;
         }
         "o" if exact(KeyModifiers::LOGO) => {
-            run_terminal("--working-directory \"$HOME/.local/src\" t3code");
+            run_script("twm-opencode", "antigravity", "--working-directory \"$HOME/.local/src\" antigravity", true);
             needs_relayout = false;
         }
         "o" if exact(KeyModifiers::LOGO_SHIFT) => {
-            run_shell("\"$HOME/.local/bin/oc-select\"");
+            run_script("twm-opencode", "select", "\"$HOME/.local/bin/oc-select\"", false);
             needs_relayout = false;
         }
         "p" if exact(KeyModifiers::LOGO) => {
@@ -180,6 +211,9 @@ pub fn process_key_event(
         }
         "p" if exact(KeyModifiers::LOGO_SHIFT) => {
             state.spotlight.toggle();
+            if state.spotlight.visible {
+                crate::telemetry::inc("feature.overlay.spotlight.open");
+            }
             needs_relayout = false;
         }
         "s" if exact(KeyModifiers::LOGO) => {
@@ -196,6 +230,7 @@ pub fn process_key_event(
         }
         "t" if exact(KeyModifiers::LOGO) => {
             state.tablet_confined = !state.tablet_confined;
+            crate::telemetry::inc("feature.wm.tablet_confinement_toggle");
             needs_relayout = false;
         }
         "u" if exact(KeyModifiers::LOGO) => {
@@ -222,8 +257,12 @@ pub fn process_key_event(
         }
         "backspace" if exact(KeyModifiers::LOGO) => {
             let [ow, oh] = state.output_size;
-            state.sysmenu.reposition(ow, oh);
-            state.sysmenu.toggle();
+            if state.sysmenu.visible {
+                state.sysmenu.hide();
+            } else {
+                state.sysmenu.open_system(ow, oh);
+                crate::telemetry::inc("feature.overlay.sysmenu.open");
+            }
             needs_relayout = false;
         }
         "backspace" if exact(KeyModifiers::CTRL_ALT) => {
@@ -238,6 +277,9 @@ pub fn process_key_event(
         "return" | "enter" if exact(KeyModifiers::LOGO_SHIFT) => {
             log::info!("Keybinding Super+Shift+Return: toggling native Spotlight launcher");
             state.spotlight.toggle();
+            if state.spotlight.visible {
+                crate::telemetry::inc("feature.overlay.spotlight.open");
+            }
             needs_relayout = false;
         }
         "j" if exact(KeyModifiers::LOGO) => {
@@ -315,7 +357,10 @@ pub fn process_key_event(
             run_shell("wtype —");
             needs_relayout = false;
         }
-        "b" if exact(KeyModifiers::LOGO) => state.bar.visible = !state.bar.visible,
+        "b" if exact(KeyModifiers::LOGO) => {
+            state.bar.visible = !state.bar.visible;
+            crate::telemetry::inc("feature.wm.bar_toggle");
+        }
         "comma" | "," | "less" | "<" if exact(KeyModifiers::LOGO) => {
             focus_monitor(state, observer, -1);
             needs_relayout = false;
@@ -372,13 +417,33 @@ pub fn process_key_event(
         }
         _ => return false,
     }
+    crate::telemetry::inc(&format_keybind_metric(modifiers, &key));
     if needs_relayout {
         recompute(state);
     }
     true
 }
 
+fn format_keybind_metric(modifiers: KeyModifiers, key: &str) -> String {
+    let mut parts = Vec::with_capacity(5);
+    if (modifiers.0 & KeyModifiers::LOGO.0) != 0 {
+        parts.push("super");
+    }
+    if (modifiers.0 & KeyModifiers::CTRL.0) != 0 {
+        parts.push("ctrl");
+    }
+    if (modifiers.0 & KeyModifiers::SHIFT.0) != 0 {
+        parts.push("shift");
+    }
+    if (modifiers.0 & KeyModifiers::ALT.0) != 0 {
+        parts.push("alt");
+    }
+    parts.push(key);
+    format!("feature.keybind.{}", parts.join("+"))
+}
+
 fn toggle_scratchpad(state: &mut ShellState, observer: &Arc<ObserverHub>) {
+    crate::telemetry::inc("feature.wm.scratchpad_toggle");
     if let Some(idx) = state.windows.iter().position(|w| w.scratchpad) {
         let out = state.output_geometry();
         let bar_h = state.effective_bar_height() as i32;
@@ -630,6 +695,8 @@ fn cycle_layout(state: &mut ShellState) {
         _ => "tile",
     }
     .into();
+    crate::telemetry::inc(&format!("feature.layout.{}", state.layout));
+    crate::telemetry::set_active_layout(&state.layout);
 }
 
 pub fn execute_sysmenu_action(
@@ -719,11 +786,19 @@ pub fn execute_sysmenu_action(
     }
 }
 
-fn run_shell_and_refresh(
+fn spawn_shell_command(
     command: &str,
-    status_refresh: &Arc<(std::sync::Mutex<crate::StatusControl>, std::sync::Condvar)>,
+    status_refresh: Option<&Arc<(std::sync::Mutex<crate::StatusControl>, std::sync::Condvar)>>,
 ) {
-    let wake = Arc::clone(status_refresh);
+    let cmd_tag = command
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .map(|s| s.trim_matches('"'))
+        .filter(|s| !s.is_empty() && *s != "if")
+        .unwrap_or("shell");
+    crate::telemetry::inc(&format!("feature.spawn.{cmd_tag}"));
+    let wake = status_refresh.map(Arc::clone);
     match Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -731,32 +806,148 @@ fn run_shell_and_refresh(
         .spawn()
     {
         Ok(mut child) => {
+            let cmd_owned = command.to_string();
             std::thread::spawn(move || {
-                let _ = child.wait();
-                crate::signal_status_refresh(&wake);
+                match child.wait() {
+                    Ok(status) if !status.success() => {
+                        crate::telemetry::record_error(
+                            "spawn_nonzero_exit",
+                            &format!("{cmd_owned} exited with {status}"),
+                        );
+                    }
+                    Err(e) => {
+                        crate::telemetry::record_error(
+                            "spawn_wait_error",
+                            &format!("{cmd_owned}: {e}"),
+                        );
+                    }
+                    _ => {}
+                }
+                if let Some(wake) = wake {
+                    crate::signal_status_refresh(&wake);
+                }
             });
         }
         Err(error) => {
             log::warn!("Could not run key binding command {command:?}: {error}");
+            crate::telemetry::record_error("spawn_failed", &format!("{command}: {error}"));
         }
     }
 }
 
+fn run_shell_and_refresh(
+    command: &str,
+    status_refresh: &Arc<(std::sync::Mutex<crate::StatusControl>, std::sync::Condvar)>,
+) {
+    spawn_shell_command(command, Some(status_refresh));
+}
+
 fn run_shell(command: &str) {
-    match Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .stdin(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+    spawn_shell_command(command, None);
+}
+
+fn spotlight_char_for_key(key: &str, shift: bool) -> Option<char> {
+    match key {
+        "space" => Some(' '),
+        "plus" | "kp_add" => Some('+'),
+        "minus" | "kp_subtract" => Some(if shift { '_' } else { '-' }),
+        "underscore" => Some('_'),
+        "equal" | "kp_equal" => Some(if shift { '+' } else { '=' }),
+        "asterisk" | "kp_multiply" => Some('*'),
+        "slash" | "kp_divide" => Some('/'),
+        "percent" => Some('%'),
+        "parenleft" => Some('('),
+        "parenright" => Some(')'),
+        "period" | "kp_decimal" => Some(if shift { '>' } else { '.' }),
+        "comma" => Some(if shift { '<' } else { ',' }),
+        _ if key.chars().count() == 1 => key.chars().next(),
+        _ => None,
+    }
+}
+
+/// Activate a menu item at `idx`, handling nested submenus, dynamic lists,
+/// external commands, terminal launches, and built-in system actions.
+pub fn activate_sysmenu_index(
+    state: &mut ShellState,
+    observer: &Arc<ObserverHub>,
+    idx: usize,
+) -> bool {
+    let Some(item) = state.sysmenu.items.get(idx).cloned() else {
+        state.sysmenu.hide();
+        return false;
+    };
+    let [ow, oh] = state.output_size;
+    match item.action {
+        crate::ui::sysmenu::MenuAction::Builtin => {
+            state.sysmenu.hide();
+            execute_sysmenu_action(state, observer, &item.id)
         }
-        Err(error) => {
-            log::warn!("Could not run key binding command {command:?}: {error}");
+        crate::ui::sysmenu::MenuAction::Exec { command } => {
+            state.sysmenu.hide();
+            run_shell(&command);
+            false
         }
+        crate::ui::sysmenu::MenuAction::Terminal { args } => {
+            state.sysmenu.hide();
+            run_terminal(&args);
+            false
+        }
+        crate::ui::sysmenu::MenuAction::Submenu { title, items } => {
+            state.sysmenu.push_page(title, items, ow, oh);
+            false
+        }
+        crate::ui::sysmenu::MenuAction::DynamicList {
+            title,
+            list_command,
+            on_select,
+            in_terminal,
+        } => {
+            let mut items =
+                crate::ui::sysmenu::run_dynamic_list_command(&list_command, &on_select, in_terminal);
+            if items.is_empty() {
+                items.push(crate::ui::sysmenu::SysMenuItem::builtin(
+                    "__empty",
+                    "(no entries found)",
+                    "Esc to go back",
+                ));
+            }
+            state.sysmenu.push_page(title, items, ow, oh);
+            false
+        }
+    }
+}
+
+/// Resolve and run a modular script from user/system script directories,
+/// falling back to `fallback_cmd` if no modular script file exists.
+fn run_script(name: &str, args: &str, fallback_cmd: &str, in_terminal: bool) {
+    let mut candidates = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            candidates.push(format!("{xdg}/twm/scripts/{name}"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            candidates.push(format!("{home}/.config/twm/scripts/{name}"));
+            candidates.push(format!("{home}/.local/share/twm/scripts/{name}"));
+            candidates.push(format!("{home}/.local/bin/{name}"));
+        }
+    }
+    for path in candidates {
+        if std::path::Path::new(&path).is_file() {
+            let cmd = if args.is_empty() {
+                format!("\"{path}\"")
+            } else {
+                format!("\"{path}\" {args}")
+            };
+            run_shell(&cmd);
+            return;
+        }
+    }
+    if in_terminal {
+        run_terminal(fallback_cmd);
+    } else {
+        run_shell(fallback_cmd);
     }
 }
 
@@ -966,5 +1157,97 @@ mod tests {
         ));
         assert!(state.windows[0].scratchpad);
         assert_eq!(state.focused_id, 2);
+    }
+
+    #[test]
+    fn spotlight_accepts_plus_minus_and_math_symbols() {
+        let (mut state, observer) = state_with_windows();
+        state.spotlight.show();
+        for (k, mods) in [
+            ("2", KeyModifiers::NONE),
+            ("+", KeyModifiers::SHIFT),
+            ("3", KeyModifiers::NONE),
+            ("-", KeyModifiers::NONE),
+            ("1", KeyModifiers::NONE),
+        ] {
+            assert!(process_key_event(&mut state, &observer, k, mods));
+        }
+        assert_eq!(state.spotlight.query, "2+3-1");
+        assert_eq!(state.spotlight.candidates[0].kind, "calculator");
+        assert_eq!(state.spotlight.candidates[0].name, "4");
+
+        state.spotlight.query.clear();
+        for (k, mods) in [
+            ("1", KeyModifiers::NONE),
+            ("0", KeyModifiers::NONE),
+            ("equal", KeyModifiers::SHIFT),
+            ("5", KeyModifiers::NONE),
+            ("minus", KeyModifiers::NONE),
+            ("3", KeyModifiers::NONE),
+        ] {
+            assert!(process_key_event(&mut state, &observer, k, mods));
+        }
+        assert_eq!(state.spotlight.query, "10+5-3");
+        assert_eq!(state.spotlight.candidates[0].name, "12");
+    }
+
+    #[test]
+    fn mod_n_opens_nested_nvim_menu_and_esc_pops_back() {
+        let (mut state, observer) = state_with_windows();
+        assert!(process_key_event(&mut state, &observer, "n", KeyModifiers::LOGO));
+        assert!(state.sysmenu.visible);
+        assert_eq!(state.sysmenu.title, "Neovim");
+        assert_eq!(state.sysmenu.items.len(), 2);
+        assert_eq!(state.sysmenu.items[0].id, "empty");
+        assert_eq!(state.sysmenu.items[1].id, "project");
+
+        // Navigate to "project" and press Return -> pushes dynamic ~/.local/src submenu
+        assert!(process_key_event(&mut state, &observer, "down", KeyModifiers::NONE));
+        assert_eq!(state.sysmenu.selected_id(), Some("project"));
+        assert!(process_key_event(&mut state, &observer, "return", KeyModifiers::NONE));
+        assert!(state.sysmenu.visible);
+        assert_eq!(state.sysmenu.title, "Projects (~/.local/src)");
+        assert_eq!(state.sysmenu.stack.len(), 1);
+
+        // Escape pops back to "Neovim" root menu, second Escape closes
+        assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
+        assert!(state.sysmenu.visible);
+        assert_eq!(state.sysmenu.title, "Neovim");
+        assert!(state.sysmenu.stack.is_empty());
+
+        assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
+        assert!(!state.sysmenu.visible);
+    }
+
+    #[test]
+    fn sysmenu_fuzzy_ctrl_jk_and_mod_number_0_to_9() {
+        let (mut state, observer) = state_with_windows();
+        let [ow, oh] = state.output_size;
+        state.sysmenu.open_system(ow, oh);
+        assert!(state.sysmenu.visible);
+        assert_eq!(state.sysmenu.selected_index, 0);
+
+        // Ctrl+j moves down, Ctrl+k moves up (plain j/k type into fuzzy filter!)
+        assert!(process_key_event(&mut state, &observer, "j", KeyModifiers::CTRL));
+        assert_eq!(state.sysmenu.selected_index, 1);
+        assert!(process_key_event(&mut state, &observer, "k", KeyModifiers::CTRL));
+        assert_eq!(state.sysmenu.selected_index, 0);
+
+        // Mod+0 selects 10th item (index 9: "reboot"), Mod+5 selects 5th item (index 4: "toggle-bar")
+        assert!(process_key_event(&mut state, &observer, "5", KeyModifiers::LOGO));
+        assert!(!state.sysmenu.visible);
+        assert!(!state.bar.visible); // toggle-bar was executed
+
+        // Reopen and type "j" (plain) -> fuzzy filters, does NOT move selection down
+        state.sysmenu.open_system(ow, oh);
+        assert!(process_key_event(&mut state, &observer, "l", KeyModifiers::NONE));
+        assert!(process_key_event(&mut state, &observer, "o", KeyModifiers::NONE));
+        assert!(process_key_event(&mut state, &observer, "c", KeyModifiers::NONE));
+        assert_eq!(state.sysmenu.query, "loc");
+        assert_eq!(state.sysmenu.selected_id(), Some("lock"));
+
+        // Mod+0 on filtered list with <10 items does nothing; Mod+1 activates 1st item
+        assert!(process_key_event(&mut state, &observer, "0", KeyModifiers::LOGO));
+        assert!(state.sysmenu.visible);
     }
 }

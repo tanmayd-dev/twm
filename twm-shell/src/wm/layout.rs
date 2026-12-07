@@ -336,6 +336,7 @@ mod tests {
             floating_geometry: None,
             output_name: String::new(),
             scratchpad: false,
+            ..WindowEntry::default()
         }
     }
 

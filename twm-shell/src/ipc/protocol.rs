@@ -104,6 +104,8 @@ pub mod method {
     pub const RADIAL_MENU: &str = "radial_menu";
     pub const OSK: &str = "osk";
     pub const SYSMENU: &str = "sysmenu";
+    pub const TELEMETRY_STATUS: &str = "telemetry_status";
+    pub const TELEMETRY_FLUSH: &str = "telemetry_flush";
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 //!   to the top-most visible window in the MRU stack.
 
 pub mod layout;
+pub mod swallow;
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::{ShellState, WindowEntry};
@@ -25,7 +26,7 @@ pub fn is_window_visible(window_tag_mask: u32, active_tag_mask: u32) -> bool {
 
 #[inline]
 pub fn is_entry_visible(w: &WindowEntry, active_tag_mask: u32) -> bool {
-    !w.scratchpad && is_window_visible(w.tag, active_tag_mask)
+    !w.scratchpad && w.swallowed_by.is_none() && is_window_visible(w.tag, active_tag_mask)
 }
 
 /// Convert a 1-based tag number (1..=9) to a bitmask `1 << (tag - 1)`.
@@ -309,6 +310,11 @@ pub fn recompute_current_layout(state: &mut ShellState) {
     }
 
     finish_layout_animation(state, &previous_geometries, now);
+    crate::telemetry::set_active_layout(&state.layout);
+    crate::telemetry::record_latency_us(
+        "wm.recompute_layout",
+        now.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    );
 }
 
 fn finish_layout_animation(
@@ -380,6 +386,11 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
     );
 
     finish_layout_animation(state, &previous_geometries, now);
+    crate::telemetry::set_active_layout(&state.layout);
+    crate::telemetry::record_latency_us(
+        "wm.recompute_layout",
+        now.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    );
 }
 
 #[cfg(test)]
@@ -401,6 +412,7 @@ mod tests {
             floating_geometry: None,
             output_name: String::new(),
             scratchpad: false,
+            ..WindowEntry::default()
         });
         s.windows.push(WindowEntry {
             id: 2,
@@ -415,6 +427,7 @@ mod tests {
             floating_geometry: None,
             output_name: String::new(),
             scratchpad: false,
+            ..WindowEntry::default()
         });
         s
     }
@@ -462,6 +475,7 @@ mod tests {
             floating_geometry: None,
             output_name: String::new(),
             scratchpad: false,
+            ..WindowEntry::default()
         });
         recompute_layout(&mut s, [0, 0, 1920, 1080], 24);
         let target = s.windows[0].geometry;

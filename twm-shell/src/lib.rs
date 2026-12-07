@@ -17,6 +17,7 @@ pub mod config;
 pub mod input;
 pub mod ipc;
 pub mod power;
+pub mod telemetry;
 pub mod ui;
 pub mod wayland;
 pub mod wm;
@@ -38,9 +39,12 @@ fn init_shell_logger() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(log::LevelFilter::Info);
-    let _ = env_logger::Builder::new()
-        .filter_level(level)
-        .try_init();
+    let inner = env_logger::Builder::new().filter_level(level).build();
+    let max_level = inner.filter();
+    let logger = Box::new(crate::telemetry::TelemetryLogger::new(inner));
+    if log::set_boxed_logger(logger).is_ok() {
+        log::set_max_level(max_level);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +177,9 @@ pub struct ShellState {
     /// True when running on a GPU backend (DRM, Winit, or Headless-GPU).
     #[serde(default)]
     pub gpu_backend_active: bool,
+    /// Backend mode from `twm-host` (0=DRM, 1=Headless, 2=Winit, 3=HeadlessGpu).
+    #[serde(default)]
+    pub backend_mode: u32,
     /// Runtime configuration loaded from ~/.config/twm/config.
     #[serde(default)]
     pub runtime_config: crate::config::RuntimeConfig,
@@ -326,6 +333,7 @@ impl ShellState {
             pending_screenshot: None,
             render_latencies_us: std::collections::VecDeque::with_capacity(600),
             gpu_backend_active: false,
+            backend_mode: 0,
             runtime_config,
             status_refresh: default_status_refresh(),
             abi_version: shell_abi_version(),
@@ -452,6 +460,12 @@ pub struct WindowEntry {
     /// True if window is hidden in the compositor scratchpad.
     #[serde(default)]
     pub scratchpad: bool,
+    /// Client PID owning this window (used for process-tree window swallowing).
+    #[serde(default)]
+    pub pid: Option<i32>,
+    /// ID of the child window currently swallowing this terminal window, if any.
+    #[serde(default)]
+    pub swallowed_by: Option<u32>,
 }
 
 fn default_true() -> bool {
@@ -567,6 +581,9 @@ pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellH
     let mut initial_state = ShellState::new();
     initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
     initial_state.wayland_socket = Some(wl_sock_name.clone());
+    initial_state.backend_mode = backend_mode;
+    crate::telemetry::init_session(backend_mode, &initial_state.layout);
+    crate::telemetry::inc("feature.wm.session_start");
 
     let state = Arc::new(Mutex::new(initial_state));
     let observer = Arc::new(ObserverHub::new());
@@ -647,6 +664,7 @@ pub unsafe extern "C" fn twm_shell_tick(handle: *mut ShellHandle) {
             }
         }
     }
+    crate::telemetry::maybe_flush();
 }
 
 /// Serialise state for handoff across a reload.
@@ -662,6 +680,7 @@ pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut Han
     if handle.is_null() {
         return std::ptr::null_mut();
     }
+    let started = std::time::Instant::now();
     let handle_ref = unsafe { &mut *handle };
     // Mark reloading so twm_shell_drop does NOT drop the live WaylandServer
     handle_ref.reloading = true;
@@ -708,6 +727,11 @@ pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut Han
         (*handoff).len = len;
         (*handoff).request_quit = handle_ref.request_quit;
     }
+    crate::telemetry::record_latency_us(
+        "reload.handoff",
+        started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    );
+    crate::telemetry::flush_now();
     handoff
 }
 
@@ -737,6 +761,7 @@ pub unsafe extern "C" fn twm_shell_cancel_handoff(handle: *mut ShellHandle) {
 #[no_mangle]
 pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut ShellHandle {
     init_shell_logger();
+    let resume_started = std::time::Instant::now();
 
     if state.is_null() {
         error!("twm_shell_resume called with null state");
@@ -781,6 +806,8 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
     shell_state.abi_version = shell_abi_version();
     shell_state.runtime_config = crate::config::RuntimeConfig::load();
     shell_state.reload_count += 1;
+    crate::telemetry::init_session(shell_state.backend_mode, &shell_state.layout);
+    crate::telemetry::inc("feature.wm.hot_reload");
     shell_state.bar.close_button_rect = [shell_state.output_size[0] - 25, 2, 22, 20];
     info!(
         "Resumed after hot-reload #{} (prev active_tags={:b}, windows={})",
@@ -843,6 +870,10 @@ pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut Shel
         duration_ms: 0,
         clients_preserved,
     });
+    crate::telemetry::record_latency_us(
+        "reload.resume",
+        resume_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    );
 
     Box::into_raw(handle)
 }
@@ -932,6 +963,8 @@ pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
     }
     let handle = Box::from_raw(handle);
     if !handle.reloading {
+        crate::telemetry::inc("feature.wm.session_end");
+        crate::telemetry::flush_now();
         if let Some(srv_ptr) = handle.wayland_server {
             if !srv_ptr.is_null() {
                 let _ = Box::from_raw(srv_ptr);

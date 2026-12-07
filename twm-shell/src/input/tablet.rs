@@ -101,6 +101,7 @@ mod tests {
             floating_geometry: Some([100, 100, 800, 600]),
             output_name: String::new(),
             scratchpad: false,
+            ..WindowEntry::default()
         });
         state.focused_id = 1;
         state.tablet_confined = true;

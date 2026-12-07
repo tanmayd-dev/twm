@@ -363,6 +363,7 @@ mod tests {
             floating_geometry: None,
             output_name: String::new(),
             scratchpad: false,
+            ..WindowEntry::default()
         });
         state.focused_id = 1;
 

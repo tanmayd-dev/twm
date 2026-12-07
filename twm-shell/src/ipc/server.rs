@@ -360,8 +360,23 @@ fn handle_connection(
                 | method::GET_POWER_MODE
                 | method::METRICS
                 | method::INSPECT_SCENE
+                | method::TELEMETRY_STATUS
+                | method::TELEMETRY_FLUSH
         );
+        let ipc_started = std::time::Instant::now();
+        let method_name = request.method.clone();
+        crate::telemetry::inc(&format!("feature.ipc.{method_name}"));
         let response = dispatch_request(request, &state, &observer);
+        crate::telemetry::record_latency_us(
+            "ipc.request",
+            ipc_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        );
+        if let Err(ref err_resp) = response {
+            crate::telemetry::record_error(
+                "ipc_error",
+                &format!("{method_name}: {}", err_resp.error.message),
+            );
+        }
         if mutates_visual_state {
             if let Ok(s) = state.lock() {
                 s.wake_compositor();
@@ -1362,6 +1377,13 @@ fn dispatch_request(
                     }),
                 )),
             }
+        }
+
+        method::TELEMETRY_STATUS => Ok(Response::ok(id, crate::telemetry::status_json())),
+
+        method::TELEMETRY_FLUSH => {
+            let flushed = crate::telemetry::flush_now();
+            Ok(Response::ok(id, json!({ "success": true, "flushed": flushed })))
         }
 
         unknown => Err(ErrorResponse::err(

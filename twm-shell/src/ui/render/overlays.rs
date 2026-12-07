@@ -1,0 +1,860 @@
+//! Unokai-themed rasterizers for bar, dock, Spotlight HUD, radial menu, OSK, and sysmenu.
+
+use super::primitives::*;
+use crate::ui::anim::HoverTarget;
+
+fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4], [u8; 4], [u8; 4]) {
+    // Returns (pill_bg, accent, value_fg) in the Unokai palette.
+    let fg = [0xf8, 0xf8, 0xf2, 0xff];
+    match widget.id.as_str() {
+        "twm-volume" => {
+            if widget.text.contains("MUTE") || widget.text.starts_with('\u{00d7}') {
+                ([0x40, 0x24, 0x2d, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xf8, 0xc8, 0xd8, 0xff])
+            } else {
+                ([0x23, 0x35, 0x39, 0xff], [0x66, 0xd9, 0xef, 0xff], fg)
+            }
+        }
+        "twm-backlight" => ([0x39, 0x2f, 0x22, 0xff], [0xfd, 0x97, 0x1f, 0xff], fg),
+        "twm-battery" => {
+            let pct = widget
+                .text
+                .split_whitespace()
+                .find_map(|tok| tok.trim_end_matches('%').parse::<u32>().ok())
+                .unwrap_or(100);
+            let charging = widget.text.starts_with('\u{26a1}');
+            if !charging && pct <= 20 {
+                ([0x44, 0x22, 0x2b, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xff, 0xd8, 0xe0, 0xff])
+            } else if !charging && pct <= 45 {
+                ([0x38, 0x34, 0x22, 0xff], [0xe6, 0xdb, 0x74, 0xff], fg)
+            } else {
+                ([0x2a, 0x37, 0x22, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg)
+            }
+        }
+        "twm-clock" => ([0x37, 0x34, 0x24, 0xff], [0xe6, 0xdb, 0x74, 0xff], fg),
+        _ => {
+            let accents = [
+                ([0x32, 0x2b, 0x41, 0xff], [0xae, 0x81, 0xff, 0xff]),
+                ([0x22, 0x37, 0x35, 0xff], [0xa1, 0xef, 0xe4, 0xff]),
+                ([0x3a, 0x29, 0x39, 0xff], [0xfd, 0x5f, 0xf0, 0xff]),
+            ];
+            let (bg, acc) = accents[index % accents.len()];
+            (bg, acc, fg)
+        }
+    }
+}
+
+pub(super) fn rasterize_bar(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    state: &crate::ShellState,
+    focused_title: &str,
+    now: std::time::Instant,
+) {
+    let size = (w as u32, h as u32);
+    let scale = state.anim_scale();
+    let anim = &state.ui_anim;
+
+    // Subtle vertical depth across the bar surface + crisp 1px rule
+    fill_rect(buf, size, [0, 0, w, h], [0x26, 0x27, 0x21, 0xff]);
+    fill_rect(buf, size, [0, 0, w, 1], [0x31, 0x32, 0x2b, 0xff]);
+    fill_rect(buf, size, [0, h - 1, w, 1], [0x3c, 0x3b, 0x32, 0xff]);
+
+    let tag_y = ((h - 18) / 2).max(1);
+    let text_y = ((h - 7) / 2).max(1);
+
+    for (index, tag) in state
+        .bar
+        .tag_indicators(state.active_tags, &state.windows)
+        .iter()
+        .enumerate()
+    {
+        let [x, ty, tw, th] = crate::ui::bar::tag_pill_rect(h, index);
+        let hov = anim.hover_amount(HoverTarget::BarTag(index as u32), now, scale);
+        let prs = anim.press_amount(HoverTarget::BarTag(index as u32), now, scale);
+
+        let mut bg = if tag.active {
+            [0xa6, 0xe2, 0x2e, 0xff]
+        } else if tag.urgent {
+            [0xf9, 0x26, 0x72, 0xff]
+        } else if tag.occupied {
+            [0x36, 0x35, 0x2c, 0xff]
+        } else {
+            [0x2b, 0x2c, 0x25, 0xb0]
+        };
+        if hov > 0.01 && !tag.active {
+            bg = lerp_rgba(bg, [0x45, 0x44, 0x38, 0xff], hov * 0.75);
+        }
+        if prs > 0.01 {
+            bg = lighten_rgba(bg, prs * 0.25);
+        }
+        fill_rounded_rect(buf, size, [x, ty, tw, th], 4.5, bg);
+
+        if tag.occupied && !tag.active {
+            fill_rounded_rect(
+                buf,
+                size,
+                [x + 6, ty + th - 3, 8, 2],
+                1.0,
+                [0x66, 0xd9, 0xef, 0xe0],
+            );
+        } else if hov > 0.05 && !tag.active {
+            fill_rounded_rect(
+                buf,
+                size,
+                [x + 7, ty + th - 3, 6, 2],
+                1.0,
+                [0x66, 0xd9, 0xef, (hov * 140.0) as u8],
+            );
+        }
+
+        let fg = if tag.active {
+            [0x1a, 0x1b, 0x16, 0xff]
+        } else if tag.urgent {
+            [0xff, 0xff, 0xff, 0xff]
+        } else if tag.occupied {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        } else {
+            lerp_rgba([0x74, 0x70, 0x5d, 0xff], [0xc8, 0xc4, 0xae, 0xff], hov)
+        };
+        draw_text(buf, size, &tag.tag.to_string(), x + 7, text_y, 1, fg);
+    }
+
+    // Layout pill (Unokai purple accent)
+    let layout_rect = crate::ui::bar::layout_pill_rect(h);
+    let layout_hov = anim.hover_amount(HoverTarget::BarLayout, now, scale);
+    let layout_prs = anim.press_amount(HoverTarget::BarLayout, now, scale);
+    let mut layout_bg = lerp_rgba([0x33, 0x2b, 0x42, 0xff], [0x41, 0x37, 0x54, 0xff], layout_hov);
+    if layout_prs > 0.01 {
+        layout_bg = lighten_rgba(layout_bg, layout_prs * 0.22);
+    }
+    let layout_sym = state
+        .layout
+        .parse::<crate::wm::LayoutKind>()
+        .map(|k| k.symbol())
+        .unwrap_or_else(|_| crate::ui::bar::BarState::layout_symbol(&state.layout));
+    fill_rounded_rect(buf, size, layout_rect, 4.5, layout_bg);
+    fill_rounded_rect(
+        buf,
+        size,
+        [layout_rect[0] + 1, layout_rect[1] + 3, 2, layout_rect[3] - 6],
+        1.0,
+        [0xae, 0x81, 0xff, 0xff],
+    );
+    draw_text(
+        buf,
+        size,
+        layout_sym,
+        layout_rect[0] + 9,
+        text_y,
+        1,
+        lerp_rgba([0xae, 0x81, 0xff, 0xff], [0xc8, 0xa8, 0xff, 0xff], layout_hov),
+    );
+
+    // Focused title (auto-clipped cleanly before widgets so they never collide)
+    let widgets_x = crate::ui::bar::widgets_start_x(w, &state.bar.widgets);
+    if !focused_title.is_empty() {
+        let title_x = 272;
+        let max_chars = ((widgets_x - title_x - 10) / 6).max(0) as usize;
+        if max_chars >= 4 {
+            let char_count = focused_title.chars().count();
+            let title_trimmed = if char_count > max_chars {
+                let mut s: String = focused_title.chars().take(max_chars.saturating_sub(2)).collect();
+                s.push_str("..");
+                s
+            } else {
+                focused_title.to_string()
+            };
+            draw_text(
+                buf,
+                size,
+                &title_trimmed,
+                title_x,
+                text_y,
+                1,
+                [0xe8, 0xe8, 0xe0, 0xff],
+            );
+        }
+    }
+
+    // Right-aligned colorful Unokai status widgets
+    for (idx, w_rect) in crate::ui::bar::widget_rects(w, h, &state.bar.widgets) {
+        let widget = &state.bar.widgets[idx];
+        let label = crate::ui::bar::widget_label(widget);
+        let (mut pill_bg, accent, value_fg) = widget_palette(widget, idx);
+        let hov = anim.hover_amount(HoverTarget::BarWidget(idx), now, scale);
+        let prs = anim.press_amount(HoverTarget::BarWidget(idx), now, scale);
+        if hov > 0.01 {
+            pill_bg = lighten_rgba(pill_bg, hov * 0.14);
+        }
+        if prs > 0.01 {
+            pill_bg = lighten_rgba(pill_bg, prs * 0.2);
+        }
+        fill_rounded_rect(buf, size, w_rect, 4.5, pill_bg);
+        fill_rounded_rect(
+            buf,
+            size,
+            [w_rect[0] + 1, w_rect[1] + 3, 2, w_rect[3] - 6],
+            1.0,
+            accent,
+        );
+        let mut chars = label.chars();
+        if let Some(first) = chars.next() {
+            let icon_or_first = !first.is_ascii_alphanumeric()
+                || widget.id == "twm-volume"
+                || widget.id == "twm-backlight"
+                || widget.id == "twm-battery"
+                || widget.id == "twm-clock";
+            if icon_or_first {
+                let mut first_buf = [0u8; 4];
+                let first_str = first.encode_utf8(&mut first_buf);
+                draw_text(buf, size, first_str, w_rect[0] + 6, text_y, 1, accent);
+                let rest = chars.as_str();
+                if !rest.is_empty() {
+                    draw_text(buf, size, rest, w_rect[0] + 12, text_y, 1, value_fg);
+                }
+            } else {
+                draw_text(buf, size, &label, w_rect[0] + 6, text_y, 1, accent);
+            }
+        }
+    }
+
+    // Close [X] button (Unokai pink/crimson `#f92672`)
+    let close_hov = anim.hover_amount(HoverTarget::BarClose, now, scale);
+    let close_prs = anim.press_amount(HoverTarget::BarClose, now, scale);
+    let mut close_bg = lerp_rgba([0x3e, 0x20, 0x2b, 0xff], [0x5c, 0x26, 0x38, 0xff], close_hov);
+    if close_prs > 0.01 {
+        close_bg = lerp_rgba(close_bg, [0xf9, 0x26, 0x72, 0xff], close_prs * 0.45);
+    }
+    let close_rect = [w - 25, tag_y, 20, 18];
+    fill_rounded_rect(buf, size, close_rect, 4.5, close_bg);
+    fill_rounded_rect(
+        buf,
+        size,
+        [w - 21, tag_y + 15, 12, 2],
+        1.0,
+        [0xf9, 0x26, 0x72, (170.0 + close_hov * 85.0) as u8],
+    );
+    draw_text(
+        buf,
+        size,
+        "X",
+        w - 18,
+        text_y,
+        1,
+        lerp_rgba([0xf9, 0x26, 0x72, 0xff], [0xff, 0xc8, 0xd8, 0xff], close_hov * 0.5),
+    );
+}
+
+fn draw_dock_menu_glyph(buf: &mut [u8], size: (u32, u32), cx: i32, cy: i32, active: bool, hov: f32) {
+    let accent = if active {
+        [0x66, 0xd9, 0xef, 0xff]
+    } else {
+        lerp_rgba([0xa6, 0xe2, 0x2e, 0xff], [0x66, 0xd9, 0xef, 0xff], hov)
+    };
+    let line_col = lerp_rgba([0xd8, 0xd8, 0xd0, 0xff], [0xf8, 0xf8, 0xf2, 0xff], hov);
+    fill_rounded_rect(buf, size, [cx - 7, cy - 5, 14, 2], 1.0, accent);
+    fill_rounded_rect(buf, size, [cx - 7, cy - 1, 14, 2], 1.0, line_col);
+    fill_rounded_rect(buf, size, [cx - 7, cy + 3, 10, 2], 1.0, line_col);
+}
+
+fn draw_dock_app_glyph(buf: &mut [u8], size: (u32, u32), exec: &str, cx: i32, cy: i32, hov: f32) {
+    let lower = exec.to_ascii_lowercase();
+    if lower.contains("foot") || lower.contains("term") || lower.contains("kitty") || lower.contains("alacritty") {
+        // Crisp terminal badge
+        fill_rounded_rect(buf, size, [cx - 9, cy - 7, 18, 14], 3.0, [0x1c, 0x1d, 0x18, 0xff]);
+        stroke_rounded_rect(
+            buf,
+            size,
+            [cx - 9, cy - 7, 18, 14],
+            3.0,
+            1.0,
+            lerp_rgba([0x5c, 0x5b, 0x4e, 0xff], [0xa6, 0xe2, 0x2e, 0xff], hov * 0.7),
+        );
+        draw_text(buf, size, ">", cx - 6, cy - 3, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+        fill_rect(buf, size, [cx + 1, cy + 2, 5, 2], [0x66, 0xd9, 0xef, 0xff]);
+    } else if lower.contains("zen") || lower.contains("firefox") || lower.contains("browser") {
+        // Crisp concentric Zen rings
+        let outer = lerp_rgba([0x66, 0xd9, 0xef, 0xff], [0x8c, 0xe6, 0xf8, 0xff], hov);
+        stroke_circle_aa(buf, size, cx as f32, cy as f32, 6.5, 1.8, outer);
+        stroke_circle_aa(buf, size, cx as f32, cy as f32, 3.3, 1.2, [0xfd, 0x97, 0x1f, 0xe8]);
+        fill_circle_aa(buf, size, cx as f32, cy as f32, 1.3, [0xf8, 0xf8, 0xf2, 0xff]);
+    } else {
+        // Minimalist app diamond/squircle
+        fill_rounded_rect(buf, size, [cx - 7, cy - 7, 14, 14], 4.0, [0xae, 0x81, 0xff, 0xd0]);
+        fill_circle_aa(buf, size, cx as f32, cy as f32, 2.5, [0xf8, 0xf8, 0xf2, 0xff]);
+    }
+}
+
+pub(super) fn rasterize_dock(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    state: &crate::ShellState,
+    now: std::time::Instant,
+) {
+    let size = (bw as u32, bh as u32);
+    let dock = &state.dock;
+    let [dx, dy, dw, dh] = dock.geometry;
+    let scale = state.anim_scale();
+    let anim = &state.ui_anim;
+
+    let panel_rect = [pad, pad, dw, dh];
+    draw_soft_shadow(buf, size, panel_rect, 12.0, pad, 56);
+    fill_rounded_rect(buf, size, panel_rect, 12.0, [0x24, 0x25, 0x1f, 0xf2]);
+    stroke_rounded_rect(buf, size, panel_rect, 12.0, 1.0, [0x4c, 0x4b, 0x40, 0xee]);
+    draw_top_specular(buf, size, panel_rect, 12.0, 22);
+
+    // Left-side Menu button
+    let [mx, my, mw, mh] = dock.menu_button_rect();
+    let mrx = pad + (mx - dx);
+    let mry = pad + (my - dy);
+    let menu_hov = anim.hover_amount(HoverTarget::DockMenu, now, scale);
+    let menu_prs = anim.press_amount(HoverTarget::DockMenu, now, scale);
+    let menu_active = state.sysmenu.visible;
+    let lift_y = if menu_prs > 0.05 {
+        1
+    } else {
+        -(menu_hov * 1.5).round() as i32
+    };
+    let mut menu_bg = if menu_active {
+        [0x2b, 0x3c, 0x40, 0xff]
+    } else {
+        lerp_rgba([0x31, 0x32, 0x2a, 0xff], [0x3d, 0x3f, 0x35, 0xff], menu_hov)
+    };
+    if menu_prs > 0.01 {
+        menu_bg = darken_rgba(menu_bg, menu_prs * 0.2);
+    }
+    let menu_border = if menu_active {
+        [0x66, 0xd9, 0xef, 0xd0]
+    } else {
+        lerp_rgba([0x46, 0x45, 0x3b, 0xc0], [0xa6, 0xe2, 0x2e, 0xd0], menu_hov)
+    };
+    fill_rounded_rect(buf, size, [mrx, mry + lift_y, mw, mh], 8.0, menu_bg);
+    stroke_rounded_rect(buf, size, [mrx, mry + lift_y, mw, mh], 8.0, 1.0, menu_border);
+    draw_dock_menu_glyph(
+        buf,
+        size,
+        mrx + mw / 2,
+        mry + lift_y + 17,
+        menu_active,
+        menu_hov,
+    );
+    let menu_label = "Menu";
+    let label_w = menu_label.len() as i32 * 6;
+    draw_text(
+        buf,
+        size,
+        menu_label,
+        mrx + (mw - label_w) / 2,
+        mry + lift_y + 32,
+        1,
+        if menu_active {
+            [0x66, 0xd9, 0xef, 0xff]
+        } else {
+            lerp_rgba([0xd8, 0xd8, 0xd0, 0xff], [0xf8, 0xf8, 0xf2, 0xff], menu_hov)
+        },
+    );
+    if menu_active || menu_hov > 0.05 {
+        let ind_a = if menu_active { 230 } else { (menu_hov * 170.0) as u8 };
+        let ind_col = if menu_active {
+            [0x66, 0xd9, 0xef, ind_a]
+        } else {
+            [0xa6, 0xe2, 0x2e, ind_a]
+        };
+        fill_rounded_rect(
+            buf,
+            size,
+            [mrx + (mw - 16) / 2, mry + lift_y + mh - 4, 16, 2],
+            1.0,
+            ind_col,
+        );
+    }
+
+    // Subtle hairline separator
+    if let Some(div_x) = dock.divider_x() {
+        let rx = pad + (div_x - dx);
+        for py in (pad + 15)..(pad + dh - 15) {
+            let t = ((py - (pad + 15)) as f32 / ((dh - 30).max(1) as f32)) * std::f32::consts::PI;
+            blend_pixel_premul(
+                buf,
+                bw as usize,
+                bh as usize,
+                rx,
+                py,
+                [0x68, 0x67, 0x58, 0xb0],
+                t.sin().powf(0.4),
+            );
+        }
+    }
+
+    // Pinned app cards
+    for (index, item) in dock.items.iter().enumerate() {
+        if let Some([ix, iy, iw, ih]) = dock.item_rect(index) {
+            let rx = pad + (ix - dx);
+            let ry = pad + (iy - dy);
+            let hov = anim.hover_amount(HoverTarget::DockItem(index), now, scale);
+            let prs = anim.press_amount(HoverTarget::DockItem(index), now, scale);
+            let lift = if prs > 0.05 {
+                1
+            } else {
+                -(hov * 1.5).round() as i32
+            };
+
+            let mut card_bg = lerp_rgba([0x31, 0x32, 0x2a, 0xff], [0x3d, 0x3f, 0x35, 0xff], hov);
+            if prs > 0.01 {
+                card_bg = lerp_rgba(card_bg, [0x66, 0xd9, 0xef, 0xff], prs * 0.22);
+            }
+            let card_border = lerp_rgba([0x46, 0x45, 0x3b, 0xc0], [0x66, 0xd9, 0xef, 0xd8], hov);
+
+            fill_rounded_rect(buf, size, [rx, ry + lift, iw, ih], 8.0, card_bg);
+            stroke_rounded_rect(buf, size, [rx, ry + lift, iw, ih], 8.0, 1.0, card_border);
+
+            draw_dock_app_glyph(buf, size, &item.exec, rx + iw / 2, ry + lift + 17, hov);
+
+            let label: String = item.name.chars().take(18).collect();
+            let text_w = label.chars().count() as i32 * 6;
+            let text_x = rx + ((iw - text_w) / 2).max(6);
+            draw_text(
+                buf,
+                size,
+                &label,
+                text_x,
+                ry + lift + 32,
+                1,
+                lerp_rgba([0xe6, 0xe6, 0xde, 0xff], [0xff, 0xff, 0xf8, 0xff], hov),
+            );
+
+            if hov > 0.05 || prs > 0.05 {
+                let ind_a = ((hov.max(prs)) * 190.0).clamp(0.0, 255.0) as u8;
+                fill_rounded_rect(
+                    buf,
+                    size,
+                    [rx + (iw - 20) / 2, ry + lift + ih - 4, 20, 2],
+                    1.0,
+                    [0x66, 0xd9, 0xef, ind_a],
+                );
+            }
+        }
+    }
+}
+
+
+pub(super) fn rasterize_spotlight(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    state: &crate::ShellState,
+    now: std::time::Instant,
+) {
+    let size = (bw as u32, bh as u32);
+    let spot = &state.spotlight;
+    let [_, _, w, h] = spot.geometry;
+    let scale = state.anim_scale();
+    let anim = &state.ui_anim;
+
+    let panel_rect = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf6]);
+    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel_rect, 10.0, 24);
+
+    // Recessed search input box
+    let input_rect = [pad + 14, pad + 14, w - 28, 36];
+    fill_rounded_rect(buf, size, input_rect, 6.0, [0x1c, 0x1d, 0x18, 0xff]);
+    stroke_rounded_rect(buf, size, input_rect, 6.0, 1.0, [0x4c, 0x4b, 0x40, 0xff]);
+    fill_rounded_rect(
+        buf,
+        size,
+        [pad + 15, pad + 20, 2, 24],
+        1.0,
+        [0xa6, 0xe2, 0x2e, 0xd0],
+    );
+    draw_text(buf, size, ">", pad + 25, pad + 24, 2, [0xa6, 0xe2, 0x2e, 0xff]);
+
+    let query_txt: String = spot.query.chars().take(42).collect();
+    let display_query = if query_txt.is_empty() {
+        "Type to search apps, windows, or math..."
+    } else {
+        query_txt.as_str()
+    };
+    let q_color = if query_txt.is_empty() {
+        [0x74, 0x70, 0x5d, 0xff]
+    } else {
+        [0xf8, 0xf8, 0xf2, 0xff]
+    };
+    draw_text(
+        buf,
+        size,
+        display_query,
+        pad + 46,
+        if query_txt.is_empty() { pad + 28 } else { pad + 24 },
+        if query_txt.is_empty() { 1 } else { 2 },
+        q_color,
+    );
+    if !query_txt.is_empty() {
+        let caret_x = pad + 46 + (query_txt.chars().count() as i32 * 12).min(w - 96);
+        fill_rounded_rect(buf, size, [caret_x, pad + 22, 2, 18], 1.0, [0x66, 0xd9, 0xef, 0xd8]);
+    }
+
+    // Subtle hairline separator under search input
+    fill_rect(buf, size, [pad + 14, pad + 56, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
+
+    let max_rows = 6;
+    let start_idx = spot.selected_index.saturating_sub(max_rows - 1);
+    let visible_sel_row = (anim.spotlight_sel.sample(now, scale) - start_idx as f32)
+        .clamp(0.0, (max_rows - 1) as f32);
+    if !spot.candidates.is_empty() {
+        let glide_y = pad + 64 + (visible_sel_row * 40.0).round() as i32;
+        fill_rounded_rect(buf, size, [pad + 14, glide_y, w - 28, 34], 6.0, [0x37, 0x36, 0x2d, 0xff]);
+        fill_rounded_rect(buf, size, [pad + 15, glide_y + 5, 3, 24], 1.5, [0x66, 0xd9, 0xef, 0xff]);
+    }
+
+    for (row, candidate) in spot
+        .candidates
+        .iter()
+        .skip(start_idx)
+        .take(max_rows)
+        .enumerate()
+    {
+        let idx = start_idx + row;
+        let ry = pad + 64 + row as i32 * 40;
+        let selected = idx == spot.selected_index;
+        let hov = anim.hover_amount(HoverTarget::SpotlightItem(idx), now, scale);
+        if !selected && hov > 0.02 {
+            fill_rounded_rect(
+                buf,
+                size,
+                [pad + 14, ry, w - 28, 34],
+                6.0,
+                [0x31, 0x30, 0x28, (hov * 180.0) as u8],
+            );
+        }
+        let name: String = candidate.name.chars().take(42).collect();
+        draw_text(
+            buf,
+            size,
+            &name,
+            pad + 26,
+            ry + 6,
+            1,
+            if selected {
+                [0x66, 0xd9, 0xef, 0xff]
+            } else {
+                lerp_rgba([0xe8, 0xe8, 0xe0, 0xff], [0xff, 0xff, 0xf8, 0xff], hov)
+            },
+        );
+        if let Some(ref desc) = candidate.description {
+            let d: String = desc.chars().take(58).collect();
+            draw_text(buf, size, &d, pad + 26, ry + 19, 1, [0x9c, 0x99, 0x88, 0xff]);
+        }
+        let badge = match candidate.kind.as_str() {
+            "window" => "WIN",
+            "calculator" => "CALC",
+            _ => "APP",
+        };
+        let badge_w = badge.len() as i32 * 6 + 10;
+        let bx = pad + w - 22 - badge_w;
+        fill_rounded_rect(buf, size, [bx, ry + 9, badge_w, 15], 4.0, [0x2a, 0x2b, 0x24, 0xd0]);
+        draw_text(
+            buf,
+            size,
+            badge,
+            bx + 5,
+            ry + 13,
+            1,
+            if selected {
+                [0xa6, 0xe2, 0x2e, 0xe0]
+            } else {
+                [0x74, 0x70, 0x5d, 0xff]
+            },
+        );
+    }
+}
+
+pub(super) fn rasterize_radial(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    radial: &crate::ui::radial::RadialMenuState,
+) {
+    let size = (bw as u32, bh as u32);
+    let w = bw - pad * 2;
+    let h = bh - pad * 2;
+    let cx = bw as f32 * 0.5;
+    let cy = bh as f32 * 0.5;
+    let disc_r = (w.min(h) as f32 * 0.5 - 4.0).max(40.0);
+
+    // True circular translucent disc with subtle outer ring
+    fill_circle_aa(buf, size, cx, cy + 2.0, disc_r + 3.0, [0, 0, 0, 48]);
+    fill_circle_aa(buf, size, cx, cy, disc_r, [0x24, 0x25, 0x1f, 0xee]);
+    stroke_circle_aa(buf, size, cx, cy, disc_r, 1.5, [0x50, 0x4f, 0x43, 0xf0]);
+    stroke_circle_aa(buf, size, cx, cy, disc_r * 0.34, 1.0, [0x3d, 0x3c, 0x32, 0xb0]);
+    fill_circle_aa(buf, size, cx, cy, 4.0, [0xfd, 0x97, 0x1f, 0xd0]);
+
+    let ring_r = (w.min(h) as f64) * 0.34;
+    for (idx, label) in radial.slices.iter().enumerate() {
+        let angle = (idx as f64) * (std::f64::consts::PI / 4.0);
+        let sx = cx as i32 + (angle.cos() * ring_r).round() as i32 - 38;
+        let sy = cy as i32 + (angle.sin() * ring_r).round() as i32 - 12;
+        let selected = radial.selected_slice == Some(idx as u32);
+        let bg = if selected {
+            [0x66, 0xd9, 0xef, 0xff]
+        } else {
+            [0x34, 0x35, 0x2c, 0xf0]
+        };
+        let fg = if selected {
+            [0x1a, 0x1b, 0x16, 0xff]
+        } else {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        };
+        fill_rounded_rect(buf, size, [sx, sy, 76, 24], 6.0, bg);
+        if !selected {
+            stroke_rounded_rect(buf, size, [sx, sy, 76, 24], 6.0, 1.0, [0x4c, 0x4b, 0x40, 0xc0]);
+        }
+        let tw = label.chars().count() as i32 * 6;
+        draw_text(buf, size, label, sx + ((76 - tw) / 2).max(4), sy + 8, 1, fg);
+    }
+}
+
+pub(super) fn rasterize_osk(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    osk: &crate::ui::osk::OskState,
+) {
+    let size = (bw as u32, bh as u32);
+    let w = bw - pad * 2;
+    let h = bh - pad * 2;
+    let panel_rect = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 56);
+    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf4]);
+    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel_rect, 10.0, 22);
+
+    let rows = osk.keys.len().max(1) as i32;
+    let row_h = (h - 20) / rows;
+    for (r_idx, row) in osk.keys.iter().enumerate() {
+        let cols = row.len().max(1) as i32;
+        let col_w = (w - 20) / cols;
+        for (c_idx, label) in row.iter().enumerate() {
+            let kx = pad + 10 + c_idx as i32 * col_w + 3;
+            let ky = pad + 10 + r_idx as i32 * row_h + 3;
+            let kw = (col_w - 6).max(16);
+            let kh = (row_h - 6).max(16);
+            let selected = osk.selected_key == [r_idx, c_idx];
+            let bg = if selected {
+                [0xae, 0x81, 0xff, 0xff]
+            } else {
+                [0x34, 0x35, 0x2c, 0xff]
+            };
+            let fg = if selected {
+                [0x1a, 0x1b, 0x16, 0xff]
+            } else {
+                [0xf8, 0xf8, 0xf2, 0xff]
+            };
+            fill_rounded_rect(buf, size, [kx, ky, kw, kh], 5.0, bg);
+            stroke_rounded_rect(
+                buf,
+                size,
+                [kx, ky, kw, kh],
+                5.0,
+                1.0,
+                if selected {
+                    [0xc8, 0xa8, 0xff, 0xff]
+                } else {
+                    [0x49, 0x48, 0x3e, 0xd0]
+                },
+            );
+            let lw = label.chars().count() as i32 * 6;
+            draw_text(
+                buf,
+                size,
+                label,
+                kx + ((kw - lw) / 2).max(4),
+                ky + (kh - 7) / 2,
+                1,
+                fg,
+            );
+        }
+    }
+}
+
+
+pub(super) fn rasterize_sysmenu(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    state: &crate::ShellState,
+    now: std::time::Instant,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = state.sysmenu.geometry;
+    let scale = state.anim_scale();
+    let anim = &state.ui_anim;
+
+    let panel_rect = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel_rect, 10.0, 24);
+
+    // Clean header with hairline rule
+    let title = if state.sysmenu.title.is_empty() {
+        "twm SYSTEM"
+    } else {
+        state.sysmenu.title.as_str()
+    };
+    draw_text(
+        buf,
+        size,
+        title,
+        pad + 16,
+        pad + 14,
+        2,
+        [0xa6, 0xe2, 0x2e, 0xff],
+    );
+    let badge = format!(
+        "{} {}%{}",
+        state.layout.to_ascii_uppercase(),
+        state.battery.percent,
+        if state.power_mode == "game" { " GAME" } else { "" }
+    );
+    let badge_w = badge.chars().count() as i32 * 6 + 12;
+    let badge_x = (pad + w - badge_w - 14).max(pad + 160);
+    fill_rounded_rect(buf, size, [badge_x, pad + 12, badge_w, 17], 4.5, [0x23, 0x35, 0x39, 0xff]);
+    draw_text(
+        buf,
+        size,
+        &badge,
+        badge_x + 6,
+        pad + 17,
+        1,
+        [0x66, 0xd9, 0xef, 0xff],
+    );
+    fill_rect(buf, size, [pad + 14, pad + 39, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
+
+    // Fuzzy-find input box (y = pad + 44 .. pad + 70)
+    fill_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 25], 6.0, [0x1c, 0x1d, 0x18, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 25], 6.0, 1.0, [0x42, 0x41, 0x37, 0xff]);
+    draw_text(buf, size, ">", pad + 22, pad + 53, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+    if state.sysmenu.query.is_empty() {
+        draw_text(buf, size, "Type to filter...", pad + 36, pad + 53, 1, [0x75, 0x71, 0x5e, 0xff]);
+    } else {
+        let prompt = format!("{}_", state.sysmenu.query);
+        draw_text(buf, size, &prompt, pad + 36, pad + 53, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    }
+
+    let hdr_h = crate::ui::sysmenu::SysMenuState::header_height();
+    let row_h = crate::ui::sysmenu::SysMenuState::row_height();
+    let footer_h = crate::ui::sysmenu::SysMenuState::footer_height();
+    let scroll_off = state.sysmenu.scroll_offset();
+
+    // Smoothly gliding selection highlight
+    let sel_row_f = (anim.sysmenu_sel.sample(now, scale) - scroll_off as f32).max(0.0);
+    let glide_ry = pad + hdr_h + (sel_row_f * row_h as f32).round() as i32;
+    if glide_ry + row_h <= pad + h - footer_h {
+        fill_rounded_rect(
+            buf,
+            size,
+            [pad + 12, glide_ry + 2, w - 24, row_h - 4],
+            6.0,
+            [0x37, 0x36, 0x2d, 0xff],
+        );
+        fill_rounded_rect(
+            buf,
+            size,
+            [pad + 13, glide_ry + 7, 3, row_h - 14],
+            1.5,
+            [0x66, 0xd9, 0xef, 0xff],
+        );
+    }
+
+    for (vis_row, (idx, item)) in state
+        .sysmenu
+        .items
+        .iter()
+        .enumerate()
+        .skip(scroll_off)
+        .enumerate()
+    {
+        let ry = pad + hdr_h + vis_row as i32 * row_h;
+        if ry + row_h > pad + h - footer_h {
+            break;
+        }
+        let selected = idx == state.sysmenu.selected_index;
+        let hov = anim.hover_amount(HoverTarget::SysMenuItem(idx), now, scale);
+        if !selected && hov > 0.02 {
+            fill_rounded_rect(
+                buf,
+                size,
+                [pad + 12, ry + 2, w - 24, row_h - 4],
+                6.0,
+                [0x31, 0x30, 0x28, (hov * 180.0) as u8],
+            );
+        }
+        let fg = if selected {
+            [0x66, 0xd9, 0xef, 0xff]
+        } else {
+            lerp_rgba([0xf0, 0xf0, 0xe8, 0xff], [0xff, 0xff, 0xf8, 0xff], hov)
+        };
+        let num = if idx < 9 {
+            format!("{:>2}.", idx + 1)
+        } else if idx == 9 {
+            " 0.".to_string()
+        } else {
+            "  .".to_string()
+        };
+        draw_text(buf, size, &num, pad + 20, ry + 13, 1, [0x74, 0x70, 0x5d, 0xff]);
+        draw_text(buf, size, &item.label, pad + 44, ry + 13, 1, fg);
+        let hint_len = item.hint.chars().count() as i32 * 6;
+        let hint_x = (pad + w - hint_len - 20).max(pad + 200);
+        draw_text(
+            buf,
+            size,
+            &item.hint,
+            hint_x,
+            ry + 13,
+            1,
+            if selected {
+                [0xe6, 0xdb, 0x74, 0xff]
+            } else {
+                [0x8f, 0x89, 0x62, 0xff]
+            },
+        );
+    }
+
+    if state.sysmenu.items.is_empty() {
+        draw_text(
+            buf,
+            size,
+            "(no matches)",
+            pad + 24,
+            pad + hdr_h + 13,
+            1,
+            [0x75, 0x71, 0x5e, 0xff],
+        );
+    }
+
+    fill_rect(buf, size, [pad + 14, pad + h - 27, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
+    let footer_hint = if state.sysmenu.stack.is_empty() {
+        "[C-j/k] Move  [Mod+1-0] Pick  [Esc] Close"
+    } else {
+        "[C-j/k] Move  [Mod+1-0] Pick  [Esc] Back"
+    };
+    draw_text(
+        buf,
+        size,
+        footer_hint,
+        pad + 18,
+        pad + h - 18,
+        1,
+        [0x7c, 0x78, 0x64, 0xff],
+    );
+}
+

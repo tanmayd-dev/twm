@@ -656,19 +656,7 @@ impl Supervisor {
         info!("Shell initialized. Entering event loop.");
 
         let mut startup_child: Option<std::process::Child> = None;
-        let startup_cmd = self.startup_cmd.clone().or_else(|| {
-            self.run_autostart
-                .then(|| {
-                    let home = env::var("HOME").unwrap_or_default();
-                    let p = PathBuf::from(&home).join(".local/bin/twm-autostart");
-                    if p.is_file() {
-                        Some(format!("{} <&-", p.display()))
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-        });
+        let startup_cmd = self.startup_cmd.clone();
 
         if let Some(ref cmd) = startup_cmd {
             info!("Running startup command: {}", cmd);
@@ -905,6 +893,7 @@ fn main() -> Result<()> {
         backend::BackendMode::Drm
     };
     info!("Starting twm-host in {:?} mode", backend_mode);
+    install_panic_telemetry_hook(backend_mode);
 
     // Determine shell library path
     let lib_path = args
@@ -931,7 +920,88 @@ fn main() -> Result<()> {
             .unwrap_or(args.foot_bin),
         args.startup.or_else(|| env::var("TWM_STARTUP_CMD").ok()),
     )?;
-    supervisor.run_autostart = !args.no_autostart;
+    supervisor.run_autostart = false;
+    let _ = args.no_autostart;
 
     supervisor.run(backend)
+}
+
+fn install_panic_telemetry_hook(backend_mode: backend::BackendMode) {
+    let explicit = env::var("TWM_TELEMETRY").ok().map(|v| v.to_ascii_lowercase());
+    let enabled = match explicit.as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => matches!(backend_mode, backend::BackendMode::Drm | backend::BackendMode::Winit),
+    };
+    if !enabled {
+        return;
+    }
+    let dir = env::var("TWM_TELEMETRY_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|p| PathBuf::from(p).join("twm").join("telemetry"))
+        })
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .map(|p| PathBuf::from(p).join(".local/share/twm/telemetry"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp/twm-telemetry"));
+
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic".to_string()
+        };
+        let chunk = serde_json::json!({
+            "ts": ts,
+            "session_id": format!("{ts}-{}", std::process::id()),
+            "counts": { "feature.wm.panic": 1 },
+            "layout_seconds": {},
+            "latencies": {},
+            "errors": [{
+                "category": "panic",
+                "message": format!("{loc}: {msg}"),
+                "count": 1,
+                "first_ts": ts,
+                "last_ts": ts,
+            }]
+        });
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let days = (ts / 86_400) as i64;
+            let z = days + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let y = (yoe as i64) + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = if m <= 2 { y + 1 } else { y };
+            let path = dir.join(format!("{year:04}-{m:02}-{d:02}.ndjson"));
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{chunk}");
+            }
+        }
+        prev(info);
+    }));
 }

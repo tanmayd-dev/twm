@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Modular clipboard history script for twm.
+set -euo pipefail
+
+if [[ -x "$HOME/.local/bin/clipmenu" ]]; then
+    exec "$HOME/.local/bin/clipmenu" "$@"
+elif command -v cliphist >/dev/null 2>&1 && command -v fuzzel >/dev/null 2>&1; then
+    if [[ "${1:-}" == "delete" ]]; then
+        cliphist list | fuzzel --dmenu --prompt='Delete clip> ' | cliphist delete
+    else
+        cliphist list | fuzzel --dmenu --prompt='Clipboard> ' | cliphist decode | wl-copy
+    fi
+fi

@@ -109,11 +109,24 @@ impl ObserverHub {
     /// Removes senders whose receivers have been dropped (disconnected).
     /// Drops events for slow subscribers whose queues are full without removing them.
     pub fn broadcast(&self, event: TwmEvent) {
+        crate::telemetry::inc(&format!("feature.event.{}", event.name()));
         let mut senders = self.senders.lock().unwrap();
+        let mut dropped = 0u64;
         senders.retain(|tx| match tx.try_send(event.clone()) {
-            Ok(_) | Err(std::sync::mpsc::TrySendError::Full(_)) => true,
+            Ok(_) => true,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                dropped += 1;
+                true
+            }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
         });
+        drop(senders);
+        if dropped > 0 {
+            crate::telemetry::record_error(
+                "observer_dropped",
+                &format!("Dropped {dropped} {} event(s) for slow IPC subscriber", event.name()),
+            );
+        }
     }
 }
 

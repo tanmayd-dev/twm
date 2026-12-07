@@ -118,6 +118,11 @@ enum Command {
         #[command(subcommand)]
         action: BarSubcommand,
     },
+    /// Local telemetry status and usage/performance/error report
+    Telemetry {
+        #[command(subcommand)]
+        action: TelemetrySubcommand,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +318,29 @@ enum FootAction {
     Stop,
     Restart,
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum TelemetrySubcommand {
+    /// Generate a summary report from local telemetry logs
+    Report {
+        /// Number of trailing days to include
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Output raw aggregated JSON instead of formatted text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show live telemetry status from the running compositor
+    Status,
+    /// Flush in-memory telemetry to disk immediately
+    Flush,
+    /// Delete stored local telemetry files
+    Clear {
+        /// Skip confirmation and delete immediately
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -690,6 +718,394 @@ fn main() -> Result<()> {
             };
             let resp = send_request(&sock, "bar_push_widget", params)?;
             pretty_print(&resp);
+        }
+
+        // ---- Telemetry ----
+        Command::Telemetry { action } => match action {
+            TelemetrySubcommand::Status => {
+                let resp = send_request(&sock, "telemetry_status", json!({}))?;
+                pretty_print(&resp);
+            }
+            TelemetrySubcommand::Flush => {
+                let resp = send_request(&sock, "telemetry_flush", json!({}))?;
+                pretty_print(&resp);
+            }
+            TelemetrySubcommand::Report { days, json: as_json } => {
+                let _ = send_request(&sock, "telemetry_flush", json!({}));
+                run_telemetry_report(days, as_json)?;
+            }
+            TelemetrySubcommand::Clear { yes } => {
+                run_telemetry_clear(yes)?;
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn telemetry_dir() -> PathBuf {
+    if let Ok(dir) = env::var("TWM_TELEMETRY_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("twm").join("telemetry");
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/twm/telemetry");
+    }
+    PathBuf::from("/tmp/twm-telemetry")
+}
+
+fn utc_date_for_secs(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[derive(Default)]
+struct AggLatency {
+    count: u64,
+    total_us: u64,
+    max_us: u64,
+    buckets: [u64; 10],
+}
+
+impl AggLatency {
+    fn percentile_upper_us(&self, pct: u64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
+        const UPPER: [u64; 9] = [100, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 33_000, 100_000];
+        let target = self.count.saturating_mul(pct).div_ceil(100);
+        let mut cum = 0u64;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            cum += c;
+            if cum >= target {
+                return if i < 9 { UPPER[i].min(self.max_us) } else { self.max_us };
+            }
+        }
+        self.max_us
+    }
+}
+
+struct AggError {
+    category: String,
+    message: String,
+    count: u64,
+    first_ts: u64,
+    last_ts: u64,
+}
+
+fn run_telemetry_clear(yes: bool) -> Result<()> {
+    let dir = telemetry_dir();
+    if !dir.exists() {
+        println!("No telemetry directory found at {}", dir.display());
+        return Ok(());
+    }
+    if !yes {
+        println!(
+            "Refusing to delete {} without --yes. Re-run with `twmctl telemetry clear --yes`.",
+            dir.display()
+        );
+        return Ok(());
+    }
+    let mut removed = 0usize;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+            std::fs::remove_file(path)?;
+            removed += 1;
+        }
+    }
+    println!("Removed {removed} telemetry file(s) from {}", dir.display());
+    Ok(())
+}
+
+fn run_telemetry_report(days: u64, as_json: bool) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let dir = telemetry_dir();
+    if !dir.exists() {
+        if as_json {
+            println!("{}", json!({ "days_requested": days, "days_found": 0, "data_dir": dir }));
+        } else {
+            println!("No telemetry data yet at {}.", dir.display());
+            println!("Run a DRM or Winit session of twm and check back later.");
+        }
+        return Ok(());
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff_date = utc_date_for_secs(now_secs.saturating_sub(days.saturating_sub(1) * 86_400));
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if stem >= cutoff_date.as_str() {
+                    files.push((stem.to_string(), path));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut sessions: BTreeSet<String> = BTreeSet::new();
+    let mut chunks = 0u64;
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut layout_seconds: BTreeMap<String, u64> = BTreeMap::new();
+    let mut latencies: BTreeMap<String, AggLatency> = BTreeMap::new();
+    let mut errors: BTreeMap<String, AggError> = BTreeMap::new();
+
+    for (_, path) in &files {
+        let file = std::fs::File::open(path)?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let Ok(line) = line else { continue };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            chunks += 1;
+            if let Some(sid) = val.get("session_id").and_then(|v| v.as_str()) {
+                sessions.insert(sid.to_string());
+            }
+            if let Some(obj) = val.get("counts").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(n) = v.as_u64() {
+                        *counts.entry(k.clone()).or_insert(0) += n;
+                    }
+                }
+            }
+            if let Some(obj) = val.get("layout_seconds").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(n) = v.as_u64() {
+                        *layout_seconds.entry(k.clone()).or_insert(0) += n;
+                    }
+                }
+            }
+            if let Some(obj) = val.get("latencies").and_then(|v| v.as_object()) {
+                for (op, v) in obj {
+                    let agg = latencies.entry(op.clone()).or_default();
+                    agg.count += v.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                    agg.total_us += v.get("total_us").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let m = v.get("max_us").and_then(|x| x.as_u64()).unwrap_or(0);
+                    if m > agg.max_us {
+                        agg.max_us = m;
+                    }
+                    if let Some(arr) = v.get("buckets").and_then(|x| x.as_array()) {
+                        for (i, b) in arr.iter().take(10).enumerate() {
+                            agg.buckets[i] += b.as_u64().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if let Some(arr) = val.get("errors").and_then(|v| v.as_array()) {
+                for err in arr {
+                    let cat = err.get("category").and_then(|x| x.as_str()).unwrap_or("unknown");
+                    let msg = err.get("message").and_then(|x| x.as_str()).unwrap_or("");
+                    let c = err.get("count").and_then(|x| x.as_u64()).unwrap_or(1);
+                    let fts = err.get("first_ts").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let lts = err.get("last_ts").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let key = format!("{cat}:{msg}");
+                    let entry = errors.entry(key).or_insert_with(|| AggError {
+                        category: cat.to_string(),
+                        message: msg.to_string(),
+                        count: 0,
+                        first_ts: fts,
+                        last_ts: lts,
+                    });
+                    entry.count += c;
+                    if fts > 0 && (entry.first_ts == 0 || fts < entry.first_ts) {
+                        entry.first_ts = fts;
+                    }
+                    if lts > entry.last_ts {
+                        entry.last_ts = lts;
+                    }
+                }
+            }
+        }
+    }
+
+    let known_features: &[(&str, &str)] = &[
+        ("layout:tile", "feature.layout.tile"),
+        ("layout:monocle", "feature.layout.monocle"),
+        ("layout:float", "feature.layout.float"),
+        ("layout:grid", "feature.layout.grid"),
+        ("layout:dwindle", "feature.layout.dwindle"),
+        ("overlay:spotlight", "feature.overlay.spotlight.open"),
+        ("overlay:sysmenu", "feature.overlay.sysmenu.open"),
+        ("wm:swallow", "feature.wm.swallow_triggered"),
+        ("wm:scratchpad", "feature.wm.scratchpad_toggle"),
+        ("wm:bar_toggle", "feature.wm.bar_toggle"),
+        ("wm:tablet_confinement", "feature.wm.tablet_confinement_toggle"),
+        ("wm:gamemode", "feature.event.game_mode_changed"),
+        ("wm:gamepad_mode", "feature.event.gamepad_mode_changed"),
+        ("wm:hot_reload", "feature.wm.hot_reload"),
+    ];
+    let unused_features: Vec<&str> = known_features
+        .iter()
+        .filter(|(label, key)| {
+            let count_zero = counts.get(*key).copied().unwrap_or(0) == 0;
+            if let Some(layout_name) = label.strip_prefix("layout:") {
+                count_zero && layout_seconds.get(layout_name).copied().unwrap_or(0) == 0
+            } else {
+                count_zero
+            }
+        })
+        .map(|(label, _)| *label)
+        .collect();
+
+    if as_json {
+        let lat_json: BTreeMap<String, Value> = latencies
+            .iter()
+            .map(|(k, v)| {
+                let avg = v.total_us.checked_div(v.count).unwrap_or(0);
+                (
+                    k.clone(),
+                    json!({
+                        "count": v.count,
+                        "avg_us": avg,
+                        "p95_us": v.percentile_upper_us(95),
+                        "p99_us": v.percentile_upper_us(99),
+                        "max_us": v.max_us,
+                    }),
+                )
+            })
+            .collect();
+        let mut err_vec: Vec<&AggError> = errors.values().collect();
+        err_vec.sort_by_key(|a| std::cmp::Reverse(a.count));
+        let err_json: Vec<Value> = err_vec
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "category": e.category,
+                    "message": e.message,
+                    "count": e.count,
+                    "first_ts": e.first_ts,
+                    "last_ts": e.last_ts,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "days_requested": days,
+                "days_active": files.len(),
+                "sessions": sessions.len(),
+                "chunks": chunks,
+                "counts": counts,
+                "layout_seconds": layout_seconds,
+                "unused_features": unused_features,
+                "latencies": lat_json,
+                "errors": err_json,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("=== TWM Telemetry Report (last {days} days) ===");
+    println!(
+        "Data dir: {} | Days active: {} | Sessions: {} | Chunks: {}",
+        dir.display(),
+        files.len(),
+        sessions.len(),
+        chunks
+    );
+    println!();
+
+    println!("--- Layout Time ---");
+    if layout_seconds.is_empty() {
+        println!("  (no layout time recorded)");
+    } else {
+        let mut ls: Vec<(&String, &u64)> = layout_seconds.iter().collect();
+        ls.sort_by(|a, b| b.1.cmp(a.1));
+        for (name, secs) in ls {
+            let mins = *secs as f64 / 60.0;
+            println!("  {name:<16} {secs:>8}s ({mins:.1}m)");
+        }
+    }
+    println!();
+
+    println!("--- Top Used Features & Keybindings ---");
+    let mut sorted_counts: Vec<(&String, &u64)> = counts.iter().collect();
+    sorted_counts.sort_by(|a, b| b.1.cmp(a.1));
+    if sorted_counts.is_empty() {
+        println!("  (no feature counts recorded)");
+    } else {
+        for (name, count) in sorted_counts.iter().take(25) {
+            println!("  {name:<42} {count:>8}");
+        }
+    }
+    println!();
+
+    println!("--- Unused Known Features (candidates to trim/review) ---");
+    if unused_features.is_empty() {
+        println!("  (all tracked features were used)");
+    } else {
+        for feat in &unused_features {
+            println!("  - {feat}");
+        }
+    }
+    println!();
+
+    println!("--- Performance & Latency (microseconds) ---");
+    if latencies.is_empty() {
+        println!("  (no latency samples recorded)");
+    } else {
+        println!(
+            "  {:<24} {:>9} {:>9} {:>9} {:>9} {:>9}",
+            "operation", "count", "avg_us", "p95_us", "p99_us", "max_us"
+        );
+        for (op, agg) in &latencies {
+            let avg = agg.total_us.checked_div(agg.count).unwrap_or(0);
+            println!(
+                "  {:<24} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                op,
+                agg.count,
+                avg,
+                agg.percentile_upper_us(95),
+                agg.percentile_upper_us(99),
+                agg.max_us
+            );
+            if op == "render.gpu_frame" && agg.count > 0 {
+                let slow_frames = agg.buckets[7] + agg.buckets[8] + agg.buckets[9];
+                let pct = (slow_frames as f64 / agg.count as f64) * 100.0;
+                println!("    -> frames >16ms: {slow_frames}/{} ({pct:.2}%)", agg.count);
+            }
+        }
+    }
+    println!();
+
+    println!("--- Hidden Errors & Warnings ---");
+    if errors.is_empty() {
+        println!("  (no errors or warnings recorded)");
+    } else {
+        let mut err_vec: Vec<&AggError> = errors.values().collect();
+        err_vec.sort_by_key(|a| std::cmp::Reverse(a.count));
+        for e in err_vec.iter().take(30) {
+            println!("  [{}x] ({}) {}", e.count, e.category, e.message);
         }
     }
 

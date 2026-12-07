@@ -98,6 +98,8 @@ pub struct WindowRule {
     pub floating: Option<bool>,
     pub fullscreen: Option<bool>,
     pub tag: Option<u32>,
+    #[serde(default)]
+    pub swallow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,6 +134,31 @@ pub struct RuntimeConfig {
     pub custom_binds: Vec<CustomBind>,
     pub autostart: Vec<String>,
     pub plugins: Vec<String>,
+    #[serde(default = "default_true")]
+    pub swallow_enable: bool,
+    #[serde(default = "default_swallow_terminals")]
+    pub swallow_terminals: Vec<String>,
+    #[serde(default)]
+    pub swallow_exclude: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_swallow_terminals() -> Vec<String> {
+    vec![
+        "foot".into(),
+        "footclient".into(),
+        "kitty".into(),
+        "alacritty".into(),
+        "wezterm".into(),
+        "org.wezfurlong.wezterm".into(),
+        "ghostty".into(),
+        "com.mitchellh.ghostty".into(),
+        "st".into(),
+        "st-256color".into(),
+    ]
 }
 
 impl Default for RuntimeConfig {
@@ -160,6 +187,9 @@ impl Default for RuntimeConfig {
             custom_binds: Vec::new(),
             autostart: Vec::new(),
             plugins: Vec::new(),
+            swallow_enable: true,
+            swallow_terminals: default_swallow_terminals(),
+            swallow_exclude: Vec::new(),
         }
     }
 }
@@ -269,13 +299,27 @@ impl RuntimeConfig {
     }
 
     pub fn load() -> Self {
+        let started = std::time::Instant::now();
         let Some(path) = config_file_path() else {
             return Self::default();
         };
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                crate::telemetry::record_error(
+                    "config_error",
+                    &format!("Failed to read {}: {e}", path.display()),
+                );
+                return Self::default();
+            }
         };
-        Self::parse(&contents)
+        let cfg = Self::parse(&contents);
+        crate::telemetry::record_latency_us(
+            "config.load",
+            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        );
+        cfg
     }
 
     pub fn parse(contents: &str) -> Self {
@@ -407,6 +451,29 @@ impl RuntimeConfig {
                         }
                     }
                 }
+                "swallow" | "swallow_enable" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.swallow_enable = b;
+                    }
+                }
+                "swallow_terminals" => {
+                    let terms: Vec<String> = val
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !terms.is_empty() {
+                        cfg.swallow_terminals = terms;
+                    }
+                }
+                "swallow_exclude" => {
+                    let excl: Vec<String> = val
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    cfg.swallow_exclude = excl;
+                }
                 "windowrule" => {
                     if let Some((rule_kind, matcher)) = val.split_once(',') {
                         let matcher = matcher.trim().to_string();
@@ -417,11 +484,14 @@ impl RuntimeConfig {
                                 floating: None,
                                 fullscreen: None,
                                 tag: None,
+                                swallow: None,
                             };
                             match rk.as_str() {
                                 "float" | "floating" => rule.floating = Some(true),
                                 "tile" | "tiled" => rule.floating = Some(false),
                                 "fullscreen" => rule.fullscreen = Some(true),
+                                "swallow" => rule.swallow = Some(true),
+                                "noswallow" | "no_swallow" => rule.swallow = Some(false),
                                 _ if rk.starts_with("tag:") => {
                                     if let Ok(t) = rk[4..].trim().parse::<u32>() {
                                         if (1..=9).contains(&t) {

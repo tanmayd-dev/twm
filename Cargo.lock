@@ -1939,8 +1939,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "log",
- "serde",
  "serde_json",
 ]
 
@@ -1983,7 +1981,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nix",
- "serde",
  "serde_json",
  "tempfile",
  "twm-shell",

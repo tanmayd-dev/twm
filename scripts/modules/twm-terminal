@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Modular terminal launcher for twm (prefers footclient when foot --server is active).
+set -euo pipefail
+
+sock="${XDG_RUNTIME_DIR:-/tmp}/foot-${WAYLAND_DISPLAY:-wayland-0}.sock"
+if [[ -S "$sock" ]] && command -v footclient >/dev/null 2>&1; then
+    exec footclient "$@"
+else
+    exec foot "$@"
+fi

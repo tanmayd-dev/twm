@@ -7,10 +7,11 @@ prefix="${PREFIX:-$HOME/.local}"
 bindir="$prefix/bin"
 libdir="$prefix/lib"
 sessionsdir="$prefix/share/wayland-sessions"
+scriptsdir="$prefix/share/twm/scripts"
 
 cd "$root"
 cargo build --release --workspace
-install -d "$bindir" "$libdir" "$sessionsdir"
+install -d "$bindir" "$libdir" "$sessionsdir" "$scriptsdir"
 install -m 0755 target/release/twm-host "$bindir/twm-host"
 install -m 0755 target/release/twmctl "$bindir/twmctl"
 install -m 0644 target/release/libtwm_shell.so "$libdir/libtwm_shell.so"
@@ -18,6 +19,11 @@ install -m 0644 target/release/libtwm_shell.so "$libdir/libtwm_shell.so"
 rm -f "$bindir/libtwm_shell.so"
 install -m 0755 scripts/starttwm "$bindir/starttwm"
 install -m 0755 scripts/twm-screenshot "$bindir/twm-screenshot"
+for mod_script in scripts/modules/*; do
+    if [[ -f "$mod_script" ]]; then
+        install -m 0755 "$mod_script" "$scriptsdir/$(basename -- "$mod_script")"
+    fi
+done
 sed "s|@STARTTWM@|$bindir/starttwm|g" assets/twm.desktop > "$sessionsdir/twm.desktop"
 chmod 0644 "$sessionsdir/twm.desktop"
 ln -sfn "$bindir/twm-host" "$bindir/twm"

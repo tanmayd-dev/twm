@@ -1,0 +1,490 @@
+//! Cached GPU UI Surface Rasterization & Headless Screenshot Capture (`twm-shell/src/ui/render/`)
+//!
+//! Renders internal compositor UI (status bar, dock, Spotlight HUD, radial menu,
+//! OSK, and battery perimeter alert) into cached `MemoryRenderBuffer` textures
+//! only when state changes, emitting 1 GPU element per component instead of
+//! hundreds of per-frame solid rectangles.
+
+pub mod overlays;
+pub mod png;
+pub mod primitives;
+
+pub use png::{capture_screenshot, write_png_rgba};
+
+use overlays::*;
+use primitives::*;
+use smithay::backend::renderer::{
+        element::{
+            solid::{SolidColorBuffer, SolidColorRenderElement},
+            Kind,
+        },
+        gles::GlesRenderer,
+        Color32F,
+    };
+
+use crate::wayland::drm::SurfaceElement;
+
+const SHADOW_PAD: i32 = 6;
+
+pub(crate) fn render_window_border(
+    elements: &mut Vec<SurfaceElement>,
+    window_id: u32,
+    bounds: [i32; 4],
+    border_width: i32,
+    color_rgba: [f32; 4],
+    alpha: f32,
+) {
+    let [x, y, w, h] = bounds;
+    if border_width <= 0 || w <= 0 || h <= 0 || alpha <= 0.01 {
+        return;
+    }
+    let color = Color32F::new(color_rgba[0], color_rgba[1], color_rgba[2], color_rgba[3]);
+    let sides = [
+        [x, y, w, border_width],
+        [x, y + h - border_width, w, border_width],
+        [x, y + border_width, border_width, (h - 2 * border_width).max(0)],
+        [
+            x + w - border_width,
+            y + border_width,
+            border_width,
+            (h - 2 * border_width).max(0),
+        ],
+    ];
+    UI_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+        let buffers = caches
+            .window_borders
+            .entry(window_id)
+            .or_insert_with(|| std::array::from_fn(|_| SolidColorBuffer::default()));
+        for (buf, side) in buffers.iter_mut().zip(sides) {
+            if side[2] > 0 && side[3] > 0 {
+                buf.update((side[2], side[3]), color);
+                elements.push(
+                    SolidColorRenderElement::from_buffer(
+                        buf,
+                        (side[0], side[1]),
+                        1.0,
+                        alpha.clamp(0.0, 1.0),
+                        Kind::Unspecified,
+                    )
+                    .into(),
+                );
+            }
+        }
+    });
+}
+
+#[inline]
+fn settle_offset_y(visible: bool, alpha: f32, travel_px: f32) -> i32 {
+    if visible {
+        ((1.0 - alpha) * travel_px).round() as i32
+    } else {
+        ((1.0 - alpha) * (travel_px * 0.7)).round() as i32
+    }
+}
+
+/// Build foreground overlays (battery perimeter alert, Spotlight HUD, Radial Menu, OSK, SysMenu)
+/// in front-to-back order.
+pub(crate) fn render_foreground_overlays(
+    renderer: &mut GlesRenderer,
+    state: &crate::ShellState,
+    width: i32,
+    height: i32,
+    now: std::time::Instant,
+) -> Vec<SurfaceElement> {
+    let mut elements = Vec::new();
+    let scale = state.anim_scale();
+    let anim = &state.ui_anim;
+
+    UI_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+
+        let bat_alpha = anim.battery_alert.alpha(now, scale);
+        if anim.battery_alert.should_draw(now, scale) && bat_alpha > 0.01 {
+            let t = (state.battery.perimeter_border.thickness_px as i32).max(1);
+            let red = Color32F::new(0.98, 0.15, 0.45, 1.0);
+            let sides = [
+                [0, 0, width, t],
+                [0, height - t, width, t],
+                [0, 0, t, height],
+                [width - t, 0, t, height],
+            ];
+            for (buf, side) in caches.battery_edges.iter_mut().zip(sides) {
+                if side[2] > 0 && side[3] > 0 {
+                    buf.update((side[2], side[3]), red);
+                    elements.push(
+                        SolidColorRenderElement::from_buffer(
+                            buf,
+                            (side[0], side[1]),
+                            1.0,
+                            bat_alpha,
+                            Kind::Unspecified,
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+
+        if anim.spotlight.should_draw(now, scale) {
+            let [sx, sy, sw, sh] = state.spotlight.geometry;
+            let alpha = anim.spotlight.alpha(now, scale);
+            let dy = settle_offset_y(state.spotlight.visible, alpha, 8.0);
+            if state.spotlight.visible {
+                let bw = sw + SHADOW_PAD * 2;
+                let bh = sh + SHADOW_PAD * 2;
+                let sel_y_q = (anim.spotlight_sel.sample(now, scale) * 40.0).round() as i32;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, sw);
+                key = hash_i32(key, sh);
+                key = hash_u32(key, state.spotlight.selected_index as u32);
+                key = hash_i32(key, sel_y_q);
+                key = hash_u64(key, anim.interactive_cache_token(now, scale));
+                key = hash_bytes(key, state.spotlight.query.as_bytes());
+                for c in state.spotlight.candidates.iter().take(6) {
+                    key = hash_bytes(key, c.name.as_bytes());
+                    key = hash_bytes(key, c.kind.as_bytes());
+                    if let Some(ref desc) = c.description {
+                        key = hash_bytes(key, desc.as_bytes());
+                    }
+                }
+                let surface = caches
+                    .spotlight
+                    .get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_spotlight(buf, w, h, SHADOW_PAD, state, now);
+                });
+            }
+            if let Some(surface) = caches.spotlight.as_ref() {
+                if let Some(el) = surface.element(renderer, sx - SHADOW_PAD, sy - SHADOW_PAD + dy, alpha) {
+                    elements.push(el);
+                }
+            }
+        }
+
+        if anim.radial.should_draw(now, scale) {
+            let r = (state.radial_menu.radius as i32).max(60);
+            let rw = r * 2;
+            let rh = r * 2;
+            let rx = state.radial_menu.center[0] - r;
+            let ry = state.radial_menu.center[1] - r;
+            let alpha = anim.radial.alpha(now, scale);
+            let dy = settle_offset_y(state.radial_menu.visible, alpha, 5.0);
+            if state.radial_menu.visible {
+                let bw = rw + SHADOW_PAD * 2;
+                let bh = rh + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, rw);
+                key = hash_u32(key, state.radial_menu.selected_slice.unwrap_or(999));
+                let surface = caches
+                    .radial
+                    .get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_radial(buf, w, h, SHADOW_PAD, &state.radial_menu);
+                });
+            }
+            if let Some(surface) = caches.radial.as_ref() {
+                if let Some(el) = surface.element(renderer, rx - SHADOW_PAD, ry - SHADOW_PAD + dy, alpha) {
+                    elements.push(el);
+                }
+            }
+        }
+
+        if anim.osk.should_draw(now, scale) {
+            let [ox, oy, ow, oh] = state.osk.geometry;
+            let alpha = anim.osk.alpha(now, scale);
+            let dy = settle_offset_y(state.osk.visible, alpha, 10.0);
+            if state.osk.visible {
+                let bw = ow + SHADOW_PAD * 2;
+                let bh = oh + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, ow);
+                key = hash_i32(key, oh);
+                key = hash_u32(key, state.osk.selected_key[0] as u32);
+                key = hash_u32(key, state.osk.selected_key[1] as u32);
+                let surface = caches.osk.get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_osk(buf, w, h, SHADOW_PAD, &state.osk);
+                });
+            }
+            if let Some(surface) = caches.osk.as_ref() {
+                if let Some(el) = surface.element(renderer, ox - SHADOW_PAD, oy - SHADOW_PAD + dy, alpha) {
+                    elements.push(el);
+                }
+            }
+        }
+
+        if anim.sysmenu.should_draw(now, scale) {
+            let [mx, my, mw, mh] = state.sysmenu.geometry;
+            let alpha = anim.sysmenu.alpha(now, scale);
+            let dy = settle_offset_y(state.sysmenu.visible, alpha, 8.0);
+            if state.sysmenu.visible {
+                let bw = mw + SHADOW_PAD * 2;
+                let bh = mh + SHADOW_PAD * 2;
+                let sel_y_q = (anim.sysmenu_sel.sample(now, scale)
+                    * crate::ui::sysmenu::SysMenuState::row_height() as f32)
+                    .round() as i32;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, mw);
+                key = hash_i32(key, mh);
+                key = hash_u32(key, state.sysmenu.selected_index as u32);
+                key = hash_u32(key, state.sysmenu.items.len() as u32);
+                key = hash_u32(key, state.sysmenu.stack.len() as u32);
+                key = hash_bytes(key, state.sysmenu.title.as_bytes());
+                key = hash_bytes(key, state.sysmenu.query.as_bytes());
+                key = hash_i32(key, sel_y_q);
+                key = hash_u64(key, anim.interactive_cache_token(now, scale));
+                key = hash_u32(key, state.active_tags);
+                key = hash_bytes(key, state.layout.as_bytes());
+                key = hash_bytes(key, state.power_mode.as_bytes());
+                key = hash_u32(key, state.battery.percent);
+                key = hash_u32(key, state.bar.visible as u32);
+                let surface = caches
+                    .sysmenu
+                    .get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_sysmenu(buf, w, h, SHADOW_PAD, state, now);
+                });
+            }
+            if let Some(surface) = caches.sysmenu.as_ref() {
+                if let Some(el) = surface.element(renderer, mx - SHADOW_PAD, my - SHADOW_PAD + dy, alpha) {
+                    elements.push(el);
+                }
+            }
+        }
+    });
+    elements
+}
+
+/// Build the integrated status bar and empty-workspace dock in front-to-back order.
+pub(crate) fn render_bar_and_dock(
+    renderer: &mut GlesRenderer,
+    state: &crate::ShellState,
+    width: i32,
+    now: std::time::Instant,
+) -> Vec<SurfaceElement> {
+    let mut elements = Vec::new();
+    let scale = state.anim_scale();
+    let anim = &state.ui_anim;
+    let any_fullscreen = state
+        .windows
+        .iter()
+        .any(|window| window.fullscreen && window.visible);
+
+    UI_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+
+        if anim.bar.should_draw(now, scale) && !any_fullscreen {
+            let bh = state.runtime_config.bar_height as i32;
+            let bar_alpha = anim.bar.alpha(now, scale);
+            let bar_dy = -((1.0 - bar_alpha) * (bh as f32 * 0.45)).round() as i32;
+
+            let mut occupied_mask = 0u32;
+            for w in &state.windows {
+                if !w.scratchpad {
+                    occupied_mask |= w.tag;
+                }
+            }
+            let focused_title = state
+                .windows
+                .iter()
+                .find(|w| w.id == state.focused_id)
+                .map(|w| w.title.as_str())
+                .unwrap_or("");
+
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, width);
+            key = hash_i32(key, bh);
+            key = hash_u32(key, state.active_tags);
+            key = hash_u32(key, occupied_mask);
+            key = hash_u32(key, state.focused_id);
+            key = hash_u64(key, anim.interactive_cache_token(now, scale));
+            key = hash_bytes(key, state.layout.as_bytes());
+            key = hash_bytes(key, focused_title.as_bytes());
+            for widget in &state.bar.widgets {
+                key = hash_bytes(key, widget.id.as_bytes());
+                key = hash_bytes(key, widget.text.as_bytes());
+            }
+
+            let surface = caches.bar.get_or_insert_with(|| CachedSurface::new(width, bh));
+            surface.update_if_dirty(key, width, bh, |buf, w, h| {
+                rasterize_bar(buf, w, h, state, focused_title, now);
+            });
+            if let Some(el) = surface.element(renderer, 0, bar_dy, bar_alpha) {
+                elements.push(el);
+            }
+        }
+
+        let visible_windows = state
+            .windows
+            .iter()
+            .filter(|window| crate::wm::is_entry_visible(window, state.active_tags))
+            .count();
+        let dock_visible_now = state.dock.is_visible(visible_windows);
+
+        if anim.dock.should_draw(now, scale) {
+            let [dx, dy, dw, dh] = state.dock.geometry;
+            let dock_alpha = anim.dock.alpha(now, scale);
+            let slide_y = settle_offset_y(dock_visible_now, dock_alpha, 12.0);
+            if dock_visible_now {
+                let bw = dw + SHADOW_PAD * 2;
+                let bh = dh + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, dw);
+                key = hash_i32(key, dh);
+                key = hash_u32(key, state.sysmenu.visible as u32);
+                key = hash_u64(key, anim.interactive_cache_token(now, scale));
+                for item in &state.dock.items {
+                    key = hash_bytes(key, item.name.as_bytes());
+                    key = hash_bytes(key, item.exec.as_bytes());
+                }
+                let surface = caches.dock.get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_dock(buf, w, h, SHADOW_PAD, state, now);
+                });
+            }
+            if let Some(surface) = caches.dock.as_ref() {
+                if let Some(el) =
+                    surface.element(renderer, dx - SHADOW_PAD, dy - SHADOW_PAD + slide_y, dock_alpha)
+                {
+                    elements.push(el);
+                }
+            }
+        }
+    });
+    elements
+}
+
+// ---------------------------------------------------------------------------
+// Anti-Aliased Premultiplied RGBA Rasterization Primitives
+// ---------------------------------------------------------------------------
+
+pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u8> {
+    let mut buffer = vec![0u8; (width * height * 4) as usize];
+    let size = (width, height);
+    let now = std::time::Instant::now();
+
+    fill_rect(
+        &mut buffer,
+        size,
+        [0, 0, width as i32, height as i32],
+        [0x28, 0x29, 0x23, 0xff],
+    );
+
+    for w in &state.windows {
+        if crate::wm::is_entry_visible(w, state.active_tags) {
+            let [wx, wy, ww, wh] = w.geometry;
+            fill_rect(
+                &mut buffer,
+                size,
+                [wx, wy, ww, wh],
+                [0x1e, 0x1f, 0x1a, 0xff],
+            );
+
+            let border_color = if w.focused {
+                [0x66, 0xd9, 0xef, 0xff]
+            } else {
+                [0x49, 0x48, 0x3e, 0xff]
+            };
+            draw_border(
+                &mut buffer,
+                size,
+                [wx, wy, ww, wh],
+                state.runtime_config.border_width as i32,
+                border_color,
+            );
+        }
+    }
+
+    if state.bar.visible {
+        let [_, _, bw, bh] = state.bar.geometry;
+        let focused_title = state
+            .windows
+            .iter()
+            .find(|w| w.id == state.focused_id)
+            .map(|w| w.title.as_str())
+            .unwrap_or("");
+        rasterize_bar(
+            &mut buffer,
+            bw.min(width as i32),
+            bh.min(height as i32),
+            state,
+            focused_title,
+            now,
+        );
+    }
+
+    let visible_windows_count = state
+        .windows
+        .iter()
+        .filter(|w| crate::wm::is_entry_visible(w, state.active_tags))
+        .count();
+
+    if state.dock.is_visible(visible_windows_count) {
+        let [dx, dy, dw, dh] = state.dock.geometry;
+        let bw = dw + SHADOW_PAD * 2;
+        let bh = dh + SHADOW_PAD * 2;
+        let mut sub = vec![0u8; (bw * bh * 4) as usize];
+        rasterize_dock(&mut sub, bw, bh, SHADOW_PAD, state, now);
+        blit_premul(&mut buffer, size, &sub, bw, bh, dx - SHADOW_PAD, dy - SHADOW_PAD);
+    }
+
+    if state.spotlight.visible {
+        let [sx, sy, sw, sh] = state.spotlight.geometry;
+        let bw = sw + SHADOW_PAD * 2;
+        let bh = sh + SHADOW_PAD * 2;
+        let mut sub = vec![0u8; (bw * bh * 4) as usize];
+        rasterize_spotlight(&mut sub, bw, bh, SHADOW_PAD, state, now);
+        blit_premul(&mut buffer, size, &sub, bw, bh, sx - SHADOW_PAD, sy - SHADOW_PAD);
+    }
+
+    if state.sysmenu.visible {
+        let [mx, my, mw, mh] = state.sysmenu.geometry;
+        let bw = mw + SHADOW_PAD * 2;
+        let bh = mh + SHADOW_PAD * 2;
+        let mut sub = vec![0u8; (bw * bh * 4) as usize];
+        rasterize_sysmenu(&mut sub, bw, bh, SHADOW_PAD, state, now);
+        blit_premul(&mut buffer, size, &sub, bw, bh, mx - SHADOW_PAD, my - SHADOW_PAD);
+    }
+
+    if state.battery.perimeter_border.active {
+        let thickness = state.battery.perimeter_border.thickness_px as i32;
+        let red = [0xf9, 0x26, 0x72, 0xff];
+        draw_border(
+            &mut buffer,
+            size,
+            [0, 0, width as i32, height as i32],
+            thickness,
+            red,
+        );
+    }
+
+    if state.radial_menu.visible {
+        let [cx, cy] = state.radial_menu.center;
+        let r = (state.radial_menu.radius as i32).max(60);
+        let bw = r * 2 + SHADOW_PAD * 2;
+        let bh = r * 2 + SHADOW_PAD * 2;
+        let mut sub = vec![0u8; (bw * bh * 4) as usize];
+        rasterize_radial(&mut sub, bw, bh, SHADOW_PAD, &state.radial_menu);
+        blit_premul(
+            &mut buffer,
+            size,
+            &sub,
+            bw,
+            bh,
+            cx - r - SHADOW_PAD,
+            cy - r - SHADOW_PAD,
+        );
+    }
+
+    if state.osk.visible {
+        let [ox, oy, ow, oh] = state.osk.geometry;
+        let bw = ow + SHADOW_PAD * 2;
+        let bh = oh + SHADOW_PAD * 2;
+        let mut sub = vec![0u8; (bw * bh * 4) as usize];
+        rasterize_osk(&mut sub, bw, bh, SHADOW_PAD, &state.osk);
+        blit_premul(&mut buffer, size, &sub, bw, bh, ox - SHADOW_PAD, oy - SHADOW_PAD);
+    }
+
+    buffer
+}
