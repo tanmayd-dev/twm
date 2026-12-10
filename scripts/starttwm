@@ -13,9 +13,9 @@ export COLOR_SCHEME="${COLOR_SCHEME:-prefer-dark}"
 export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-qt5ct}"
 export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-default_host="$script_dir/twm-host"
-if [[ ! -x "$default_host" ]]; then
-    default_host="$HOME/.local/bin/twm-host"
+default_twm="$script_dir/twm"
+if [[ ! -x "$default_twm" ]]; then
+    default_twm="$HOME/.local/bin/twm"
 fi
 
 # Display managers normally provide this. Keep a private runtime directory for
@@ -25,9 +25,9 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     install -d -m 0700 "$XDG_RUNTIME_DIR"
 fi
 
-host="${TWM_HOST_BIN:-$default_host}"
-if [[ ! -x "$host" ]]; then
-    echo "starttwm: twm-host is not installed at $host; run scripts/install.sh" >&2
+twm_bin="${TWM_BIN:-${TWM_HOST_BIN:-$default_twm}}"
+if [[ ! -x "$twm_bin" ]]; then
+    echo "starttwm: twm is not installed at $twm_bin; run scripts/install.sh" >&2
     exit 127
 fi
 
@@ -47,12 +47,12 @@ done
 # fi
 
 if (( backend_selected )); then
-    exec "$host" "$@"
+    exec "$twm_bin" "$@"
 else
     # Keep nested launches inside an existing graphical session by default.
     if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" && -t 0 ]]; then
-        exec "$host" "$@"
+        exec "$twm_bin" "$@"
     else
-        exec "$host" --winit "$@"
+        exec "$twm_bin" --winit "$@"
     fi
 fi

@@ -155,7 +155,7 @@ pub struct ShellState {
     /// True when running on a GPU backend (DRM, Winit, or Headless-GPU).
     #[serde(default)]
     pub gpu_backend_active: bool,
-    /// Backend mode from `twm-host` (0=DRM, 1=Headless, 2=Winit, 3=HeadlessGpu).
+    /// Backend mode (0=DRM, 1=Headless, 2=Winit, 3=HeadlessGpu).
     #[serde(default)]
     pub backend_mode: u32,
     /// Live status-widget refresh signal shared with background status watcher.
@@ -407,8 +407,21 @@ fn default_true() -> bool {
 // ShellConfig & ShellHandle
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BackendMode {
+    /// Real DRM/KMS display (production)
+    Drm = 0,
+    /// No display — for headless testing & CI
+    Headless = 1,
+    /// Render into an existing Wayland/X11 window (nested)
+    Winit = 2,
+    /// Offscreen GPU-accelerated GBM/EGL/GLES compositor (60Hz virtual output)
+    HeadlessGpu = 3,
+}
+
 pub struct ShellConfig {
-    pub backend_mode: u32,
+    pub backend_mode: BackendMode,
     pub wayland_socket: Option<String>,
     pub ipc_socket: Option<PathBuf>,
     pub quit_flag: Option<Arc<AtomicBool>>,
@@ -432,11 +445,12 @@ impl ShellHandle {
             format!("wayland-twm-{}-{}", std::process::id(), count)
         });
 
+        let backend_mode = config.backend_mode as u32;
         let mut initial_state = ShellState::new();
         initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
         initial_state.wayland_socket = Some(wl_sock_name.clone());
-        initial_state.backend_mode = config.backend_mode;
-        crate::telemetry::init_session(config.backend_mode, &initial_state.layout);
+        initial_state.backend_mode = backend_mode;
+        crate::telemetry::init_session(backend_mode, &initial_state.layout);
         crate::telemetry::inc("feature.wm.session_start");
 
         let state = Arc::new(Mutex::new(initial_state));
@@ -461,7 +475,7 @@ impl ShellHandle {
             &wl_sock_name,
             Arc::clone(&state),
             Arc::clone(&observer),
-            config.backend_mode,
+            backend_mode,
         )
         .context("failed to initialize Wayland compositor")?;
         info!("Wayland compositor initialized successfully.");

@@ -1,4 +1,4 @@
-//! twm-host — Wayland compositor entry point & supervisor
+//! twm — Wayland compositor entry point & supervisor
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -14,9 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use twm_shell::{ShellConfig, ShellHandle};
-
-mod backend;
+use twm_shell::{BackendMode, ShellConfig, ShellHandle};
 
 // ---------------------------------------------------------------------------
 // CLI arguments
@@ -24,8 +22,8 @@ mod backend;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "twm-host",
-    about = "twm Wayland compositor host supervisor",
+    name = "twm",
+    about = "twm Wayland compositor",
     version
 )]
 struct Args {
@@ -89,7 +87,7 @@ extern "C" fn handle_sigterm(_: libc::c_int) {
 // ---------------------------------------------------------------------------
 
 struct Supervisor {
-    backend_mode: u32,
+    backend_mode: BackendMode,
     wayland_socket: String,
     ipc_socket: PathBuf,
     foot: FootDaemon,
@@ -315,7 +313,7 @@ fn process_rss_kib(pid: u32) -> Option<u64> {
 
 impl Supervisor {
     fn new(
-        backend_mode: u32,
+        backend_mode: BackendMode,
         socket: Option<String>,
         ipc_socket: Option<PathBuf>,
         foot_server: bool,
@@ -403,7 +401,7 @@ impl Supervisor {
     }
 
     /// Run the main event loop.
-    fn run(&mut self, mut backend: backend::BackendHandle) -> Result<()> {
+    fn run(&mut self) -> Result<()> {
         let quit_flag = Arc::new(AtomicBool::new(false));
         let mut shell = self.initialize_shell(Arc::clone(&quit_flag))?;
         info!("Shell initialized. Entering event loop.");
@@ -467,13 +465,10 @@ impl Supervisor {
                 break;
             }
 
-            // Drive backend frame
+            // Drive compositor tick
             let frame_started = Instant::now();
-            backend.tick();
-            self.foot.record_backend_tick(frame_started.elapsed());
-
-            // Tick the shell (all backends block efficiently inside calloop)
             shell.tick();
+            self.foot.record_backend_tick(frame_started.elapsed());
 
             let _ = tick_started;
         }
@@ -518,25 +513,22 @@ fn main() -> Result<()> {
 
     // Determine backend mode
     let backend_mode = if args.drm {
-        backend::BackendMode::Drm
+        BackendMode::Drm
     } else if args.headless_gpu {
-        backend::BackendMode::HeadlessGpu
+        BackendMode::HeadlessGpu
     } else if args.headless {
-        backend::BackendMode::Headless
+        BackendMode::Headless
     } else if args.winit {
-        backend::BackendMode::Winit
+        BackendMode::Winit
     } else {
-        backend::BackendMode::Drm
+        BackendMode::Drm
     };
-    info!("Starting twm-host in {:?} mode", backend_mode);
+    info!("Starting twm in {:?} mode", backend_mode);
     install_panic_telemetry_hook(backend_mode);
-
-    // Initialise backend
-    let backend = backend::init(backend_mode).context("backend init failed")?;
 
     // Run supervisor loop
     let mut supervisor = Supervisor::new(
-        backend_mode as u32,
+        backend_mode,
         args.socket,
         args.ipc_socket,
         args.foot_server
@@ -548,20 +540,17 @@ fn main() -> Result<()> {
         args.startup.or_else(|| env::var("TWM_STARTUP_CMD").ok()),
     )?;
     supervisor.run_autostart = !args.no_autostart
-        && matches!(
-            backend_mode,
-            backend::BackendMode::Drm | backend::BackendMode::Winit
-        );
+        && matches!(backend_mode, BackendMode::Drm | BackendMode::Winit);
 
-    supervisor.run(backend)
+    supervisor.run()
 }
 
-fn install_panic_telemetry_hook(backend_mode: backend::BackendMode) {
+fn install_panic_telemetry_hook(backend_mode: BackendMode) {
     let explicit = env::var("TWM_TELEMETRY").ok().map(|v| v.to_ascii_lowercase());
     let enabled = match explicit.as_deref() {
         Some("0" | "false" | "off" | "no") => false,
         Some("1" | "true" | "on" | "yes") => true,
-        _ => matches!(backend_mode, backend::BackendMode::Drm | backend::BackendMode::Winit),
+        _ => matches!(backend_mode, BackendMode::Drm | BackendMode::Winit),
     };
     if !enabled {
         return;

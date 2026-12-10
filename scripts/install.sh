@@ -11,10 +11,10 @@ scriptsdir="$prefix/share/twm/scripts"
 cd "$root"
 cargo build --release --workspace
 install -d "$bindir" "$sessionsdir" "$scriptsdir"
-install -m 0755 target/release/twm-host "$bindir/twm-host"
+install -m 0755 target/release/twm "$bindir/twm"
 install -m 0755 target/release/twmctl "$bindir/twmctl"
-# Remove any legacy libtwm_shell.so from earlier hot-reload installs
-rm -f "$bindir/libtwm_shell.so" "$prefix/lib/libtwm_shell.so"
+# Remove legacy binaries/libraries from earlier twm-host / hot-reload installs
+rm -f "$bindir/twm-host" "$bindir/libtwm_shell.so" "$prefix/lib/libtwm_shell.so"
 install -m 0755 scripts/starttwm "$bindir/starttwm"
 install -m 0755 scripts/twm-screenshot "$bindir/twm-screenshot"
 for mod_script in scripts/modules/*; do
@@ -24,7 +24,6 @@ for mod_script in scripts/modules/*; do
 done
 sed "s|@STARTTWM@|$bindir/starttwm|g" assets/twm.desktop > "$sessionsdir/twm.desktop"
 chmod 0644 "$sessionsdir/twm.desktop"
-ln -sfn "$bindir/twm-host" "$bindir/twm"
 
 printf 'Installed twm to %s\n' "$prefix"
 printf 'Session command: %s/starttwm\n' "$bindir"

@@ -86,15 +86,15 @@ impl HostProcess {
         let ipc_sock_path = PathBuf::from(format!("/tmp/twm-test-ipc-{pid}-{id}.sock"));
         let wayland_sock_path = PathBuf::from(format!("/tmp/{wayland_sock_name}"));
 
-        let twm_host_bin = find_bin("twm-host");
+        let twm_bin = find_bin("twm");
 
         assert!(
-            twm_host_bin.exists(),
-            "twm-host binary not found at {}",
-            twm_host_bin.display()
+            twm_bin.exists(),
+            "twm binary not found at {}",
+            twm_bin.display()
         );
 
-        let mut command = Command::new(&twm_host_bin);
+        let mut command = Command::new(&twm_bin);
         command
             .arg("--headless")
             .arg("--socket")
@@ -114,7 +114,7 @@ impl HostProcess {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("failed to spawn {}", twm_host_bin.display()))?;
+            .with_context(|| format!("failed to spawn {}", twm_bin.display()))?;
 
         let host = HostProcess {
             child,
