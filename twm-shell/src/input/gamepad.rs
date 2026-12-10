@@ -26,16 +26,22 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 const DEADZONE: f64 = 0.15;
-const CURSOR_SPEED: f64 = 18.0;
+const CURSOR_SPEED: f64 = 9.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GamepadState {
     pub cursor: [f64; 2],
     pub scroll: f64,
     pub l1_held: bool,
+    #[serde(default)]
+    pub l2_held: bool,
+    #[serde(default)]
+    pub r2_held: bool,
     pub left_stick: [f64; 2],
     pub right_stick: [f64; 2],
     pub last_button: Option<String>,
+    #[serde(default)]
+    pub connected_controllers: usize,
 }
 
 impl Default for GamepadState {
@@ -50,15 +56,44 @@ impl GamepadState {
             cursor: [960.0, 540.0],
             scroll: 0.0,
             l1_held: false,
+            l2_held: false,
+            r2_held: false,
             left_stick: [0.0, 0.0],
             right_stick: [0.0, 0.0],
             last_button: None,
+            connected_controllers: 0,
         }
     }
 }
 
+/// Keep the status bar's `twm-gamepad` indicator in sync with `gamepad` state.
+pub fn sync_gamepad_bar_widget(state: &mut ShellState) {
+    if state.gamepad.connected_controllers == 0 {
+        state.bar.remove_widget("twm-gamepad");
+        return;
+    }
+    let text = if state.gamepad_mode == "wm" {
+        "GP:WM".to_string()
+    } else {
+        "GP:APP".to_string()
+    };
+    if let Some(existing) = state.bar.widgets.iter_mut().find(|w| w.id == "twm-gamepad") {
+        existing.text = text;
+    } else {
+        state.bar.widgets.insert(
+            0,
+            crate::ui::bar::BarWidget {
+                id: "twm-gamepad".to_string(),
+                icon: None,
+                text,
+                click: None,
+            },
+        );
+    }
+}
+
 /// Apply deadzone filtering and polynomial acceleration curve.
-fn apply_curve(val: f64) -> f64 {
+pub fn apply_curve(val: f64) -> f64 {
     let abs_val = val.abs();
     if abs_val <= DEADZONE {
         0.0
@@ -66,6 +101,26 @@ fn apply_curve(val: f64) -> f64 {
         let norm = (abs_val - DEADZONE) / (1.0 - DEADZONE);
         val.signum() * norm * norm
     }
+}
+
+/// Returns true if either analog stick is currently deflected beyond the deadzone.
+pub fn is_stick_active(gamepad: &GamepadState) -> bool {
+    gamepad.left_stick[0].abs() > DEADZONE
+        || gamepad.left_stick[1].abs() > DEADZONE
+        || gamepad.right_stick[1].abs() > DEADZONE
+}
+
+/// Compute per-tick cursor delta from the left analog stick.
+pub fn stick_cursor_delta(left_stick: [f64; 2]) -> [f64; 2] {
+    [
+        apply_curve(left_stick[0]) * CURSOR_SPEED,
+        apply_curve(left_stick[1]) * CURSOR_SPEED,
+    ]
+}
+
+/// Compute per-tick vertical scroll delta from the right analog stick.
+pub fn stick_scroll_delta(right_stick_y: f64) -> f64 {
+    apply_curve(right_stick_y) * 10.0
 }
 
 /// Process an injected gamepad event (button or axis).
@@ -97,6 +152,7 @@ pub fn process_gamepad_event(
                 state.radial_menu.hide();
                 state.osk.hide();
             }
+            sync_gamepad_bar_widget(state);
         }
         return Ok(());
     }
@@ -108,75 +164,91 @@ pub fn process_gamepad_event(
 
     // --- In WmMode ---
     match key.as_str() {
-        // Left stick: Analog cursor emulation
+        // Left stick: Analog cursor emulation (or radial menu selection when open)
         "ABS_X" | "LEFT_STICK_X" | "STICK_X" => {
             state.gamepad.left_stick[0] = value;
-            let delta = apply_curve(value) * CURSOR_SPEED;
-            state.gamepad.cursor[0] = (state.gamepad.cursor[0] + delta).clamp(0.0, 1920.0);
             if state.radial_menu.visible {
                 state.radial_menu.update_from_stick(
                     state.gamepad.left_stick[0],
                     state.gamepad.left_stick[1],
                 );
+            } else {
+                let delta = apply_curve(value) * CURSOR_SPEED;
+                state.gamepad.cursor[0] = (state.gamepad.cursor[0] + delta).clamp(0.0, 1920.0);
             }
         }
         "ABS_Y" | "LEFT_STICK_Y" | "STICK_Y" => {
             state.gamepad.left_stick[1] = value;
-            let delta = apply_curve(value) * CURSOR_SPEED;
-            state.gamepad.cursor[1] = (state.gamepad.cursor[1] + delta).clamp(0.0, 1080.0);
             if state.radial_menu.visible {
                 state.radial_menu.update_from_stick(
                     state.gamepad.left_stick[0],
                     state.gamepad.left_stick[1],
                 );
+            } else {
+                let delta = apply_curve(value) * CURSOR_SPEED;
+                state.gamepad.cursor[1] = (state.gamepad.cursor[1] + delta).clamp(0.0, 1080.0);
             }
         }
 
-        // Right stick: Smooth scrolling
+        // Right stick: Smooth scrolling (or OSK navigation when OSK is open)
         "ABS_RY" | "RIGHT_STICK_Y" => {
             state.gamepad.right_stick[1] = value;
-            let scroll_delta = apply_curve(value) * 10.0;
-            state.gamepad.scroll += scroll_delta;
+            if !state.osk.visible {
+                let scroll_delta = apply_curve(value) * 10.0;
+                state.gamepad.scroll += scroll_delta;
+            }
         }
         "ABS_RX" | "RIGHT_STICK_X" => {
             state.gamepad.right_stick[0] = value;
         }
 
-        // BTN_TL (L1): Chord modifier
+        // BTN_TL (L1): Previous workspace
         "BTN_TL" | "L1" | "LB" => {
             state.gamepad.l1_held = is_press;
+            if is_press {
+                cycle_workspace(state, observer, -1);
+            }
         }
 
-        // BTN_TR (R1): Close window
+        // BTN_TR (R1): Next workspace
         "BTN_TR" | "R1" | "RB" => {
-            if is_press && state.focused_id != 0 {
-                let id = state.focused_id;
-                state.pending_closes.push(id);
-                state.pending_configures = true;
+            if is_press {
+                cycle_workspace(state, observer, 1);
             }
         }
 
-        // BTN_WEST (X / Square): Toggle floating
-        "BTN_WEST" | "X" | "SQUARE" | "BTN_X" => {
-            if is_press && state.focused_id != 0 {
-                let id = state.focused_id;
-                if let Some(w) = state.windows.iter_mut().find(|w| w.id == id) {
-                    w.floating = !w.floating;
+        // R2 (ABS_RZ / BTN_TR2): Hold to show radial menu, release to execute/hide
+        "ABS_RZ" | "BTN_TR2" | "R2" | "RT" => {
+            if is_press && !state.gamepad.r2_held {
+                state.gamepad.r2_held = true;
+                let cx = state.gamepad.cursor[0].round() as i32;
+                let cy = state.gamepad.cursor[1].round() as i32;
+                state.radial_menu.show([cx, cy]);
+            } else if !is_press && state.gamepad.r2_held {
+                state.gamepad.r2_held = false;
+                if state.radial_menu.visible {
+                    if let Some(slice) = state.radial_menu.selected_slice {
+                        let _ = crate::ui::radial::execute_radial_slice(state, slice, observer);
+                    }
+                    state.radial_menu.hide();
                 }
-                recompute_current_layout(state);
             }
         }
 
-        // BTN_NORTH (Y / Triangle): Toggle fullscreen
-        "BTN_NORTH" | "Y" | "TRIANGLE" | "BTN_Y" => {
-            if is_press && state.focused_id != 0 {
-                let id = state.focused_id;
-                if let Some(w) = state.windows.iter_mut().find(|w| w.id == id) {
-                    w.fullscreen = !w.fullscreen;
-                }
-                recompute_current_layout(state);
+        // L2 (ABS_Z / BTN_TL2): Hold to show virtual keyboard (OSK), release to hide
+        "ABS_Z" | "BTN_TL2" | "L2" | "LT" => {
+            if is_press && !state.gamepad.l2_held {
+                state.gamepad.l2_held = true;
+                state.osk.show();
+            } else if !is_press && state.gamepad.l2_held {
+                state.gamepad.l2_held = false;
+                state.osk.hide();
             }
         }
+
+        // BTN_NORTH (Xbox X / PS Square position) & BTN_WEST (Xbox Y / PS Triangle position):
+        // Handled as right-click / middle-click in WaylandState.
+        "BTN_NORTH" | "BTN_WEST" | "X" | "Y" | "SQUARE" | "TRIANGLE" | "BTN_X" | "BTN_Y" => {}
 
         // BTN_SOUTH (A / Cross): Select / click / confirm
         "BTN_SOUTH" | "A" | "CROSS" | "BTN_A" => {
@@ -215,14 +287,15 @@ pub fn process_gamepad_event(
             }
         }
 
-        // BTN_EAST (B / Circle): Back / dismiss
+        // BTN_EAST (B / Circle): Enter (handled in WaylandState; also submits Spotlight)
         "BTN_EAST" | "B" | "CIRCLE" | "BTN_B" => {
-            if is_press {
-                if state.radial_menu.visible {
-                    state.radial_menu.hide();
-                } else if state.osk.visible {
-                    state.osk.hide();
-                }
+            if is_press && state.spotlight.visible {
+                crate::input::process_key_event(
+                    state,
+                    observer,
+                    "return",
+                    crate::input::KeyModifiers::NONE,
+                );
             }
         }
 
@@ -292,14 +365,41 @@ fn is_mode_button(key: &str) -> bool {
     matches!(key, "BTN_MODE" | "MODE" | "GUIDE" | "PS" | "BTN_GUIDE")
 }
 
+fn cycle_workspace(state: &mut ShellState, observer: &Arc<ObserverHub>, delta: i32) {
+    let active_num = if state.active_tags.count_ones() == 1 {
+        state.active_tags.trailing_zeros() + 1
+    } else {
+        1
+    };
+    let next_tag = if delta >= 0 {
+        if active_num >= 9 { 1 } else { active_num + 1 }
+    } else if active_num <= 1 {
+        9
+    } else {
+        active_num - 1
+    };
+    let prev_mask = state.active_tags;
+    let new_mask = crate::wm::tag_to_mask(next_tag);
+    state.active_tags = new_mask;
+    observer.broadcast(TwmEvent::TagChanged {
+        previous: prev_mask,
+        current: new_mask,
+    });
+    let top = crate::wm::find_top_visible(&state.focus_stack, &state.windows, new_mask);
+    update_focus(state, observer, top);
+    recompute_current_layout(state);
+}
+
 fn handle_dpad_nav(
     state: &mut ShellState,
     observer: &Arc<ObserverHub>,
     d_row: i32,
     d_col: i32,
 ) {
-    if state.gamepad.l1_held {
-        // L1 + D-Pad cycles window focus next / prev
+    if state.osk.visible {
+        state.osk.navigate(d_row, d_col);
+    } else if d_row != 0 {
+        // D-Pad Up / Down moves up / down on the current workspace window stack
         let visible: Vec<u32> = state
             .windows
             .iter()
@@ -315,17 +415,13 @@ fn handle_dpad_nav(
             .position(|&id| id == state.focused_id)
             .unwrap_or(0);
 
-        if d_col > 0 || d_row > 0 {
-            // Next
+        if d_row > 0 {
             let next_id = visible[(curr_idx + 1) % visible.len()];
             update_focus(state, observer, Some(next_id));
         } else {
-            // Prev
             let prev_id = visible[(curr_idx + visible.len() - 1) % visible.len()];
             update_focus(state, observer, Some(prev_id));
         }
-    } else if state.osk.visible {
-        state.osk.navigate(d_row, d_col);
     }
 }
 
@@ -367,13 +463,44 @@ mod tests {
         });
         state.focused_id = 1;
 
-        // In WmMode, BTN_WEST toggles floating
-        process_gamepad_event(&mut state, &obs, "BTN_WEST", 1.0).unwrap();
-        assert!(state.windows[0].floating);
+        // Map second window on tag 1
+        state.windows.push(WindowEntry {
+            id: 2,
+            title: "TestWin2".to_string(),
+            app_id: "test2".to_string(),
+            tag: 1,
+            geometry: [0, 24, 1920, 1056],
+            floating: false,
+            fullscreen: false,
+            focused: false,
+            visible: true,
+            floating_geometry: None,
+            output_name: String::new(),
+            scratchpad: false,
+            ..WindowEntry::default()
+        });
 
-        // BTN_NORTH toggles fullscreen
-        process_gamepad_event(&mut state, &obs, "BTN_NORTH", 1.0).unwrap();
-        assert!(state.windows[0].fullscreen);
+        // D-Pad Down moves down on stack
+        process_gamepad_event(&mut state, &obs, "BTN_DPAD_DOWN", 1.0).unwrap();
+        assert_eq!(state.focused_id, 2);
+
+        // L1 / R1 cycle workspaces
+        process_gamepad_event(&mut state, &obs, "BTN_TR", 1.0).unwrap();
+        assert_eq!(state.active_tags, 2);
+        process_gamepad_event(&mut state, &obs, "BTN_TL", 1.0).unwrap();
+        assert_eq!(state.active_tags, 1);
+
+        // R2 shows radial menu and hides when lifted
+        process_gamepad_event(&mut state, &obs, "ABS_RZ", 1.0).unwrap();
+        assert!(state.radial_menu.visible);
+        process_gamepad_event(&mut state, &obs, "ABS_RZ", 0.0).unwrap();
+        assert!(!state.radial_menu.visible);
+
+        // L2 shows OSK and hides when lifted
+        process_gamepad_event(&mut state, &obs, "ABS_Z", 1.0).unwrap();
+        assert!(state.osk.visible);
+        process_gamepad_event(&mut state, &obs, "ABS_Z", 0.0).unwrap();
+        assert!(!state.osk.visible);
 
         // Toggle BTN_MODE -> AppMode
         process_gamepad_event(&mut state, &obs, "BTN_MODE", 1.0).unwrap();

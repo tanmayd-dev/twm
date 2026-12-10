@@ -70,6 +70,7 @@ impl RadialMenuState {
     pub fn update_from_stick(&mut self, stick_x: f64, stick_y: f64) {
         let mag = (stick_x * stick_x + stick_y * stick_y).sqrt();
         if mag < 0.4 {
+            self.selected_slice = None;
             return;
         }
 

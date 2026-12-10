@@ -244,6 +244,12 @@ pub struct WaylandState {
     window_slots_scratch: Vec<(WindowSlot, [i32; 4])>,
     finger_scroll_filter: [FingerAxisFilter; 2],
     swipe_gesture: Option<SwipeGestureState>,
+    loop_handle: smithay::reexports::calloop::LoopHandle<'static, WaylandState>,
+    gamepad_paths: HashSet<std::path::PathBuf>,
+    last_gamepad_tick: Instant,
+    last_osk_nav_tick: Instant,
+    last_gamepad_scan: Instant,
+    last_input_dir_mtime: Option<std::time::SystemTime>,
     pub(crate) key_dispatch:
         fn(&mut ShellState, &Arc<ObserverHub>, &str, crate::input::KeyModifiers) -> bool,
     pub(crate) ui_click_dispatch: fn(&mut WaylandState, f64, f64) -> bool,
@@ -424,6 +430,343 @@ impl WaylandState {
         }
     }
 
+    fn sync_gamepad_devices_if_needed(&mut self) {
+        if self.last_gamepad_scan.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_gamepad_scan = Instant::now();
+        let mtime = std::fs::metadata("/dev/input")
+            .and_then(|m| m.modified())
+            .ok();
+        if mtime.is_some() && mtime == self.last_input_dir_mtime {
+            return;
+        }
+        self.sync_gamepad_devices();
+    }
+
+    fn sync_gamepad_devices(&mut self) {
+        self.last_input_dir_mtime = std::fs::metadata("/dev/input")
+            .and_then(|m| m.modified())
+            .ok();
+        let paths = crate::input::list_event_device_paths();
+        for path in paths {
+            if self.gamepad_paths.contains(&path) {
+                continue;
+            }
+            let Some(gamepad) = crate::input::EvdevGamepad::open_if_gamepad(&path) else {
+                continue;
+            };
+            info!(
+                "Opened gamepad device: {} ({})",
+                gamepad.name,
+                gamepad.path.display()
+            );
+            let dev_path = gamepad.path.clone();
+            let handle = self.loop_handle.clone();
+            let res = handle.insert_source(
+                Generic::new(gamepad, Interest::READ, CalloopMode::Level),
+                move |_, gp_wrapper, state: &mut WaylandState| {
+                    let gp = unsafe { gp_wrapper.get_mut() };
+                    match gp.read_events() {
+                        Ok(events) => {
+                            for (name, value) in events {
+                                state.handle_gamepad_input(name, value);
+                            }
+                            Ok(PostAction::Continue)
+                        }
+                        Err(err) => {
+                            info!(
+                                "Gamepad disconnected: {} ({err})",
+                                gp.path.display()
+                            );
+                            state.gamepad_paths.remove(&gp.path);
+                            if let Ok(mut shell) = state.shell_state.lock() {
+                                shell.gamepad.connected_controllers =
+                                    state.gamepad_paths.len();
+                                crate::input::gamepad::sync_gamepad_bar_widget(&mut shell);
+                            }
+                            state.needs_render = true;
+                            Ok(PostAction::Remove)
+                        }
+                    }
+                },
+            );
+            match res {
+                Ok(_) => {
+                    self.gamepad_paths.insert(dev_path);
+                    if let Ok(mut shell) = self.shell_state.lock() {
+                        shell.gamepad.connected_controllers = self.gamepad_paths.len();
+                        crate::input::gamepad::sync_gamepad_bar_widget(&mut shell);
+                    }
+                    self.needs_render = true;
+                }
+                Err(err) => {
+                    error!("Failed to register gamepad event source: {err}");
+                }
+            }
+        }
+    }
+
+    fn handle_gamepad_input(&mut self, name: &str, value: f64) {
+        self.idle_notifier_state.notify_activity(&self.seat);
+        let time_msec = self.started_at.elapsed().as_millis() as u32;
+
+        let (entered_wm, in_wm, forward_button, forward_enter, osk_evdev_tap, move_pointer) =
+            if let Ok(mut shell) = self.shell_state.lock() {
+                let prev_mode = shell.gamepad_mode.clone();
+                let prev_radial = shell.radial_menu.visible;
+                let prev_osk = shell.osk.visible;
+                let prev_spotlight = shell.spotlight.visible;
+                let osk_key_before = if prev_osk && !prev_spotlight {
+                    shell.osk.current_key().map(str::to_string)
+                } else {
+                    None
+                };
+
+                if let Err(err) =
+                    crate::input::process_gamepad_event(&mut shell, &self.observer, name, value)
+                {
+                    log::warn!("Gamepad event error ({name}): {err}");
+                    return;
+                }
+
+                let entered_wm = prev_mode != "wm" && shell.gamepad_mode == "wm";
+                if entered_wm {
+                    shell.gamepad.cursor = [self.pointer_location.x, self.pointer_location.y];
+                }
+
+                let in_wm = shell.gamepad_mode == "wm";
+                let is_south = matches!(name, "BTN_SOUTH" | "A" | "CROSS" | "BTN_A");
+                let is_east = matches!(name, "BTN_EAST" | "B" | "CIRCLE" | "BTN_B");
+
+                let forward_button = if in_wm && !prev_radial && !prev_osk {
+                    match name {
+                        "BTN_SOUTH" | "A" | "CROSS" | "BTN_A" => Some(0x110u32),
+                        "BTN_NORTH" | "SQUARE" | "BTN_X" | "X" => Some(0x111u32),
+                        "BTN_WEST" | "TRIANGLE" | "BTN_Y" | "Y" => Some(0x112u32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                let forward_enter = in_wm && is_east && !prev_radial && !prev_osk && !prev_spotlight;
+                let osk_evdev_tap = if in_wm && prev_osk && is_south && value > 0.5 {
+                    osk_key_before
+                        .as_deref()
+                        .and_then(crate::ui::osk::osk_key_to_evdev)
+                } else {
+                    None
+                };
+
+                let bounds = self.total_output_bounds();
+                let max_x = (bounds.w - 1).max(1) as f64;
+                let max_y = (bounds.h - 1).max(1) as f64;
+
+                if in_wm && shell.radial_menu.visible {
+                    let pad = (shell.radial_menu.radius as i32).max(60) + 16;
+                    shell.radial_menu.center[0] =
+                        shell.radial_menu.center[0].clamp(pad, (bounds.w - pad).max(pad));
+                    shell.radial_menu.center[1] =
+                        shell.radial_menu.center[1].clamp(pad, (bounds.h - pad).max(pad));
+                }
+
+                let move_pointer = false;
+                if move_pointer {
+                    shell.gamepad.cursor[0] = shell.gamepad.cursor[0].clamp(0.0, max_x);
+                    shell.gamepad.cursor[1] = shell.gamepad.cursor[1].clamp(0.0, max_y);
+                }
+
+                (
+                    entered_wm,
+                    in_wm,
+                    forward_button,
+                    forward_enter,
+                    osk_evdev_tap,
+                    move_pointer,
+                )
+            } else {
+                return;
+            };
+
+        if entered_wm {
+            self.needs_render = true;
+            return;
+        }
+
+        if !in_wm {
+            return;
+        }
+
+        if move_pointer {
+            if let Ok(shell) = self.shell_state.lock() {
+                self.pointer_location = (shell.gamepad.cursor[0], shell.gamepad.cursor[1]).into();
+            }
+            self.route_pointer(time_msec);
+        }
+
+        if let Some(btn_code) = forward_button {
+            let btn_state = if value > 0.5 {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            };
+            self.handle_pointer_button(btn_code, btn_state, time_msec);
+        }
+
+        if forward_enter {
+            let key_state = if value > 0.5 {
+                smithay::backend::input::KeyState::Pressed
+            } else {
+                smithay::backend::input::KeyState::Released
+            };
+            self.send_synthetic_key(28, key_state, time_msec);
+        }
+
+        if let Some(evdev_code) = osk_evdev_tap {
+            self.send_synthetic_key_tap(evdev_code, time_msec);
+        }
+
+        self.needs_render = true;
+    }
+
+    fn send_synthetic_key(
+        &mut self,
+        evdev_code: u32,
+        key_state: smithay::backend::input::KeyState,
+        time_msec: u32,
+    ) {
+        self.sync_seat_focus();
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let keycode = smithay::backend::input::Keycode::new(evdev_code + 8);
+        keyboard.input::<(), _>(
+            self,
+            keycode,
+            key_state,
+            SERIAL_COUNTER.next_serial(),
+            time_msec,
+            |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+        );
+    }
+
+    fn send_synthetic_key_tap(&mut self, evdev_code: u32, time_msec: u32) {
+        self.send_synthetic_key(
+            evdev_code,
+            smithay::backend::input::KeyState::Pressed,
+            time_msec,
+        );
+        self.send_synthetic_key(
+            evdev_code,
+            smithay::backend::input::KeyState::Released,
+            time_msec.saturating_add(1),
+        );
+    }
+
+    fn has_active_gamepad_stick(&self) -> bool {
+        self.shell_state
+            .lock()
+            .map(|s| {
+                s.gamepad_mode == "wm"
+                    && (crate::input::gamepad::is_stick_active(&s.gamepad)
+                        || (s.osk.visible && s.gamepad.right_stick[0].abs() > 0.15))
+            })
+            .unwrap_or(false)
+    }
+
+    fn tick_gamepad_sticks(&mut self) {
+        if self.last_gamepad_tick.elapsed() < Duration::from_millis(16) {
+            return;
+        }
+        self.last_gamepad_tick = Instant::now();
+
+        let can_nav_osk = self.last_osk_nav_tick.elapsed() >= Duration::from_millis(180);
+        let mut osk_navigated = false;
+
+        let (cursor_delta, scroll_delta, new_cursor, radial_or_osk_dirty) =
+            if let Ok(mut shell) = self.shell_state.lock() {
+                if shell.gamepad_mode != "wm" {
+                    return;
+                }
+                let radial_open = shell.radial_menu.visible;
+                let osk_open = shell.osk.visible;
+
+                let delta = if radial_open {
+                    [0.0, 0.0]
+                } else {
+                    crate::input::gamepad::stick_cursor_delta(shell.gamepad.left_stick)
+                };
+                let scroll = if osk_open {
+                    0.0
+                } else {
+                    crate::input::gamepad::stick_scroll_delta(shell.gamepad.right_stick[1])
+                };
+
+                if osk_open && can_nav_osk {
+                    let rx = shell.gamepad.right_stick[0];
+                    let ry = shell.gamepad.right_stick[1];
+                    let d_col = if rx > 0.45 { 1 } else if rx < -0.45 { -1 } else { 0 };
+                    let d_row = if ry > 0.45 { 1 } else if ry < -0.45 { -1 } else { 0 };
+                    if d_row != 0 || d_col != 0 {
+                        shell.osk.navigate(d_row, d_col);
+                        osk_navigated = true;
+                    }
+                }
+
+                if delta[0] == 0.0 && delta[1] == 0.0 && scroll == 0.0 && !osk_navigated {
+                    return;
+                }
+
+                let bounds = self.total_output_bounds();
+                let max_x = (bounds.w - 1).max(1) as f64;
+                let max_y = (bounds.h - 1).max(1) as f64;
+                if delta[0] != 0.0 || delta[1] != 0.0 {
+                    shell.gamepad.cursor[0] = (self.pointer_location.x + delta[0]).clamp(0.0, max_x);
+                    shell.gamepad.cursor[1] = (self.pointer_location.y + delta[1]).clamp(0.0, max_y);
+                }
+                if scroll != 0.0 {
+                    shell.gamepad.scroll += scroll;
+                }
+                (delta, scroll, shell.gamepad.cursor, osk_navigated)
+            } else {
+                return;
+            };
+
+        if osk_navigated {
+            self.last_osk_nav_tick = Instant::now();
+        }
+        if radial_or_osk_dirty {
+            self.needs_render = true;
+        }
+
+        let time_msec = self.started_at.elapsed().as_millis() as u32;
+        if cursor_delta[0] != 0.0 || cursor_delta[1] != 0.0 {
+            self.pointer_location = (new_cursor[0], new_cursor[1]).into();
+            self.route_pointer(time_msec);
+            self.needs_render = true;
+        }
+
+        if scroll_delta != 0.0 {
+            self.route_pointer_focus_only();
+            if let Some(pointer) = self.seat.get_pointer() {
+                let v120 = (scroll_delta * 12.0).round() as i32;
+                let v120 = if v120 == 0 {
+                    scroll_delta.signum() as i32 * 12
+                } else {
+                    v120
+                };
+                let frame = smithay::input::pointer::AxisFrame::new(time_msec)
+                    .source(smithay::backend::input::AxisSource::Wheel)
+                    .value(smithay::backend::input::Axis::Vertical, scroll_delta)
+                    .v120(smithay::backend::input::Axis::Vertical, v120);
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            self.needs_render = true;
+        }
+    }
+
     fn handle_pointer_button(&mut self, button_code: u32, button_state: ButtonState, time: u32) {
         if button_state == ButtonState::Pressed {
             // Tap-to-click may generate a button event without a new motion event.
@@ -569,18 +912,23 @@ impl WaylandState {
             return;
         }
 
-        if focused_id == self.last_seat_focused_id && overlay_visible == self.last_spotlight_visible
-        {
-            return;
-        }
-        self.last_seat_focused_id = focused_id;
-        self.last_spotlight_visible = overlay_visible;
-
         let target_surface = if overlay_visible || focused_id == 0 {
             None
         } else {
             self.window_wl_surface(focused_id)
         };
+        let focus_matches = self
+            .seat
+            .get_keyboard()
+            .is_some_and(|kbd| kbd.current_focus().as_ref() == target_surface.as_ref());
+        if focused_id == self.last_seat_focused_id
+            && overlay_visible == self.last_spotlight_visible
+            && focus_matches
+        {
+            return;
+        }
+        self.last_seat_focused_id = focused_id;
+        self.last_spotlight_visible = overlay_visible;
         self.needs_render = true;
         if let Some(keyboard) = self.seat.get_keyboard() {
             if !keyboard.is_grabbed() && keyboard.current_focus().as_ref() != target_surface.as_ref()
@@ -1693,10 +2041,17 @@ impl WaylandServer {
             window_slots_scratch: Vec::with_capacity(16),
             finger_scroll_filter: [FingerAxisFilter::default(); 2],
             swipe_gesture: None,
+            loop_handle: event_loop.handle(),
+            gamepad_paths: HashSet::new(),
+            last_gamepad_tick: Instant::now(),
+            last_osk_nav_tick: Instant::now(),
+            last_gamepad_scan: Instant::now(),
+            last_input_dir_mtime: None,
             key_dispatch: crate::input::process_key_event,
             ui_click_dispatch: WaylandState::handle_ui_click,
             ui_hover_dispatch: WaylandState::update_ui_hover,
         };
+        wayland_state.sync_gamepad_devices();
 
         if let Some(winit_ev) = nested_event_loop.take() {
             event_loop
@@ -1876,6 +2231,7 @@ impl WaylandServer {
                                 }
                                 state.sync_shell_outputs();
                             }
+                            state.sync_gamepad_devices();
                         }
                     })
                     .map_err(|error| anyhow!("failed to register udev event source: {error}"))?;
@@ -1965,7 +2321,7 @@ impl WaylandServer {
             wayland_state.sync_shell_outputs();
         }
 
-        if backend_mode != 1 && !crate::config::AUTOSTART_COMMANDS.is_empty() {
+        if backend_mode != 1 {
             let child_wayland = std::env::var("XDG_RUNTIME_DIR")
                 .ok()
                 .and_then(|dir| {
@@ -1975,6 +2331,19 @@ impl WaylandServer {
                         .map(|p| p.to_string_lossy().to_string())
                 })
                 .unwrap_or_else(|| socket_path.to_string_lossy().to_string());
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP >/dev/null 2>&1; systemctl --user restart xdg-desktop-portal xdg-desktop-portal-wlr >/dev/null 2>&1 || true")
+                .env("WAYLAND_DISPLAY", &child_wayland)
+                .env(
+                    "XDG_CURRENT_DESKTOP",
+                    std::env::var("XDG_CURRENT_DESKTOP")
+                        .unwrap_or_else(|_| "twm:wlroots".to_string()),
+                )
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
             for cmd in crate::config::AUTOSTART_COMMANDS {
                 let _ = std::process::Command::new("sh")
                     .arg("-c")
@@ -2248,6 +2617,7 @@ impl WaylandServer {
             };
 
             let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
+            self.state.sync_gamepad_devices_if_needed();
             self.state.process_key_repeat();
             self.accept_new_clients();
             self.process_pending_wm_actions();
@@ -2309,11 +2679,16 @@ impl WaylandServer {
                 || animating
                 || has_screenshot
                 || !self.state.pending_screencopies.is_empty();
-            let timeout = if want_frame && !frame_pending {
+            let timeout = if (want_frame && !frame_pending)
+                || has_screenshot
+                || !self.state.pending_screencopies.is_empty()
+            {
                 Duration::ZERO
             } else if animating {
                 Duration::from_millis(4)
-            } else if self.state.active_key_repeat.is_some() {
+            } else if self.state.active_key_repeat.is_some()
+                || self.state.has_active_gamepad_stick()
+            {
                 Duration::from_millis(16)
             } else {
                 Duration::from_millis(250)
@@ -2321,7 +2696,9 @@ impl WaylandServer {
             // Wait for kernel/libinput/DRM/client socket events, then flush input to clients
             // immediately before starting any GPU render or KMS fence wait.
             let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
+            self.state.sync_gamepad_devices_if_needed();
             self.state.process_key_repeat();
+            self.state.tick_gamepad_sticks();
 
             self.accept_new_clients();
             self.process_pending_wm_actions();
@@ -2361,6 +2738,7 @@ impl WaylandServer {
                     if still_animating {
                         self.state.needs_render = true;
                     }
+                    let _ = self.display.flush_clients();
                 }
             }
             let _ = self.display.flush_clients();

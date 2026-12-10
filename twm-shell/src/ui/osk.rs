@@ -89,6 +89,52 @@ impl OskState {
     }
 }
 
+/// Map an OSK key label to a Linux evdev keycode for forwarding to Wayland/X11 clients.
+pub fn osk_key_to_evdev(key: &str) -> Option<u32> {
+    match key {
+        "1" => Some(2),
+        "2" => Some(3),
+        "3" => Some(4),
+        "4" => Some(5),
+        "5" => Some(6),
+        "6" => Some(7),
+        "7" => Some(8),
+        "8" => Some(9),
+        "9" => Some(10),
+        "0" => Some(11),
+        "Backspace" => Some(14),
+        "q" => Some(16),
+        "w" => Some(17),
+        "e" => Some(18),
+        "r" => Some(19),
+        "t" => Some(20),
+        "y" => Some(21),
+        "u" => Some(22),
+        "i" => Some(23),
+        "o" => Some(24),
+        "p" => Some(25),
+        "Enter" => Some(28),
+        "a" => Some(30),
+        "s" => Some(31),
+        "d" => Some(32),
+        "f" => Some(33),
+        "g" => Some(34),
+        "h" => Some(35),
+        "j" => Some(36),
+        "k" => Some(37),
+        "l" => Some(38),
+        "z" => Some(44),
+        "x" => Some(45),
+        "c" => Some(46),
+        "v" => Some(47),
+        "b" => Some(48),
+        "n" => Some(49),
+        "m" => Some(50),
+        "Space" => Some(57),
+        _ => None,
+    }
+}
+
 /// Press the currently selected OSK key on `ShellState`.
 pub fn press_osk_key(state: &mut ShellState) -> Option<String> {
     let key = state.osk.current_key()?.to_string();
