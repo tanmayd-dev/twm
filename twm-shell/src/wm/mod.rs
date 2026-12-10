@@ -244,6 +244,11 @@ pub fn recompute_current_layout(state: &mut ShellState) {
             .or(state.work_area);
         let (area, eff_bar) = layout_area_for(rect, work_area, bar_h);
         recompute_layout(state, area, eff_bar);
+        for w in state.windows.iter_mut() {
+            if w.visible && w.fullscreen {
+                w.geometry = rect;
+            }
+        }
         return;
     }
 
@@ -300,6 +305,11 @@ pub fn recompute_current_layout(state: &mut ShellState) {
             crate::config::GAPS_INNER,
             crate::config::GAPS_OUTER,
         );
+        for &i in &indices {
+            if state.windows[i].fullscreen {
+                state.windows[i].geometry = out.rect;
+            }
+        }
     }
 
     if !any_visible {
@@ -521,5 +531,18 @@ mod tests {
         recompute_current_layout(&mut s);
         assert_eq!(s.windows[0].geometry, [0, 24, 1920, 1056]);
         assert_eq!(s.windows[1].geometry, [1920, 0, 1280, 1024]);
+    }
+
+    #[test]
+    fn fullscreen_uses_full_output_rect_despite_work_area() {
+        let mut s = make_test_state();
+        s.outputs = vec![crate::OutputLayoutInfo {
+            name: "eDP-1".into(),
+            rect: [0, 0, 1920, 1080],
+            work_area: Some([0, 24, 1920, 1056]),
+        }];
+        s.windows[0].fullscreen = true;
+        recompute_current_layout(&mut s);
+        assert_eq!(s.windows[0].geometry, [0, 0, 1920, 1080]);
     }
 }

@@ -126,9 +126,8 @@ pub(super) fn process_keyboard_key(
                 modifiers.shift,
                 modifiers.alt,
             );
-            let key_dispatch = state.key_dispatch;
             let consumed = state.shell_state.lock().ok().is_some_and(|mut shell| {
-                key_dispatch(&mut shell, &state.observer, &name, modifiers)
+                crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
             });
             debug!(
                 "Keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
@@ -202,9 +201,8 @@ impl WaylandState {
             self.active_key_repeat = Some(repeat);
             return;
         }
-        let key_dispatch = self.key_dispatch;
         let consumed = self.shell_state.lock().ok().is_some_and(|mut shell| {
-            key_dispatch(&mut shell, &self.observer, &repeat.name, repeat.modifiers)
+            crate::input::process_key_event(&mut shell, &self.observer, &repeat.name, repeat.modifiers)
         });
         if consumed {
             self.needs_render = true;
@@ -412,16 +410,61 @@ pub(super) struct SwipeGestureState {
     pub(super) triggered: bool,
 }
 
-/// Returns `Some(1)` (next workspace) or `Some(-1)` (previous workspace) when a
-/// horizontal 3-finger swipe crosses the threshold, respecting natural scroll direction.
-fn swipe_workspace_step(dx: f64, dy: f64, natural_scroll: bool) -> Option<isize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwipeAction {
+    Workspace(isize),
+    DockShow,
+    DockHide,
+}
+
+/// Evaluate a 3-finger touchpad swipe into a workspace step or dock show/hide action.
+fn evaluate_swipe_action(dx: f64, dy: f64, natural_scroll: bool) -> Option<SwipeAction> {
     let abs_x = dx.abs();
     let abs_y = dy.abs();
-    if abs_x < crate::config::SWIPE_WORKSPACE_THRESHOLD || abs_x <= abs_y * 1.2 {
-        return None;
+    if abs_x >= crate::config::SWIPE_WORKSPACE_THRESHOLD && abs_x > abs_y * 1.2 {
+        let next_workspace = if natural_scroll { dx < 0.0 } else { dx > 0.0 };
+        return Some(SwipeAction::Workspace(if next_workspace { 1 } else { -1 }));
     }
-    let next_workspace = if natural_scroll { dx < 0.0 } else { dx > 0.0 };
-    Some(if next_workspace { 1 } else { -1 })
+    if abs_y >= crate::config::SWIPE_WORKSPACE_THRESHOLD && abs_y > abs_x * 1.2 {
+        return Some(if dy < 0.0 {
+            SwipeAction::DockShow
+        } else {
+            SwipeAction::DockHide
+        });
+    }
+    None
+}
+
+/// Returns `Some(1)` (next workspace) or `Some(-1)` (previous workspace) when a
+/// horizontal 3-finger swipe crosses the threshold, respecting natural scroll direction.
+#[cfg(test)]
+fn swipe_workspace_step(dx: f64, dy: f64, natural_scroll: bool) -> Option<isize> {
+    match evaluate_swipe_action(dx, dy, natural_scroll) {
+        Some(SwipeAction::Workspace(step)) => Some(step),
+        _ => None,
+    }
+}
+
+fn set_dock_swipe_visibility(state: &mut WaylandState, show: bool) {
+    if state.session_locked {
+        return;
+    }
+    if let Ok(mut shell) = state.shell_state.lock() {
+        if show {
+            shell.dock.show();
+        } else {
+            shell.dock.reset_auto();
+        }
+    }
+    state.needs_render = true;
+}
+
+fn apply_swipe_action(state: &mut WaylandState, action: SwipeAction) {
+    match action {
+        SwipeAction::Workspace(step) => switch_workspace_step(state, step),
+        SwipeAction::DockShow => set_dock_swipe_visibility(state, true),
+        SwipeAction::DockHide => set_dock_swipe_visibility(state, false),
+    }
 }
 
 /// Switch the active workspace tag by `step` (+1 next, -1 prev), wrapping around `1..=NUM_TAGS`.
@@ -491,11 +534,11 @@ pub(super) fn handle_gesture_swipe_update<B: InputBackend>(
         swipe.dx += event.delta_x();
         swipe.dy += event.delta_y();
         if !swipe.triggered {
-            if let Some(step) =
-                swipe_workspace_step(swipe.dx, swipe.dy, crate::config::NATURAL_SCROLL)
+            if let Some(action) =
+                evaluate_swipe_action(swipe.dx, swipe.dy, crate::config::NATURAL_SCROLL)
             {
                 swipe.triggered = true;
-                switch_workspace_step(state, step);
+                apply_swipe_action(state, action);
             }
         }
         return;
@@ -517,10 +560,10 @@ pub(super) fn handle_gesture_swipe_end<B: InputBackend>(
 ) {
     if let Some(swipe) = state.swipe_gesture.take() {
         if !event.cancelled() && !swipe.triggered {
-            if let Some(step) =
-                swipe_workspace_step(swipe.dx, swipe.dy, crate::config::NATURAL_SCROLL)
+            if let Some(action) =
+                evaluate_swipe_action(swipe.dx, swipe.dy, crate::config::NATURAL_SCROLL)
             {
-                switch_workspace_step(state, step);
+                apply_swipe_action(state, action);
             }
         }
         return;
@@ -651,6 +694,20 @@ mod tests {
         assert!(super::is_repeatable_compositor_key("xf86monbrightnessdown", false));
         assert!(super::is_repeatable_compositor_key("xf86monbrightnessup", false));
         assert!(!super::is_repeatable_compositor_key("xf86audiomute", false));
+    }
+
+    #[test]
+    fn swipe_vertical_controls_dock() {
+        assert_eq!(
+            super::evaluate_swipe_action(0.0, -60.0, true),
+            Some(super::SwipeAction::DockShow)
+        );
+        assert_eq!(
+            super::evaluate_swipe_action(0.0, 60.0, true),
+            Some(super::SwipeAction::DockHide)
+        );
+        assert_eq!(super::evaluate_swipe_action(0.0, -20.0, true), None);
+        assert_eq!(super::evaluate_swipe_action(50.0, -55.0, true), None);
     }
 }
 
