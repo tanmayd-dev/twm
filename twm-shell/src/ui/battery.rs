@@ -92,13 +92,13 @@ mod tests {
         let mut b = BatteryState::new();
         assert!(!b.is_alert_active());
 
-        // Drops to 10% discharging -> alert turns on
-        let changed = b.update(10, BatteryChargeState::Discharging);
+        // Drops to 14% discharging -> alert turns on (< 15%)
+        let changed = b.update(14, BatteryChargeState::Discharging);
         assert!(changed);
         assert!(b.is_alert_active());
 
-        // Still 10%, but plugged in (charging) -> alert immediately dismisses
-        let changed = b.update(10, BatteryChargeState::Charging);
+        // Still 14%, but plugged in (charging) -> alert immediately dismisses
+        let changed = b.update(14, BatteryChargeState::Charging);
         assert!(changed);
         assert!(!b.is_alert_active());
 

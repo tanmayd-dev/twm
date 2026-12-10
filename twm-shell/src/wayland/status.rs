@@ -94,6 +94,25 @@ pub(super) fn audio_runtime_dir() -> Option<String> {
     (p.join("pipewire-0").exists() || p.join("pulse/native").exists()).then_some(candidate)
 }
 
+fn read_sysfs_battery() -> Option<(u32, crate::ui::battery::BatteryChargeState, String)> {
+    let (cap_path, st_path) = cached_battery_paths()?;
+    let capacity = std::fs::read_to_string(cap_path).ok()?;
+    let status = std::fs::read_to_string(st_path).ok()?;
+    let percent: u32 = capacity.trim().parse().ok()?;
+    let status_trimmed = status.trim();
+    let charge_state = if status_trimmed.eq_ignore_ascii_case("Discharging") {
+        crate::ui::battery::BatteryChargeState::Discharging
+    } else {
+        crate::ui::battery::BatteryChargeState::Charging
+    };
+    let icon = if status_trimmed.eq_ignore_ascii_case("Charging") {
+        '\u{26a1}'
+    } else {
+        '\u{25ae}'
+    };
+    Some((percent, charge_state, format!("{icon} {percent}%")))
+}
+
 pub(super) fn refresh_status_widgets(
     shell_state: &Arc<Mutex<ShellState>>,
     force_volume: bool,
@@ -129,17 +148,10 @@ pub(super) fn refresh_status_widgets(
         None
     };
     let brightness = read_sysfs_backlight().unwrap_or_else(|| "\u{2600} --".to_string());
-    let battery = cached_battery_paths()
-        .and_then(|(cap_path, st_path)| {
-            let capacity = std::fs::read_to_string(cap_path).ok()?;
-            let status = std::fs::read_to_string(st_path).ok()?;
-            let icon = if status.trim() == "Charging" {
-                '\u{26a1}'
-            } else {
-                '\u{25ae}'
-            };
-            Some(format!("{} {}%", icon, capacity.trim()))
-        })
+    let bat_reading = read_sysfs_battery();
+    let battery = bat_reading
+        .as_ref()
+        .map(|(_, _, text)| text.clone())
         .unwrap_or_else(|| "\u{25ae} --".to_string());
     let clock = format_local_clock();
 
@@ -162,6 +174,11 @@ pub(super) fn refresh_status_widgets(
 
     if let Ok(mut shell) = shell_state.lock() {
         let mut any_changed = false;
+        if let Some((percent, charge_state, _)) = bat_reading {
+            if shell.battery.update(percent, charge_state) {
+                any_changed = true;
+            }
+        }
         let items = [
             if vol_changed {
                 volume.map(|v| ("twm-volume", v, Some("pavucontrol")))
