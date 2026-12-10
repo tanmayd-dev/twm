@@ -60,7 +60,6 @@ pub(super) fn rasterize_bar(
     fill_rect(buf, size, [0, 0, w, 1], [0x31, 0x32, 0x2b, 0xff]);
     fill_rect(buf, size, [0, h - 1, w, 1], [0x3c, 0x3b, 0x32, 0xff]);
 
-    let tag_y = ((h - 18) / 2).max(1);
     let text_y = ((h - 7) / 2).max(1);
 
     for (index, tag) in state
@@ -226,12 +225,12 @@ pub(super) fn rasterize_bar(
     if close_prs > 0.01 {
         close_bg = lerp_rgba(close_bg, [0xf9, 0x26, 0x72, 0xff], close_prs * 0.45);
     }
-    let close_rect = [w - 25, tag_y, 20, 18];
-    fill_rounded_rect(buf, size, close_rect, 4.5, close_bg);
+    let close_rect = crate::ui::bar::BarState::close_button_rect_for(w, h);
+    fill_rect(buf, size, close_rect, close_bg);
     fill_rounded_rect(
         buf,
         size,
-        [w - 21, tag_y + 15, 12, 2],
+        [close_rect[0] + 6, h - 3, close_rect[2] - 12, 2],
         1.0,
         [0xf9, 0x26, 0x72, (170.0 + close_hov * 85.0) as u8],
     );
@@ -239,7 +238,7 @@ pub(super) fn rasterize_bar(
         buf,
         size,
         "X",
-        w - 18,
+        close_rect[0] + (close_rect[2] - 5) / 2,
         text_y,
         1,
         lerp_rgba([0xf9, 0x26, 0x72, 0xff], [0xff, 0xc8, 0xd8, 0xff], close_hov * 0.5),

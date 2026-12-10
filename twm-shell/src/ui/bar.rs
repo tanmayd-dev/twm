@@ -41,7 +41,7 @@ pub struct BarState {
 }
 
 fn default_close_rect() -> [i32; 4] {
-    [240, 2, 20, 20]
+    [240, 0, 25, crate::config::BAR_HEIGHT as i32]
 }
 
 impl Default for BarState {
@@ -51,12 +51,17 @@ impl Default for BarState {
 }
 
 impl BarState {
+    pub fn close_button_rect_for(width: i32, bar_height: i32) -> [i32; 4] {
+        [width - 25, 0, 25, bar_height]
+    }
+
     pub fn new(width: i32) -> Self {
+        let bar_height = crate::config::BAR_HEIGHT as i32;
         BarState {
             visible: true,
-            geometry: [0, 0, width, crate::config::BAR_HEIGHT as i32],
+            geometry: [0, 0, width, bar_height],
             widgets: Vec::new(),
-            close_button_rect: [width - 25, 2, 22, 20],
+            close_button_rect: Self::close_button_rect_for(width, bar_height),
         }
     }
 
@@ -158,4 +163,20 @@ pub fn widget_rects(width: i32, bar_height: i32, widgets: &[BarWidget]) -> Vec<(
         x += box_w + 4;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_button_is_flush_with_top_right_screen_corner() {
+        let bar = BarState::new(1920);
+        assert_eq!(bar.close_button_rect, [1920 - 25, 0, 25, 24]);
+        assert!(bar.is_close_button_hit(1919.0, 0.0));
+        assert!(bar.is_close_button_hit(1919.9, 0.0));
+        assert!(bar.is_close_button_hit(1895.0, 23.0));
+        assert!(!bar.is_close_button_hit(1894.0, 0.0));
+        assert!(!bar.is_close_button_hit(1919.0, 24.0));
+    }
 }

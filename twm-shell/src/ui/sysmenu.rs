@@ -138,7 +138,7 @@ impl SysMenuState {
     pub fn new(output_w: i32, output_h: i32) -> Self {
         let items = vec![
             SysMenuItem::builtin("lock", "Lock Session", "swaylock / loginctl"),
-            SysMenuItem::builtin("reload", "Hot Reload twm", "Reload shell & config"),
+            SysMenuItem::builtin("spotlight", "App Launcher", "Search apps, windows & calc"),
             SysMenuItem::builtin("screenshot-region", "Screenshot (Region)", "Area capture + copy"),
             SysMenuItem::builtin("screenshot-screen", "Screenshot (Screen)", "Full screen + copy"),
             SysMenuItem::builtin("toggle-bar", "Toggle Status Bar", "Show / hide top bar"),
@@ -482,7 +482,7 @@ mod tests {
         assert!(menu.visible);
         assert_eq!(menu.selected_id(), Some("lock"));
         menu.select_next();
-        assert_eq!(menu.selected_id(), Some("reload"));
+        assert_eq!(menu.selected_id(), Some("spotlight"));
         menu.select_prev();
         assert_eq!(menu.selected_id(), Some("lock"));
         menu.select_prev();
@@ -536,13 +536,13 @@ mod tests {
         let initial_len = menu.items.len();
         assert!(initial_len >= 10);
 
-        // Fuzzy query "rld" matches "Hot Reload twm" (id: reload)
-        for ch in ['r', 'l', 'd'] {
+        // Fuzzy query "app" matches "App Launcher" (id: spotlight)
+        for ch in ['a', 'p', 'p'] {
             menu.input_char(ch, 1920, 1080);
         }
-        assert_eq!(menu.query, "rld");
+        assert_eq!(menu.query, "app");
         assert!(!menu.items.is_empty());
-        assert_eq!(menu.items[0].id, "reload");
+        assert_eq!(menu.items[0].id, "spotlight");
 
         // Backspace clears query and restores all items
         assert!(menu.backspace_query(1920, 1080));
