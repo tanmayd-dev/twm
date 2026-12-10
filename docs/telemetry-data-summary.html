@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>twm — Telemetry Data Summary</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #171a23;
+      --surface-2: #1e222e;
+      --border: #2a3040;
+      --text: #e6e9ef;
+      --muted: #9aa3b2;
+      --accent: #7aa2f7;
+      --green: #9ece6a;
+      --yellow: #e0af68;
+      --red: #f7768e;
+      --purple: #bb9af7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2.5rem 1.5rem 4rem;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container {
+      max-width: 1040px;
+      margin: 0 auto;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.25rem;
+      margin-bottom: 2rem;
+    }
+    h1 {
+      margin: 0 0 0.4rem;
+      font-size: 1.85rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 1rem;
+      margin-bottom: 2rem;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.15rem;
+    }
+    .stat-label {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 0.3rem;
+    }
+    .stat-value {
+      font-size: 1.1rem;
+      font-weight: 600;
+      color: var(--accent);
+    }
+    .stat-note {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 0.25rem;
+    }
+    section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.35rem 1.5rem;
+      margin-bottom: 1.5rem;
+    }
+    h2 {
+      margin: 0 0 0.35rem;
+      font-size: 1.2rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .section-desc {
+      margin: 0 0 1rem;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: var(--surface-2);
+    }
+    tr:last-child td { border-bottom: none; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.84rem;
+      background: var(--surface-2);
+      padding: 0.14rem 0.38rem;
+      border-radius: 5px;
+      color: var(--purple);
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+    }
+    .b-blue { background: rgba(122, 162, 247, 0.15); color: var(--accent); }
+    .b-green { background: rgba(158, 206, 106, 0.15); color: var(--green); }
+    .b-yellow { background: rgba(224, 175, 104, 0.15); color: var(--yellow); }
+    .b-red { background: rgba(247, 118, 142, 0.15); color: var(--red); }
+    pre {
+      margin: 0.75rem 0 0;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1rem;
+      overflow-x: auto;
+      font-size: 0.83rem;
+      color: #c0caf5;
+    }
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.82rem;
+      margin-top: 2rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>twm Local Telemetry — Data Collection Summary</h1>
+      <p class="subtitle">
+        100% local, low-overhead instrumentation for feature usage, layout time, performance bottlenecks, and hidden errors.
+      </p>
+    </header>
+
+    <div class="grid">
+      <div class="stat-card">
+        <div class="stat-label">Storage Location</div>
+        <div class="stat-value">~/.local/share/twm/telemetry/</div>
+        <div class="stat-note">Daily <code>YYYY-MM-DD.ndjson</code> files (respects <code>$XDG_DATA_HOME</code> &amp; <code>$TWM_TELEMETRY_DIR</code>)</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Flush Cadence</div>
+        <div class="stat-value">Every 60s + Handoff / Exit</div>
+        <div class="stat-note">In-memory only on hot paths; skips disk write when idle</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Active Backends</div>
+        <div class="stat-value">DRM (0) &amp; Winit (2)</div>
+        <div class="stat-note">Auto-disabled in Headless / CI / unit tests unless <code>TWM_TELEMETRY=1</code></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Report Command</div>
+        <div class="stat-value">twmctl telemetry report</div>
+        <div class="stat-note">Aggregates last 30 days (<code>--days N</code>, <code>--json</code>, <code>status</code>, <code>flush</code>, <code>clear</code>)</div>
+      </div>
+    </div>
+
+    <section>
+      <h2><span class="badge b-blue">1. Feature Usage</span> Counters &amp; Layout Time</h2>
+      <p class="section-desc">
+        Tracks which features, keybindings, overlays, and layouts you actually use—and flags unused built-in features as candidates to trim.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Metric Keys</th>
+            <th>Source</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Layout Time</strong></td>
+            <td><code>layout_seconds</code> per layout (<code>tile</code>, <code>monocle</code>, <code>float</code>, <code>grid</code>, <code>dwindle</code>)</td>
+            <td><code>twm-shell/src/wm/mod.rs</code>, <code>telemetry.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>Layout Switches</strong></td>
+            <td><code>feature.layout.&lt;name&gt;</code></td>
+            <td><code>twm-shell/src/input/keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>Keybindings</strong></td>
+            <td><code>feature.keybind.&lt;mods&gt;+&lt;key&gt;</code> (e.g. <code>super+return</code>) and <code>feature.keybind.custom</code></td>
+            <td><code>twm-shell/src/input/keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>Spotlight HUD</strong></td>
+            <td><code>feature.overlay.spotlight.open</code>, <code>.query</code>, <code>.calc</code>, <code>.launch_window</code>, <code>.launch_app</code></td>
+            <td><code>twm-shell/src/input/keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>System / Nvim Menu</strong></td>
+            <td><code>feature.overlay.sysmenu.open</code>, <code>.activate</code></td>
+            <td><code>twm-shell/src/input/keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>Window Management</strong></td>
+            <td><code>feature.wm.swallow_triggered</code>, <code>.swallow_restored</code>, <code>.scratchpad_toggle</code>, <code>.bar_toggle</code>, <code>.tablet_confinement_toggle</code>, <code>.hot_reload</code>, <code>.session_start</code>, <code>.session_end</code></td>
+            <td><code>lib.rs</code>, <code>wm/swallow.rs</code>, <code>keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>Compositor Events</strong></td>
+            <td><code>feature.event.window_mapped</code>, <code>.window_unmapped</code>, <code>.tag_changed</code>, <code>.focus_changed</code>, <code>.game_mode_changed</code>, <code>.battery_alert</code>, <code>.gamepad_mode_changed</code>, <code>.tablet_confinement_changed</code>, <code>.hot_reload</code></td>
+            <td><code>twm-shell/src/ipc/observer.rs</code></td>
+          </tr>
+          <tr>
+            <td><strong>IPC &amp; Spawns</strong></td>
+            <td><code>feature.ipc.&lt;method&gt;</code> and <code>feature.spawn.&lt;cmd&gt;</code></td>
+            <td><code>ipc/server.rs</code>, <code>keyboard.rs</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2><span class="badge b-yellow">2. Performance</span> Latency Histograms</h2>
+      <p class="section-desc">
+        Each operation records <code>count</code>, <code>total_us</code>, <code>max_us</code>, and a 10-bucket microsecond histogram
+        (<code>&le;100&mu;s</code>, <code>&le;500&mu;s</code>, <code>&le;1ms</code>, <code>&le;2ms</code>, <code>&le;4ms</code>, <code>&le;8ms</code>, <code>&le;16ms</code>, <code>&le;33ms</code>, <code>&le;100ms</code>, <code>&gt;100ms</code>)
+        used to estimate <code>avg</code>, <code>p95</code>, <code>p99</code>, and <code>&gt;16ms</code> frame-drop percentage.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Operation Key</th>
+            <th>What It Measures</th>
+            <th>Where Measured</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>render.gpu_frame</code></td>
+            <td>GPU frame render time (also reports % of frames &gt; 16ms)</td>
+            <td><code>twm-shell/src/wayland/mod.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>wm.recompute_layout</code></td>
+            <td>Tiling/floating geometry &amp; animation setup</td>
+            <td><code>twm-shell/src/wm/mod.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>wm.swallow_lookup</code></td>
+            <td><code>/proc/&lt;pid&gt;/stat</code> ancestor walk on window map</td>
+            <td><code>twm-shell/src/wm/swallow.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>ipc.request</code></td>
+            <td>JSON-RPC request dispatch latency</td>
+            <td><code>twm-shell/src/ipc/server.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>reload.handoff</code> / <code>reload.resume</code></td>
+            <td>Hot-reload state serialization &amp; WaylandServer reattach</td>
+            <td><code>twm-shell/src/lib.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>config.load</code></td>
+            <td>Reading and parsing <code>~/.config/twm/config</code></td>
+            <td><code>twm-shell/src/config.rs</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2><span class="badge b-red">3. Hidden Errors</span> Deduplicated Error &amp; Warning Tracking</h2>
+      <p class="section-desc">
+        Deduplicated by <code>(category, message)</code> with <code>count</code>, <code>first_ts</code>, and <code>last_ts</code> (capped at 200 unique entries per flush).
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Category</th>
+            <th>Trigger Condition</th>
+            <th>Source</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>log_error</code></td>
+            <td>Any <code>log::error!</code> emitted inside <code>twm-shell</code> or Smithay</td>
+            <td><code>TelemetryLogger</code> in <code>lib.rs</code> / <code>telemetry.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>log_warn</code></td>
+            <td>Any <code>log::warn!</code> emitted by <code>twm_*</code> targets</td>
+            <td><code>TelemetryLogger</code> in <code>lib.rs</code> / <code>telemetry.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>spawn_failed</code></td>
+            <td>Keybinding/shell command failed to spawn</td>
+            <td><code>twm-shell/src/input/keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>spawn_nonzero_exit</code> / <code>spawn_wait_error</code></td>
+            <td>Spawned command exited with non-zero status or wait error</td>
+            <td><code>twm-shell/src/input/keyboard.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>ipc_error</code></td>
+            <td>JSON-RPC request returned an error response</td>
+            <td><code>twm-shell/src/ipc/server.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>observer_dropped</code></td>
+            <td>Slow IPC subscriber queue full (128-event buffer overflow)</td>
+            <td><code>twm-shell/src/ipc/observer.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>config_error</code></td>
+            <td>Non-NotFound I/O error reading <code>~/.config/twm/config</code></td>
+            <td><code>twm-shell/src/config.rs</code></td>
+          </tr>
+          <tr>
+            <td><code>panic</code></td>
+            <td>Process panic in <code>twm-host</code> / <code>twm-shell</code> (written immediately before abort)</td>
+            <td>Panic hook in <code>twm-host/src/main.rs</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2><span class="badge b-green">4. CLI Reference</span> Reviewing &amp; Managing Data</h2>
+      <p class="section-desc">Use <code>twmctl telemetry</code> at any time—even when the compositor is offline for historical reports.</p>
+      <pre>twmctl telemetry report              # Last 30 days summary (flushes live data first if running)
+twmctl telemetry report --days 7     # Last 7 days
+twmctl telemetry report --json       # Machine-readable aggregated JSON
+twmctl telemetry status              # Live in-memory counters, latencies, and pending errors
+twmctl telemetry flush               # Force immediate flush to disk
+twmctl telemetry clear --yes         # Delete stored .ndjson files</pre>
+    </section>
+
+    <footer>
+      Generated for <strong>twm</strong> &bull; Local telemetry stored in <code>~/.local/share/twm/telemetry/</code>
+    </footer>
+  </div>
+</body>
+</html>
