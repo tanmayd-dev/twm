@@ -101,15 +101,8 @@ impl BarState {
     }
 
     /// Return the dwl layout symbol for a given layout name.
-    pub fn layout_symbol(layout_name: &str) -> &'static str {
-        match layout_name.trim().to_lowercase().as_str() {
-            "tile" | "tiled" | "[]=" => "[]=",
-            "float" | "floating" | "><>" => "><>",
-            "monocle" | "[m]" => "[M]",
-            "grid" | "###" => "###",
-            "dwindle" | "[@]" => "[@]",
-            _ => "[]=",
-        }
+    pub fn layout_symbol(_layout_name: &str) -> &'static str {
+        "[]="
     }
 
     /// Check if coordinates (e.g. from mouse click) hit the native [X] close button.

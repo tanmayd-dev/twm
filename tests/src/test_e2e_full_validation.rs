@@ -23,35 +23,27 @@ fn test_e2e_full_validation() -> Result<()> {
     let windows = host.twmctl(&["get", "windows"])?;
     assert_eq!(windows.as_array().map(Vec::len), Some(2));
 
-    // Exercise the tile, grid, monocle, and floating layout implementations.
-    for layout in ["tile", "grid", "monocle", "float"] {
-        assert_eq!(
-            host.twmctl(&["dispatch", "set-layout", layout])?["success"],
-            true
-        );
-        let scene = host.twmctl(&["inspect-scene"])?;
-        let scene_windows = scene["windows"].as_array().unwrap();
-        assert_eq!(scene_windows.len(), 2);
-        for window in scene_windows {
-            let geometry = window["geometry"].as_array().unwrap();
-            assert_eq!(geometry.len(), 4);
-            assert!(geometry[2].as_i64().unwrap() > 0 && geometry[3].as_i64().unwrap() > 0);
-            if layout == "monocle" {
-                assert_eq!(window["geometry"], serde_json::json!([0, 24, 1920, 1056]));
-            }
-        }
-        if layout == "tile" {
-            assert_eq!(
-                scene_windows[0]["geometry"],
-                serde_json::json!([0, 24, 1056, 1056])
-            );
-            assert_eq!(
-                scene_windows[1]["geometry"],
-                serde_json::json!([1056, 24, 864, 1056])
-            );
-        }
+    // Exercise the default tile layout implementation.
+    assert_eq!(
+        host.twmctl(&["dispatch", "set-layout", "tile"])?["success"],
+        true
+    );
+    let scene = host.twmctl(&["inspect-scene"])?;
+    let scene_windows = scene["windows"].as_array().unwrap();
+    assert_eq!(scene_windows.len(), 2);
+    for window in scene_windows {
+        let geometry = window["geometry"].as_array().unwrap();
+        assert_eq!(geometry.len(), 4);
+        assert!(geometry[2].as_i64().unwrap() > 0 && geometry[3].as_i64().unwrap() > 0);
     }
-    host.twmctl(&["dispatch", "set-layout", "tile"])?;
+    assert_eq!(
+        scene_windows[0]["geometry"],
+        serde_json::json!([0, 24, 1056, 1056])
+    );
+    assert_eq!(
+        scene_windows[1]["geometry"],
+        serde_json::json!([1056, 24, 864, 1056])
+    );
 
     let live = host.twmctl(&["get", "windows"])?;
     assert_eq!(live.as_array().map(Vec::len), Some(2));

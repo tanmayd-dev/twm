@@ -1241,12 +1241,6 @@ impl WaylandState {
                     shell
                         .ui_anim
                         .trigger_press(crate::ui::HoverTarget::BarLayout, now, scale);
-                    crate::input::process_key_event(
-                        &mut shell,
-                        &self.observer,
-                        "space",
-                        crate::input::KeyModifiers::LOGO_CTRL,
-                    );
                     handled = true;
                 } else {
                     for (idx, [wx, wy, ww, wh]) in

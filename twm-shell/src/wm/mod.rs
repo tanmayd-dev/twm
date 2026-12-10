@@ -187,8 +187,8 @@ pub fn predict_next_client_size(state: &ShellState) -> [i32; 2] {
     [client[2].max(1), client[3].max(1)]
 }
 
-pub fn effective_border_width(_state: &ShellState, visible_tiled_count: usize, layout: LayoutKind) -> i32 {
-    if crate::config::SMART_BORDERS && (visible_tiled_count <= 1 || layout == LayoutKind::Monocle) {
+pub fn effective_border_width(_state: &ShellState, visible_tiled_count: usize, _layout: LayoutKind) -> i32 {
+    if crate::config::SMART_BORDERS && visible_tiled_count <= 1 {
         0
     } else {
         crate::config::BORDER_WIDTH as i32

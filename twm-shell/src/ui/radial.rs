@@ -5,7 +5,7 @@
 //! - Slice 1: Float (toggle floating state)
 //! - Slice 2: Fullscreen (toggle fullscreen state)
 //! - Slice 3: Master (promote window to master)
-//! - Slice 4: Monocle (switch to monocle layout)
+//! - Slice 4: Tile (reset to default tile layout)
 //! - Slice 5: Tag Next (switch to next workspace tag)
 //! - Slice 6: Tag Prev (switch to previous workspace tag)
 //! - Slice 7: Spotlight (toggle spotlight HUD)
@@ -21,7 +21,7 @@ pub const RADIAL_SLICES: [&str; 8] = [
     "Float",
     "Fullscreen",
     "Master",
-    "Monocle",
+    "Tile",
     "Tag Next",
     "Tag Prev",
     "Spotlight",
@@ -140,8 +140,8 @@ pub fn execute_radial_slice(
             }
         }
         4 => {
-            // Monocle
-            state.layout = "monocle".to_string();
+            // Tile
+            state.layout = "tile".to_string();
             recompute_current_layout(state);
         }
         5 => {

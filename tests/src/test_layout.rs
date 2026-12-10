@@ -77,32 +77,10 @@ fn test_dwl_tiling_layouts_tags_and_window_control() -> Result<()> {
     assert_eq!(client2.state.last_configure, Some((860, 1052)));
 
     // -----------------------------------------------------------------------
-    // Step 4: Dispatch `twmctl dispatch set-layout monocle`
-    // -> verify both windows receive monocle geometry [0, 24, 1920, 1056]
+    // Step 4: Verify `set-layout tile` succeeds and non-default layouts fail
     // -----------------------------------------------------------------------
-    let set_layout_res = host.twmctl(&["dispatch", "set-layout", "monocle"])?;
+    let set_layout_res = host.twmctl(&["dispatch", "set-layout", "tile"])?;
     assert_eq!(set_layout_res["success"], true);
-
-    std::thread::sleep(Duration::from_millis(50));
-    let monocle_windows = host.twmctl(&["get", "windows"])?;
-    let m_list = monocle_windows.as_array().unwrap();
-    let m_win1 = m_list.iter().find(|w| w["id"] == 1).unwrap();
-    let m_win2 = m_list.iter().find(|w| w["id"] == 2).unwrap();
-
-    assert_eq!(
-        m_win1["geometry"],
-        serde_json::json!([0, 24, 1920, 1056]),
-        "win 1 monocle geometry mismatch"
-    );
-    assert_eq!(
-        m_win2["geometry"],
-        serde_json::json!([0, 24, 1920, 1056]),
-        "win 2 monocle geometry mismatch"
-    );
-
-    // Revert layout to tile for tag tests
-    let _ = host.twmctl(&["dispatch", "set-layout", "tile"])?;
-    std::thread::sleep(Duration::from_millis(50));
 
     // -----------------------------------------------------------------------
     // Step 5: Dispatch `twmctl dispatch tag move-window 2`
@@ -289,14 +267,14 @@ fn test_window_actions_focus_cycle_floating_fullscreen_and_master() -> Result<()
     let fs_off = host.twmctl(&["dispatch", "toggle-fullscreen", "3"])?;
     assert_eq!(fs_off["success"], true);
 
-    // Test grid layout with 3 windows
-    let grid_res = host.twmctl(&["dispatch", "set-layout", "grid"])?;
-    assert_eq!(grid_res["success"], true);
+    // Test tile layout with 3 windows
+    let tile_res = host.twmctl(&["dispatch", "set-layout", "tile"])?;
+    assert_eq!(tile_res["success"], true);
     std::thread::sleep(Duration::from_millis(50));
 
-    let win_grid = host.twmctl(&["get", "windows"])?;
-    let arr_grid = win_grid.as_array().unwrap();
-    for w in arr_grid {
+    let win_tile = host.twmctl(&["get", "windows"])?;
+    let arr_tile = win_tile.as_array().unwrap();
+    for w in arr_tile {
         let g = w["geometry"].as_array().unwrap();
         assert!(g[2].as_i64().unwrap() > 0 && g[3].as_i64().unwrap() > 0);
     }

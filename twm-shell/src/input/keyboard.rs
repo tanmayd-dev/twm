@@ -313,7 +313,6 @@ pub fn process_key_event(
             toggle_focus_float(state, observer);
             needs_relayout = false;
         }
-        "space" if exact(KeyModifiers::LOGO_CTRL) => cycle_layout(state),
         "h" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact - 0.05).clamp(0.1, 0.9),
         "l" if exact(KeyModifiers::LOGO) => state.mfact = (state.mfact + 0.05).clamp(0.1, 0.9),
         "left" | "h" if exact(KeyModifiers::LOGO_CTRL) => resize_focused(state, -1, 0),
@@ -689,19 +688,6 @@ fn effective_window_output<'a>(window_output: &'a str, primary_name: &'a str) ->
     }
 }
 
-fn cycle_layout(state: &mut ShellState) {
-    state.layout = match state.layout.as_str() {
-        "tile" => "monocle",
-        "monocle" => "float",
-        "float" => "grid",
-        "grid" => "dwindle",
-        _ => "tile",
-    }
-    .into();
-    crate::telemetry::inc(&format!("feature.layout.{}", state.layout));
-    crate::telemetry::set_active_layout(&state.layout);
-}
-
 pub fn execute_sysmenu_action(
     state: &mut ShellState,
     observer: &Arc<ObserverHub>,
@@ -1037,8 +1023,7 @@ mod tests {
     #[test]
     fn layout_and_window_shortcuts_work() {
         let (mut state, observer) = state_with_windows();
-        process_key_event(&mut state, &observer, "space", KeyModifiers::LOGO_CTRL);
-        assert_eq!(state.layout, "monocle");
+        assert_eq!(state.layout, "tile");
         process_key_event(&mut state, &observer, "f", KeyModifiers::LOGO);
         assert!(state.windows[0].fullscreen);
         process_key_event(&mut state, &observer, "c", KeyModifiers::LOGO_SHIFT);

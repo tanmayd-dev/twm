@@ -158,7 +158,7 @@ enum DispatchSubcommand {
     SetMaster { id: Option<u32> },
     /// Set the active layout
     SetLayout {
-        /// tile | float | monocle | grid | dwindle
+        /// tile
         layout: String,
     },
     /// Move focused window to/from scratchpad
@@ -936,10 +936,6 @@ fn run_telemetry_report(days: u64, as_json: bool) -> Result<()> {
 
     let known_features: &[(&str, &str)] = &[
         ("layout:tile", "feature.layout.tile"),
-        ("layout:monocle", "feature.layout.monocle"),
-        ("layout:float", "feature.layout.float"),
-        ("layout:grid", "feature.layout.grid"),
-        ("layout:dwindle", "feature.layout.dwindle"),
         ("overlay:spotlight", "feature.overlay.spotlight.open"),
         ("overlay:sysmenu", "feature.overlay.sysmenu.open"),
         ("wm:swallow", "feature.wm.swallow_triggered"),
