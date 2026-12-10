@@ -300,11 +300,25 @@ pub(crate) fn complete_screencopy(
         pending.frame.damage(0, 0, w as u32, h as u32);
     }
     pending.frame.flags(Flags::empty());
-    let secs = timestamp.as_secs();
-    let nsec = timestamp.subsec_nanos();
+    let (secs, nsec) = monotonic_now().unwrap_or_else(|| {
+        (timestamp.as_secs(), timestamp.subsec_nanos())
+    });
     pending
         .frame
         .ready((secs >> 32) as u32, (secs & 0xffff_ffff) as u32, nsec);
+}
+
+fn monotonic_now() -> Option<(u64, u32)> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        Some((ts.tv_sec as u64, ts.tv_nsec as u32))
+    } else {
+        None
+    }
 }
 
 /// Render `elements` into an offscreen RGBA buffer and save as a PNG file.
