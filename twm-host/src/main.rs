@@ -1,23 +1,20 @@
-//! twm-host — static supervisor binary (~800 LOC target)
-//!
-//! Responsibilities:
-//! - Parse CLI args (--drm, --headless, --winit)
-//! - Install signal handler for SIGUSR1 → triggers shell hot-reload
-//! - Manage libloading lifecycle: load, tick, handoff, reload, drop
-//! - Keep the Wayland display socket alive across reloads
+//! twm-host — Wayland compositor entry point & supervisor
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use clap::Parser;
-use libloading::Library;
-use log::{error, info, warn};
+use log::{info, warn};
 use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use std::{
     env,
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
+use twm_shell::{ShellConfig, ShellHandle};
 
 mod backend;
 
@@ -64,10 +61,6 @@ struct Args {
     #[arg(long)]
     ipc_socket: Option<PathBuf>,
 
-    /// Path to libtwm_shell.so (overrides $TWM_SHELL_LIB)
-    #[arg(long)]
-    shell_lib: Option<PathBuf>,
-
     /// Supervise `foot --server` for this compositor session
     #[arg(long, default_value_t = false)]
     foot_server: bool,
@@ -82,153 +75,23 @@ struct Args {
 }
 
 // ---------------------------------------------------------------------------
-// Global reload flag — set by SIGUSR1 signal handler
+// Global quit flag — set by SIGTERM signal handler
 // ---------------------------------------------------------------------------
 
-static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn request_quit() {
-    QUIT_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-extern "C" fn handle_sigusr1(_: libc::c_int) {
-    RELOAD_REQUESTED.store(true, Ordering::SeqCst);
-}
 
 extern "C" fn handle_sigterm(_: libc::c_int) {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------------------
-// FFI types — must match twm-shell ABI exactly
-// ---------------------------------------------------------------------------
-
-/// Opaque handle to the shell's internal state.
-#[repr(C)]
-pub struct ShellHandle {
-    _private: [u8; 0],
-}
-
-/// Serialised state passed across a reload boundary.
-#[repr(C)]
-pub struct HandoffState {
-    _private: [u8; 0],
-}
-
-/// Host-side state pointer forwarded into the shell.
-#[repr(C)]
-pub struct HostState {
-    /// Backend mode: 0 = DRM, 1 = headless, 2 = winit
-    pub backend_mode: u32,
-    /// Wayland display socket path (kept alive across reloads by host)
-    pub wayland_socket: *const libc::c_char,
-    /// IPC socket path ($XDG_RUNTIME_DIR/twm-ipc.sock)
-    pub ipc_socket: *const libc::c_char,
-    pub request_quit: Option<extern "C" fn()>,
-}
-
-// ---------------------------------------------------------------------------
-// FFI function pointer types
-// ---------------------------------------------------------------------------
-
-type FnInit = unsafe extern "C" fn(host_state: *mut HostState) -> *mut ShellHandle;
-type FnTick = unsafe extern "C" fn(handle: *mut ShellHandle);
-type FnHandoff = unsafe extern "C" fn(handle: *mut ShellHandle) -> *mut HandoffState;
-type FnResume = unsafe extern "C" fn(state: *mut HandoffState) -> *mut ShellHandle;
-type FnDrop = unsafe extern "C" fn(handle: *mut ShellHandle);
-type FnDropHandoff = unsafe extern "C" fn(state: *mut HandoffState);
-type FnCancelHandoff = unsafe extern "C" fn(handle: *mut ShellHandle);
-type FnAbiVersion = unsafe extern "C" fn() -> u64;
-
-// ---------------------------------------------------------------------------
-// Shell library wrapper
-// ---------------------------------------------------------------------------
-
-struct ShellLib {
-    /// SAFETY: `_lib` must outlive all function pointers derived from it.
-    _lib: Library,
-    init: FnInit,
-    tick: FnTick,
-    handoff: FnHandoff,
-    resume: FnResume,
-    drop_shell: FnDrop,
-    drop_handoff: FnDropHandoff,
-    cancel_handoff: FnCancelHandoff,
-    abi_version: Option<FnAbiVersion>,
-}
-
-impl ShellLib {
-    fn load(path: &PathBuf) -> Result<Self> {
-        info!("Loading shell library: {}", path.display());
-        // SAFETY: We control the library and its ABI.
-        // We open with RTLD_NODELETE so that existing callbacks and heap allocations
-        // in previous generations remain safe while reloading.
-        let lib = unsafe {
-            libloading::os::unix::Library::open(Some(path), libc::RTLD_LAZY | libc::RTLD_NODELETE)
-                .map(libloading::Library::from)
-                .with_context(|| format!("Failed to open {}", path.display()))?
-        };
-        // SAFETY: symbols are looked up by exact name and cast to matching fn types.
-        let init: FnInit = unsafe {
-            *lib.get::<FnInit>(b"twm_shell_init\0")
-                .context("symbol twm_shell_init not found")?
-        };
-        let tick: FnTick = unsafe {
-            *lib.get::<FnTick>(b"twm_shell_tick\0")
-                .context("symbol twm_shell_tick not found")?
-        };
-        let handoff: FnHandoff = unsafe {
-            *lib.get::<FnHandoff>(b"twm_shell_handoff\0")
-                .context("symbol twm_shell_handoff not found")?
-        };
-        let resume: FnResume = unsafe {
-            *lib.get::<FnResume>(b"twm_shell_resume\0")
-                .context("symbol twm_shell_resume not found")?
-        };
-        let drop_shell: FnDrop = unsafe {
-            *lib.get::<FnDrop>(b"twm_shell_drop\0")
-                .context("symbol twm_shell_drop not found")?
-        };
-        let drop_handoff: FnDropHandoff = unsafe {
-            *lib.get::<FnDropHandoff>(b"twm_shell_drop_handoff\0")
-                .context("symbol twm_shell_drop_handoff not found")?
-        };
-        let cancel_handoff: FnCancelHandoff = unsafe {
-            *lib.get::<FnCancelHandoff>(b"twm_shell_cancel_handoff\0")
-                .context("symbol twm_shell_cancel_handoff not found")?
-        };
-        let abi_version: Option<FnAbiVersion> = unsafe {
-            lib.get::<FnAbiVersion>(b"twm_shell_abi_version\0")
-                .ok()
-                .map(|sym| *sym)
-        };
-
-        Ok(ShellLib {
-            _lib: lib,
-            init,
-            tick,
-            handoff,
-            resume,
-            drop_shell,
-            drop_handoff,
-            cancel_handoff,
-            abi_version,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Supervisor — manages the library lifecycle
+// Supervisor — manages the compositor lifecycle
 // ---------------------------------------------------------------------------
 
 struct Supervisor {
-    lib_path: PathBuf,
-    host_state: Box<HostState>,
-    wayland_socket_cstr: std::ffi::CString,
-    ipc_socket_cstr: std::ffi::CString,
-    stage_dir: PathBuf,
-    generation: u64,
+    backend_mode: u32,
+    wayland_socket: String,
+    ipc_socket: PathBuf,
     foot: FootDaemon,
     startup_cmd: Option<String>,
     wayland_display_value: String,
@@ -452,7 +315,6 @@ fn process_rss_kib(pid: u32) -> Option<u64> {
 
 impl Supervisor {
     fn new(
-        lib_path: PathBuf,
         backend_mode: u32,
         socket: Option<String>,
         ipc_socket: Option<PathBuf>,
@@ -467,74 +329,6 @@ impl Supervisor {
             let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
             fallback
         });
-        let stage_dir = {
-            let dir = PathBuf::from(format!("/tmp/twm-stage-{}", unsafe { libc::getuid() }));
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            match std::fs::create_dir(&dir) {
-                Ok(()) => {
-                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                        .with_context(|| {
-                            format!("failed to set permissions on {}", dir.display())
-                        })?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::symlink_metadata(&dir).with_context(|| {
-                        format!("failed to inspect staging directory {}", dir.display())
-                    })?;
-                    if !meta.file_type().is_dir() {
-                        return Err(anyhow!(
-                            "staging path exists and is not a directory: {}",
-                            dir.display()
-                        ));
-                    }
-                    if meta.uid() != unsafe { libc::getuid() } {
-                        return Err(anyhow!(
-                            "staging directory {} is not owned by current user",
-                            dir.display()
-                        ));
-                    }
-                    if (meta.permissions().mode() & 0o077) != 0 {
-                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                            .with_context(|| {
-                                format!(
-                                    "failed to secure staging directory permissions on {}",
-                                    dir.display()
-                                )
-                            })?;
-                    }
-                }
-                Err(e) => {
-                    return Err(anyhow!(
-                        "failed to create staging directory {}: {e}",
-                        dir.display()
-                    ))
-                }
-            }
-            // Clean up stale files from dead processes to prevent disk quota exhaustion
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
-                        if let Some(rest) = n
-                            .strip_prefix("libtwm_shell_")
-                            .and_then(|s| s.strip_suffix(".so"))
-                        {
-                            if let Some(pid_str) = rest.split('_').next() {
-                                if let Ok(pid) = pid_str.parse::<u32>() {
-                                    // Check if process is still running via /proc
-                                    let proc_path =
-                                        std::path::PathBuf::from(format!("/proc/{pid}"));
-                                    if !proc_path.exists() {
-                                        let _ = std::fs::remove_file(p);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            dir
-        };
         let wayland_sock = if let Some(ref s) = socket {
             if s.contains('/') {
                 s.clone()
@@ -571,29 +365,12 @@ impl Supervisor {
             wayland_sock.clone()
         };
         env::set_var("TWM_IPC_SOCKET", &ipc_sock);
-
-        let wayland_socket_cstr = std::ffi::CString::new(wayland_sock)
-            .context("wayland socket path contains null byte")?;
-        let ipc_socket_cstr =
-            std::ffi::CString::new(ipc_sock).context("ipc socket path contains null byte")?;
-
-        let mut host_state = Box::new(HostState {
-            backend_mode,
-            wayland_socket: std::ptr::null(),
-            ipc_socket: std::ptr::null(),
-            request_quit: Some(request_quit),
-        });
-        host_state.wayland_socket = wayland_socket_cstr.as_ptr();
-        host_state.ipc_socket = ipc_socket_cstr.as_ptr();
-        let foot = FootDaemon::new(foot_server, foot_bin, &ipc_socket_cstr.to_string_lossy());
+        let foot = FootDaemon::new(foot_server, foot_bin, &ipc_sock);
 
         Ok(Supervisor {
-            lib_path,
-            host_state,
-            wayland_socket_cstr,
-            ipc_socket_cstr,
-            stage_dir,
-            generation: 0,
+            backend_mode,
+            wayland_socket: wayland_sock,
+            ipc_socket: PathBuf::from(ipc_sock),
             foot,
             startup_cmd,
             run_autostart: true,
@@ -603,7 +380,7 @@ impl Supervisor {
         })
     }
 
-    fn initialize_shell(&mut self, library: &ShellLib) -> *mut ShellHandle {
+    fn initialize_shell(&self, quit_flag: Arc<AtomicBool>) -> Result<ShellHandle> {
         // Initialize nested Winit while the parent display variables are still
         // visible. Export our own socket only after Winit has connected to it.
         match self.parent_wayland_display.as_ref() {
@@ -614,49 +391,45 @@ impl Supervisor {
             Some(value) => env::set_var("XDG_SESSION_TYPE", value),
             None => env::remove_var("XDG_SESSION_TYPE"),
         }
-        let handle = unsafe { (library.init)(self.host_state.as_mut() as *mut HostState) };
+        let shell = ShellHandle::start(ShellConfig {
+            backend_mode: self.backend_mode,
+            wayland_socket: Some(self.wayland_socket.clone()),
+            ipc_socket: Some(self.ipc_socket.clone()),
+            quit_flag: Some(quit_flag),
+        })?;
         env::set_var("WAYLAND_DISPLAY", &self.wayland_display_value);
         env::set_var("XDG_SESSION_TYPE", "wayland");
-        handle
-    }
-
-    /// Load a new shell library generation.
-    ///
-    /// Copies the .so to a unique path per generation so glibc dlopen does
-    /// not deduplicate and return the already-loaded shared object.
-    fn load_shell(&mut self) -> Result<ShellLib> {
-        self.generation += 1;
-        let tmp_path = self.stage_dir.join(format!(
-            "libtwm_shell_{}_{}.so",
-            std::process::id(),
-            self.generation
-        ));
-        let _ = std::fs::remove_file(&tmp_path);
-        std::fs::copy(&self.lib_path, &tmp_path).with_context(|| {
-            format!(
-                "failed to copy {} to {}",
-                self.lib_path.display(),
-                tmp_path.display()
-            )
-        })?;
-        ShellLib::load(&tmp_path)
+        Ok(shell)
     }
 
     /// Run the main event loop.
     fn run(&mut self, mut backend: backend::BackendHandle) -> Result<()> {
-        // Keep socket pointer stable
-        self.host_state.wayland_socket = self.wayland_socket_cstr.as_ptr();
-        self.host_state.ipc_socket = self.ipc_socket_cstr.as_ptr();
-
-        let mut shell_lib = Some(self.load_shell()?);
-        let mut handle: *mut ShellHandle = self.initialize_shell(shell_lib.as_ref().unwrap());
-        if handle.is_null() {
-            return Err(anyhow!("twm_shell_init returned null"));
-        }
+        let quit_flag = Arc::new(AtomicBool::new(false));
+        let mut shell = self.initialize_shell(Arc::clone(&quit_flag))?;
         info!("Shell initialized. Entering event loop.");
 
         let mut startup_child: Option<std::process::Child> = None;
+        let mut clip_watch_child: Option<std::process::Child> = None;
         let startup_cmd = self.startup_cmd.clone();
+
+        if self.run_autostart {
+            match Command::new("/bin/sh")
+                .arg("-c")
+                .arg("command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1 && exec wl-paste --watch cliphist store")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(child) => {
+                    info!("Started clipboard watcher (wl-paste --watch cliphist store)");
+                    clip_watch_child = Some(child);
+                }
+                Err(e) => {
+                    warn!("Failed to spawn clipboard watcher: {}", e);
+                }
+            }
+        }
 
         if let Some(ref cmd) = startup_cmd {
             info!("Running startup command: {}", cmd);
@@ -689,33 +462,9 @@ impl Supervisor {
                 }
             }
             // Check quit
-            if QUIT_REQUESTED.load(Ordering::SeqCst) {
-                info!("SIGTERM received — shutting down.");
+            if QUIT_REQUESTED.load(Ordering::SeqCst) || quit_flag.load(Ordering::SeqCst) {
+                info!("Shutdown requested — exiting.");
                 break;
-            }
-
-            // Hot-reload?
-            if RELOAD_REQUESTED.swap(false, Ordering::SeqCst) {
-                info!("SIGUSR1 received — beginning hot-reload.");
-                let old_lib = shell_lib.take().unwrap();
-                match self.hot_reload(old_lib, handle) {
-                    Ok((new_lib, new_handle)) => {
-                        shell_lib = Some(new_lib);
-                        handle = new_handle;
-                    }
-                    Err(e) => {
-                        error!("Hot-reload failed: {e}; re-initialising fresh shell.");
-                        let fresh_lib = self.load_shell()?;
-                        let fresh_handle = self.initialize_shell(&fresh_lib);
-                        if fresh_handle.is_null() {
-                            return Err(anyhow!(
-                                "Failed to initialize fresh shell after reload failure"
-                            ));
-                        }
-                        handle = fresh_handle;
-                        shell_lib = Some(fresh_lib);
-                    }
-                }
             }
 
             // Drive backend frame
@@ -724,7 +473,7 @@ impl Supervisor {
             self.foot.record_backend_tick(frame_started.elapsed());
 
             // Tick the shell (all backends block efficiently inside calloop)
-            unsafe { (shell_lib.as_ref().unwrap().tick)(handle) };
+            shell.tick();
 
             let _ = tick_started;
         }
@@ -733,114 +482,15 @@ impl Supervisor {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if let Some(mut child) = clip_watch_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
 
-        // Cleanup
-        let lib = shell_lib.take().unwrap();
-        unsafe { (lib.drop_shell)(handle) };
+        drop(shell);
         info!("Shell dropped. Exiting.");
         Ok(())
     }
-
-    /// Perform a zero-downtime hot-reload.
-    ///
-    /// Takes ownership of the old library and handle. On success returns
-    /// (new_lib, new_handle). On failure, restores a live handle using the
-    /// old library (which is also returned) so the caller can keep running.
-    fn hot_reload(
-        &mut self,
-        old_lib: ShellLib,
-        old_handle: *mut ShellHandle,
-    ) -> Result<(ShellLib, *mut ShellHandle)> {
-        // Step 1: serialise state from the old shell
-        let handoff: *mut HandoffState = unsafe { (old_lib.handoff)(old_handle) };
-        if handoff.is_null() {
-            warn!("twm_shell_handoff returned null; keeping old shell.");
-            return Ok((old_lib, old_handle));
-        }
-        info!("State handed off; loading new shell library.");
-
-        // Step 2: load new library (old lib still alive until we drop it)
-        let new_lib = match self.load_shell() {
-            Ok(l) => l,
-            Err(e) => {
-                error!("Failed to load new shell library: {e}; keeping old shell.");
-                // S2: Drop handoff and restore old handle's normal shutdown state
-                unsafe { (old_lib.drop_handoff)(handoff) };
-                unsafe { (old_lib.cancel_handoff)(old_handle) };
-                return Ok((old_lib, old_handle));
-            }
-        };
-
-        // Step 2b: verify hot-reload ABI compatibility BEFORE tearing down old_handle.
-        let old_abi = old_lib.abi_version.map(|f| unsafe { f() });
-        let new_abi = new_lib.abi_version.map(|f| unsafe { f() });
-        if old_abi != new_abi || old_abi.is_none() {
-            error!(
-                "Hot-reload aborted due to shell ABI mismatch (old={old_abi:?}, new={new_abi:?}); keeping old shell."
-            );
-            unsafe { (old_lib.drop_handoff)(handoff) };
-            unsafe { (old_lib.cancel_handoff)(old_handle) };
-            drop(new_lib);
-            return Ok((old_lib, old_handle));
-        }
-
-        // Step 3: drop old handle then old library (unloads old .so & stops old IPC server)
-        // This ensures the old socket is cleaned up BEFORE the new shell resumes and binds!
-        unsafe { (old_lib.drop_shell)(old_handle) };
-        drop(old_lib);
-
-        // Step 4: resume in new library (consumes handoff pointer and starts new IPC server)
-        let new_handle: *mut ShellHandle = unsafe { (new_lib.resume)(handoff) };
-        if new_handle.is_null() {
-            error!("twm_shell_resume returned null; aborting reload.");
-            return Err(anyhow!("hot-reload resume failed"));
-        }
-
-        info!("Hot-reload complete.");
-        Ok((new_lib, new_handle))
-    }
-}
-
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        for gen in 1..=self.generation {
-            let tmp_path =
-                self.stage_dir
-                    .join(format!("libtwm_shell_{}_{}.so", std::process::id(), gen));
-            let _ = std::fs::remove_file(tmp_path);
-        }
-    }
-}
-
-fn find_default_shell_lib() -> PathBuf {
-    if let Ok(mut exe) = env::current_exe() {
-        exe.pop();
-        let candidate = exe.join("libtwm_shell.so");
-        if candidate.exists() {
-            return candidate;
-        }
-        let lib_candidate = exe.join("../lib/libtwm_shell.so");
-        if lib_candidate.exists() {
-            return lib_candidate;
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let p = PathBuf::from(home).join(".local/lib/libtwm_shell.so");
-        if p.exists() {
-            return p;
-        }
-    }
-    for candidate in [
-        "libtwm_shell.so",
-        "target/release/libtwm_shell.so",
-        "target/debug/libtwm_shell.so",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.exists() {
-            return p;
-        }
-    }
-    PathBuf::from("libtwm_shell.so")
 }
 
 // ---------------------------------------------------------------------------
@@ -850,32 +500,18 @@ fn find_default_shell_lib() -> PathBuf {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    // The shell is loaded as a separate cdylib and owns a separate `log`
-    // logger instance. Pass the selected level through the process environment
-    // so Smithay logs emitted from the shell use the same verbosity.
-    env::set_var("TWM_LOG_LEVEL", &args.log_level);
-
-    // Set up logging
-    env_logger::Builder::new()
-        .filter_level(args.log_level.parse().unwrap_or(log::LevelFilter::Info))
-        .init();
+    let level = args.log_level.parse().unwrap_or(log::LevelFilter::Info);
+    twm_shell::init_logger(level);
     info!("Log level: {}", args.log_level);
 
-    // Install signal handlers
-    let sigusr1_action = SigAction::new(
-        SigHandler::Handler(handle_sigusr1),
-        SaFlags::SA_RESTART,
-        SigSet::empty(),
-    );
+    // Install SIGTERM handler
     let sigterm_action = SigAction::new(
         SigHandler::Handler(handle_sigterm),
         SaFlags::SA_RESTART,
         SigSet::empty(),
     );
-    // SAFETY: handlers only write to atomics — async-signal-safe.
+    // SAFETY: handler only writes to an atomic — async-signal-safe.
     unsafe {
-        signal::sigaction(Signal::SIGUSR1, &sigusr1_action)
-            .context("failed to install SIGUSR1 handler")?;
         signal::sigaction(Signal::SIGTERM, &sigterm_action)
             .context("failed to install SIGTERM handler")?;
     }
@@ -895,20 +531,11 @@ fn main() -> Result<()> {
     info!("Starting twm-host in {:?} mode", backend_mode);
     install_panic_telemetry_hook(backend_mode);
 
-    // Determine shell library path
-    let lib_path = args
-        .shell_lib
-        .or_else(|| env::var("TWM_SHELL_LIB").ok().map(PathBuf::from))
-        .unwrap_or_else(find_default_shell_lib);
-
-    info!("Shell library path: {}", lib_path.display());
-
     // Initialise backend
     let backend = backend::init(backend_mode).context("backend init failed")?;
 
     // Run supervisor loop
     let mut supervisor = Supervisor::new(
-        lib_path,
         backend_mode as u32,
         args.socket,
         args.ipc_socket,
@@ -920,8 +547,11 @@ fn main() -> Result<()> {
             .unwrap_or(args.foot_bin),
         args.startup.or_else(|| env::var("TWM_STARTUP_CMD").ok()),
     )?;
-    supervisor.run_autostart = false;
-    let _ = args.no_autostart;
+    supervisor.run_autostart = !args.no_autostart
+        && matches!(
+            backend_mode,
+            backend::BackendMode::Drm | backend::BackendMode::Winit
+        );
 
     supervisor.run(backend)
 }

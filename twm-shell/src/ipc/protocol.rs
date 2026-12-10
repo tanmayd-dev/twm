@@ -83,7 +83,6 @@ pub mod method {
     pub const GET_POWER_MODE: &str = "get_power_mode";
     pub const DISPATCH: &str = "dispatch";
     pub const SUBSCRIBE: &str = "subscribe";
-    pub const RELOAD: &str = "reload";
     pub const QUIT: &str = "quit";
     pub const INJECT_KEY: &str = "inject_key";
     pub const INJECT_POINTER: &str = "inject_pointer";

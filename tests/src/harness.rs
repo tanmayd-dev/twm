@@ -60,38 +60,6 @@ pub fn find_bin(name: &str) -> PathBuf {
     PathBuf::from(format!("target/debug/{name}"))
 }
 
-pub fn find_shell_lib() -> PathBuf {
-    if let Ok(p) = std::env::var("TWM_SHELL_LIB") {
-        let path = PathBuf::from(p);
-        if path.exists() {
-            return path;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for dir in exe.ancestors().skip(1) {
-            let candidate = dir.join("libtwm_shell.so");
-            if candidate.is_file() {
-                return candidate;
-            }
-            if dir.ends_with("target") {
-                for profile in ["debug", "release"] {
-                    let candidate = dir.join(profile).join("libtwm_shell.so");
-                    if candidate.is_file() {
-                        return candidate;
-                    }
-                }
-                break;
-            }
-        }
-    }
-    let workspace_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../target/debug/libtwm_shell.so");
-    if workspace_candidate.is_file() {
-        return workspace_candidate;
-    }
-    PathBuf::from("target/debug/libtwm_shell.so")
-}
-
 // ---------------------------------------------------------------------------
 // Host Process Harness
 // ---------------------------------------------------------------------------
@@ -119,17 +87,11 @@ impl HostProcess {
         let wayland_sock_path = PathBuf::from(format!("/tmp/{wayland_sock_name}"));
 
         let twm_host_bin = find_bin("twm-host");
-        let shell_lib = find_shell_lib();
 
         assert!(
             twm_host_bin.exists(),
             "twm-host binary not found at {}",
             twm_host_bin.display()
-        );
-        assert!(
-            shell_lib.exists(),
-            "libtwm_shell.so not found at {}",
-            shell_lib.display()
         );
 
         let mut command = Command::new(&twm_host_bin);
@@ -139,8 +101,6 @@ impl HostProcess {
             .arg(&wayland_sock_path)
             .arg("--ipc-socket")
             .arg(&ipc_sock_path)
-            .arg("--shell-lib")
-            .arg(&shell_lib)
             .arg("--log-level")
             .arg("debug")
             .arg("--no-autostart");
@@ -222,26 +182,6 @@ impl HostProcess {
             return Ok(res.take());
         }
         Ok(val)
-    }
-
-    pub fn reload(&self) -> Result<()> {
-        let before = self.twmctl(&["get", "state"])?["reload_count"]
-            .as_u64()
-            .unwrap_or(0);
-        let resp = self.twmctl(&["reload"])?;
-        assert_eq!(resp["success"], true, "twmctl reload returned non-success");
-        // The IPC socket is rebound during reload. Wait for the new shell
-        // generation to answer instead of racing that short disconnect window.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Ok(state) = self.twmctl(&["get", "state"]) {
-                if state["reload_count"].as_u64().unwrap_or(0) > before {
-                    return Ok(());
-                }
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        Err(anyhow!("twm-host did not resume IPC after hot-reload"))
     }
 }
 

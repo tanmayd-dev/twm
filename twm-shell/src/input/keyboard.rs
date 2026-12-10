@@ -712,10 +712,10 @@ pub fn execute_sysmenu_action(
             run_shell("if command -v swaylock >/dev/null 2>&1; then exec swaylock; else exec loginctl lock-session; fi");
             false
         }
-        "reload" => {
-            unsafe {
-                nix::libc::raise(crate::config::HOT_RELOAD_SIGNAL);
-            }
+        "spotlight" => {
+            state.spotlight.show();
+            let _ = state.spotlight.query("", &state.windows);
+            crate::telemetry::inc("feature.overlay.spotlight.open");
             false
         }
         "screenshot-region" => {
@@ -1278,5 +1278,24 @@ mod tests {
 
         assert!(process_key_event(&mut state, &observer, "k", KeyModifiers::CTRL));
         assert_eq!(state.spotlight.selected_index, 0);
+    }
+
+    #[test]
+    fn sysmenu_opens_spotlight_launcher_and_excludes_reload() {
+        let (mut state, observer) = state_with_windows();
+        let [ow, oh] = state.output_size;
+        state.sysmenu.open_system(ow, oh);
+        assert!(!state.sysmenu.items.iter().any(|item| item.id == "reload"));
+        let spotlight_idx = state
+            .sysmenu
+            .items
+            .iter()
+            .position(|item| item.id == "spotlight")
+            .expect("sysmenu should include spotlight app launcher");
+
+        activate_sysmenu_index(&mut state, &observer, spotlight_idx);
+        assert!(!state.sysmenu.visible);
+        assert!(state.spotlight.visible);
+        assert!(!state.spotlight.candidates.is_empty());
     }
 }

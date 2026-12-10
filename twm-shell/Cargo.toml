@@ -5,7 +5,6 @@ edition = "2021"
 
 [lib]
 name = "twm_shell"
-crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [dependencies]

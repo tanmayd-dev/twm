@@ -217,17 +217,5 @@ fn test_ui_components_dock_spotlight_and_battery_perimeter() -> Result<()> {
         "Perimeter border must immediately dismiss when charging"
     );
 
-    // -----------------------------------------------------------------------
-    // Step 9: Verify UI state persistence across zero-downtime hot reload
-    // -----------------------------------------------------------------------
-    host.reload()?;
-    let scene_reloaded = host.twmctl(&["inspect-scene"])?;
-    assert_eq!(scene_reloaded["bar"]["geometry"], serde_json::json!([0, 0, 1920, 24]));
-    let reloaded_widgets = scene_reloaded["bar"]["widgets"].as_array().unwrap();
-    assert!(
-        reloaded_widgets.iter().any(|w| w["id"] == "spotify"),
-        "Custom widget must persist across hot reload"
-    );
-
     Ok(())
 }

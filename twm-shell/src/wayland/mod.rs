@@ -243,6 +243,7 @@ pub struct WaylandState {
     pub(super) frame_scratch_clients: Vec<Client>,
     window_slots_scratch: Vec<(WindowSlot, [i32; 4])>,
     finger_scroll_filter: [FingerAxisFilter; 2],
+    swipe_gesture: Option<SwipeGestureState>,
     pub(crate) key_dispatch:
         fn(&mut ShellState, &Arc<ObserverHub>, &str, crate::input::KeyModifiers) -> bool,
     pub(crate) ui_click_dispatch: fn(&mut WaylandState, f64, f64) -> bool,
@@ -386,6 +387,38 @@ impl WaylandState {
             InputEvent::PointerAxis { event } => {
                 self.idle_notifier_state.notify_activity(&self.seat);
                 forward_pointer_axis::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GestureSwipeBegin { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                handle_gesture_swipe_begin::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                handle_gesture_swipe_update::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                handle_gesture_swipe_end::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                forward_gesture_pinch_begin::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                forward_gesture_pinch_update::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                forward_gesture_pinch_end::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                forward_gesture_hold_begin::<LibinputInputBackend>(self, event);
+            }
+            InputEvent::GestureHoldEnd { event } => {
+                self.idle_notifier_state.notify_activity(&self.seat);
+                forward_gesture_hold_end::<LibinputInputBackend>(self, event);
             }
             _ => {}
         }
@@ -1001,7 +1034,10 @@ impl WaylandState {
         if let Ok(mut shell) = self.shell_state.lock() {
             shell.output_size = [size.w, size.h];
             shell.bar.geometry = [0, 0, size.w, crate::config::BAR_HEIGHT as i32];
-            shell.bar.close_button_rect = [size.w - 25, 2, 22, 20];
+            shell.bar.close_button_rect = crate::ui::bar::BarState::close_button_rect_for(
+                size.w,
+                crate::config::BAR_HEIGHT as i32,
+            );
             shell.dock.reposition(size.w, size.h);
             let spotlight_width = 600.min(size.w.max(1));
             let spotlight_height = 320.min(size.h.max(1));
@@ -1350,26 +1386,6 @@ pub struct WaylandServer {
 }
 
 impl WaylandServer {
-    pub(crate) fn reattach_shell_state(
-        &mut self,
-        state_arc: Arc<Mutex<ShellState>>,
-        observer: Arc<ObserverHub>,
-    ) {
-        self.state.shell_state = Arc::clone(&state_arc);
-        self.state.observer = Arc::clone(&observer);
-        self.state.key_dispatch = crate::input::process_key_event;
-        self.state.ui_click_dispatch = WaylandState::handle_ui_click;
-        self.state.ui_hover_dispatch = WaylandState::update_ui_hover;
-        self.state.needs_render = true;
-        if let Ok(mut guard) = self.status_shell.lock() {
-            *guard = Arc::clone(&state_arc);
-        }
-        if let Ok(mut s) = state_arc.lock() {
-            s.wakeup = Some(self.wakeup_ping.clone());
-            s.status_refresh = Arc::clone(&self.status_refresh);
-        }
-        crate::signal_status_refresh(&self.status_refresh);
-    }
     pub fn new(
         socket_name_or_path: &str,
         shell_state: Arc<Mutex<ShellState>>,
@@ -1676,6 +1692,7 @@ impl WaylandServer {
             frame_scratch_clients: Vec::with_capacity(4),
             window_slots_scratch: Vec::with_capacity(16),
             finger_scroll_filter: [FingerAxisFilter::default(); 2],
+            swipe_gesture: None,
             key_dispatch: crate::input::process_key_event,
             ui_click_dispatch: WaylandState::handle_ui_click,
             ui_hover_dispatch: WaylandState::update_ui_hover,
@@ -1929,7 +1946,10 @@ impl WaylandServer {
             if let Ok(mut s) = shell_state.lock() {
                 s.output_size = [size.0, size.1];
                 s.bar.geometry = [0, 0, size.0, crate::config::BAR_HEIGHT as i32];
-                s.bar.close_button_rect = [size.0 - 25, 2, 22, 20];
+                s.bar.close_button_rect = crate::ui::bar::BarState::close_button_rect_for(
+                    size.0,
+                    crate::config::BAR_HEIGHT as i32,
+                );
             }
             wayland_state.sync_shell_outputs();
         } else if let Some(gpu) = wayland_state.headless_gpu.as_ref() {
@@ -1937,7 +1957,10 @@ impl WaylandServer {
             if let Ok(mut s) = shell_state.lock() {
                 s.output_size = [size.w, size.h];
                 s.bar.geometry = [0, 0, size.w, crate::config::BAR_HEIGHT as i32];
-                s.bar.close_button_rect = [size.w - 25, 2, 22, 20];
+                s.bar.close_button_rect = crate::ui::bar::BarState::close_button_rect_for(
+                    size.w,
+                    crate::config::BAR_HEIGHT as i32,
+                );
             }
             wayland_state.sync_shell_outputs();
         }
@@ -2218,6 +2241,8 @@ impl WaylandServer {
                 } else {
                     gpu.frame_interval - elapsed
                 }
+            } else if self.state.active_key_repeat.is_some() {
+                Duration::from_millis(16)
             } else {
                 Duration::from_millis(250)
             };
@@ -2288,12 +2313,15 @@ impl WaylandServer {
                 Duration::ZERO
             } else if animating {
                 Duration::from_millis(4)
+            } else if self.state.active_key_repeat.is_some() {
+                Duration::from_millis(16)
             } else {
                 Duration::from_millis(250)
             };
             // Wait for kernel/libinput/DRM/client socket events, then flush input to clients
             // immediately before starting any GPU render or KMS fence wait.
             let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
+            self.state.process_key_repeat();
 
             self.accept_new_clients();
             self.process_pending_wm_actions();

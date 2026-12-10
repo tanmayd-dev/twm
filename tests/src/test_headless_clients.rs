@@ -98,28 +98,7 @@ fn test_headless_synthetic_client_lifecycle() -> Result<()> {
         reattached_list
     );
 
-    // Step 7: Hot reload via `twmctl reload` / SIGUSR1
-    host.reload()?;
-
-    // Assert that the synthetic client is STILL connected without disconnection!
-    assert!(
-        client.roundtrip().is_ok(),
-        "synthetic client connection dropped after hot-reload!"
-    );
-
-    // Assert that window state is preserved across hot reload
-    let windows_after_reload = host.twmctl(&["get", "windows"])?;
-    let reload_list = windows_after_reload.as_array().expect("windows must be an array");
-    assert_eq!(
-        reload_list.len(),
-        1,
-        "window disappeared after hot reload: {:?}",
-        reload_list
-    );
-    assert_eq!(reload_list[0]["title"], title);
-    assert_eq!(reload_list[0]["app_id"], app_id);
-
-    // Step 8: Window unmap / client close event updates window list
+    // Step 7: Window unmap / client close event updates window list
     client.unmap_and_close()?;
     std::thread::sleep(Duration::from_millis(80));
 

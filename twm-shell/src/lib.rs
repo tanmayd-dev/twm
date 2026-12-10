@@ -1,17 +1,4 @@
-//! twm-shell — hot-reloadable compositor shell
-//!
-//! Compiled as `cdylib` (for dynamic loading by twm-host) *and* `rlib`
-//! (so integration tests can link it directly without dlopen).
-//!
-//! # FFI surface
-//!
-//! All exported functions follow a simple raw-pointer ABI:
-//! - `twm_shell_init`      — called once after dlopen
-//! - `twm_shell_tick`      — called in a tight loop by the host
-//! - `twm_shell_handoff`   — serialise state before unloading
-//! - `twm_shell_resume`    — deserialise + continue in the new version
-//! - `twm_shell_drop`      — clean shutdown
-//! - `twm_shell_drop_handoff` — free a HandoffState that was not consumed
+//! twm-shell — compositor shell library
 
 pub mod config;
 pub mod input;
@@ -22,23 +9,19 @@ pub mod ui;
 pub mod wayland;
 pub mod wm;
 
-use crate::ipc::observer::{ObserverHub, TwmEvent};
+use crate::ipc::observer::ObserverHub;
 use crate::ipc::server::IpcServer;
 use crate::wayland::WaylandServer;
+use anyhow::Context;
 use log::{error, info};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 static WL_SOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn init_shell_logger() {
-    // The shell is a cdylib loaded by twm-host, so its `log` crate has its
-    // own logger even when the host already initialized one.
-    let level = std::env::var("TWM_LOG_LEVEL")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(log::LevelFilter::Info);
+pub fn init_logger(level: log::LevelFilter) {
     let inner = env_logger::Builder::new().filter_level(level).build();
     let max_level = inner.filter();
     let logger = Box::new(crate::telemetry::TelemetryLogger::new(inner));
@@ -81,15 +64,10 @@ pub struct ShellState {
     pub paused_pids: Vec<i32>,
     #[serde(default)]
     pub scratchpad: crate::power::scratchpad::ScratchpadState,
-    /// Total number of hot-reloads performed
-    pub reload_count: u32,
     /// IPC socket path used by this shell instance
     pub socket_path: Option<String>,
     /// Wayland display socket name or path
     pub wayland_socket: Option<String>,
-    /// Pointer to live WaylandServer across hot reload
-    #[serde(default)]
-    pub wayland_server_ptr: usize,
     /// Active primary output name
     #[serde(default = "default_output")]
     pub output: String,
@@ -183,45 +161,6 @@ pub struct ShellState {
     /// Live status-widget refresh signal shared with background status watcher.
     #[serde(skip, default = "default_status_refresh")]
     pub status_refresh: Arc<(Mutex<StatusControl>, std::sync::Condvar)>,
-    /// Compile-time layout signature used to verify hot-reload ABI compatibility.
-    #[serde(default)]
-    pub abi_version: u64,
-}
-
-const SHELL_ABI_EPOCH: u64 = 1;
-
-const fn fnv1a_mix(mut hash: u64, value: u64) -> u64 {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-        i += 1;
-    }
-    hash
-}
-
-/// Deterministic ABI fingerprint covering structs dereferenced across hot-reload.
-pub const fn shell_abi_version() -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    h = fnv1a_mix(h, SHELL_ABI_EPOCH);
-    h = fnv1a_mix(h, std::mem::size_of::<WaylandServer>() as u64);
-    h = fnv1a_mix(h, std::mem::align_of::<WaylandServer>() as u64);
-    h = fnv1a_mix(h, std::mem::size_of::<crate::wayland::WaylandState>() as u64);
-    h = fnv1a_mix(h, std::mem::size_of::<ShellState>() as u64);
-    h = fnv1a_mix(h, std::mem::size_of::<WindowEntry>() as u64);
-    h = fnv1a_mix(h, std::mem::size_of::<HostState>() as u64);
-    h
-}
-
-/// Exported ABI version queried by `twm-host` before dropping the active shell.
-#[no_mangle]
-pub extern "C" fn twm_shell_abi_version() -> u64 {
-    shell_abi_version()
-}
-
-pub(crate) fn check_handoff_abi(state: &ShellState) -> bool {
-    state.wayland_server_ptr == 0 || state.abi_version == shell_abi_version()
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -295,10 +234,8 @@ impl ShellState {
             background_pids: Vec::new(),
             paused_pids: Vec::new(),
             scratchpad: crate::power::scratchpad::ScratchpadState::new(),
-            reload_count: 0,
             socket_path: None,
             wayland_socket: None,
-            wayland_server_ptr: 0,
             output: default_output(),
             output_size: default_output_size(),
             status: default_status(),
@@ -331,7 +268,6 @@ impl ShellState {
             gpu_backend_active: false,
             backend_mode: 0,
             status_refresh: default_status_refresh(),
-            abi_version: shell_abi_version(),
         }
     }
 
@@ -468,523 +404,109 @@ fn default_true() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// ShellHandle — boxed on the heap, passed as opaque *mut to host
+// ShellConfig & ShellHandle
 // ---------------------------------------------------------------------------
+
+pub struct ShellConfig {
+    pub backend_mode: u32,
+    pub wayland_socket: Option<String>,
+    pub ipc_socket: Option<PathBuf>,
+    pub quit_flag: Option<Arc<AtomicBool>>,
+}
 
 pub struct ShellHandle {
     pub state: Arc<Mutex<ShellState>>,
     pub observer: Arc<ObserverHub>,
     pub ipc_server: Option<IpcServer>,
-    pub wayland_server: Option<*mut WaylandServer>,
-    pub reloading: bool,
-    pub request_quit: Option<extern "C" fn()>,
+    pub wayland_server: Option<WaylandServer>,
+    pub quit_flag: Option<Arc<AtomicBool>>,
 }
 
 impl ShellHandle {
-    pub fn new(state: Arc<Mutex<ShellState>>, observer: Arc<ObserverHub>) -> Self {
-        ShellHandle {
+    pub fn start(config: ShellConfig) -> anyhow::Result<Self> {
+        let socket_path = config
+            .ipc_socket
+            .unwrap_or_else(crate::ipc::server::ipc_socket_path);
+        let wl_sock_name = config.wayland_socket.unwrap_or_else(|| {
+            let count = WL_SOCK_COUNTER.fetch_add(1, Ordering::SeqCst);
+            format!("wayland-twm-{}-{}", std::process::id(), count)
+        });
+
+        let mut initial_state = ShellState::new();
+        initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
+        initial_state.wayland_socket = Some(wl_sock_name.clone());
+        initial_state.backend_mode = config.backend_mode;
+        crate::telemetry::init_session(config.backend_mode, &initial_state.layout);
+        crate::telemetry::inc("feature.wm.session_start");
+
+        let state = Arc::new(Mutex::new(initial_state));
+        let observer = Arc::new(ObserverHub::new());
+
+        let ipc_server = match IpcServer::start_at(
+            socket_path,
+            Arc::clone(&state),
+            Arc::clone(&observer),
+        ) {
+            Ok(srv) => {
+                info!("IPC server started successfully.");
+                Some(srv)
+            }
+            Err(e) => {
+                error!("Failed to start IPC server: {e}");
+                None
+            }
+        };
+
+        let wayland_server = WaylandServer::new(
+            &wl_sock_name,
+            Arc::clone(&state),
+            Arc::clone(&observer),
+            config.backend_mode,
+        )
+        .context("failed to initialize Wayland compositor")?;
+        info!("Wayland compositor initialized successfully.");
+
+        Ok(ShellHandle {
             state,
             observer,
-            ipc_server: None,
-            wayland_server: None,
-            reloading: false,
-            request_quit: None,
+            ipc_server,
+            wayland_server: Some(wayland_server),
+            quit_flag: config.quit_flag,
+        })
+    }
+
+    pub fn tick(&mut self) {
+        if let Some(ref mut srv) = self.wayland_server {
+            if let Err(e) = srv.dispatch() {
+                error!("Wayland server stopped: {e}");
+                if let Some(ref flag) = self.quit_flag {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            let should_quit = self
+                .state
+                .lock()
+                .is_ok_and(|state| state.status == "quitting");
+            if should_quit {
+                if let Some(ref flag) = self.quit_flag {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
         }
+        crate::telemetry::maybe_flush();
     }
 }
 
 impl Drop for ShellHandle {
     fn drop(&mut self) {
-        if !self.reloading {
-            if let Ok(mut s) = self.state.lock() {
-                if !s.paused_pids.is_empty() {
-                    crate::power::resume_clients(&s.paused_pids);
-                    s.paused_pids.clear();
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HandoffState — serialised across a reload boundary (C ABI)
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-pub struct HandoffState {
-    /// Pointer to UTF-8 JSON bytes (allocated via libc::malloc)
-    pub data: *mut libc::c_char,
-    /// Length of UTF-8 JSON bytes (excluding null terminator)
-    pub len: usize,
-    pub request_quit: Option<extern "C" fn()>,
-}
-
-// ---------------------------------------------------------------------------
-// Host-side state pointer forwarded from twm-host (must match host ABI)
-// ---------------------------------------------------------------------------
-
-#[repr(C)]
-pub struct HostState {
-    pub backend_mode: u32,
-    pub wayland_socket: *const std::os::raw::c_char,
-    pub ipc_socket: *const std::os::raw::c_char,
-    pub request_quit: Option<extern "C" fn()>,
-}
-
-// ---------------------------------------------------------------------------
-// FFI exports
-// ---------------------------------------------------------------------------
-
-/// Initialise the shell after dlopen.
-///
-/// # Safety
-/// `host_ptr` must be a valid `*mut HostState` created by twm-host and kept
-/// alive for the lifetime of the returned handle.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_init(host_ptr: *mut HostState) -> *mut ShellHandle {
-    init_shell_logger();
-
-    if host_ptr.is_null() {
-        error!("twm_shell_init called with null host_ptr");
-        return std::ptr::null_mut();
-    }
-
-    info!("twm_shell_init called");
-
-    let backend_mode = unsafe { (*host_ptr).backend_mode };
-
-    let explicit_ipc_path: Option<std::path::PathBuf> =
-        if !unsafe { (*host_ptr).ipc_socket }.is_null() {
-            let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).ipc_socket) };
-            cstr.to_str().ok().map(std::path::PathBuf::from)
-        } else {
-            None
-        };
-    let socket_path = explicit_ipc_path.unwrap_or_else(crate::ipc::server::ipc_socket_path);
-
-    let explicit_wl_sock: Option<String> = if !unsafe { (*host_ptr).wayland_socket }.is_null() {
-        let cstr = unsafe { std::ffi::CStr::from_ptr((*host_ptr).wayland_socket) };
-        cstr.to_str().ok().map(String::from)
-    } else {
-        None
-    };
-    let wl_sock_name = explicit_wl_sock.unwrap_or_else(|| {
-        let count = WL_SOCK_COUNTER.fetch_add(1, Ordering::SeqCst);
-        format!("wayland-twm-{}-{}", std::process::id(), count)
-    });
-
-    let mut initial_state = ShellState::new();
-    initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
-    initial_state.wayland_socket = Some(wl_sock_name.clone());
-    initial_state.backend_mode = backend_mode;
-    crate::telemetry::init_session(backend_mode, &initial_state.layout);
-    crate::telemetry::inc("feature.wm.session_start");
-
-    let state = Arc::new(Mutex::new(initial_state));
-    let observer = Arc::new(ObserverHub::new());
-
-    let mut handle = Box::new(ShellHandle::new(Arc::clone(&state), Arc::clone(&observer)));
-    handle.request_quit = unsafe { (*host_ptr).request_quit };
-
-    // Start IPC server at resolved socket path
-    match IpcServer::start_at(socket_path, Arc::clone(&state), Arc::clone(&observer)) {
-        Ok(srv) => {
-            handle.ipc_server = Some(srv);
-            info!("IPC server started successfully.");
-        }
-        Err(e) => {
-            error!("Failed to start IPC server: {e}");
-        }
-    }
-
-    // Initialize WaylandServer
-    match WaylandServer::new(
-        &wl_sock_name,
-        Arc::clone(&state),
-        Arc::clone(&observer),
-        backend_mode,
-    ) {
-        Ok(srv) => {
-            let srv_ptr = Box::into_raw(Box::new(srv));
-            handle.wayland_server = Some(srv_ptr);
-            if let Ok(mut s) = state.lock() {
-                s.wayland_server_ptr = srv_ptr as usize;
-            }
-            info!("Wayland compositor initialized successfully.");
-        }
-        Err(e) => {
-            error!("Failed to initialize Wayland compositor: {e}");
-            return std::ptr::null_mut();
-        }
-    }
-
-    // Notify subscribers that shell is live
-    observer.broadcast(TwmEvent::HotReload {
-        status: "init".to_string(),
-        duration_ms: 0,
-        clients_preserved: 0,
-    });
-
-    Box::into_raw(handle)
-}
-
-/// Drive one event-loop iteration.
-///
-/// # Safety
-/// `handle` must be a valid non-null pointer returned by `twm_shell_init` or
-/// `twm_shell_resume` and not yet freed.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_tick(handle: *mut ShellHandle) {
-    if handle.is_null() {
-        return;
-    }
-    let handle_ref = unsafe { &mut *handle };
-    if let Some(srv_ptr) = handle_ref.wayland_server {
-        if !srv_ptr.is_null() {
-            let srv = unsafe { &mut *srv_ptr };
-            if let Err(e) = srv.dispatch() {
-                error!("Wayland server stopped: {e}");
-                if let Some(request_quit) = handle_ref.request_quit {
-                    request_quit();
-                }
-            }
-            let should_quit = handle_ref
-                .state
-                .lock()
-                .is_ok_and(|state| state.status == "quitting");
-            if should_quit {
-                if let Some(request_quit) = handle_ref.request_quit {
-                    request_quit();
-                }
-            }
-        }
-    }
-    crate::telemetry::maybe_flush();
-}
-
-/// Serialise state for handoff across a reload.
-///
-/// Caller (twm-host) is responsible for eventually calling either
-/// `twm_shell_resume` (which consumes it) or `twm_shell_drop_handoff`.
-///
-/// # Safety
-/// `handle` must be a valid non-null pointer. After this call the handle is
-/// *still valid* — the host drops it via `twm_shell_drop` after unloading.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_handoff(handle: *mut ShellHandle) -> *mut HandoffState {
-    if handle.is_null() {
-        return std::ptr::null_mut();
-    }
-    let started = std::time::Instant::now();
-    let handle_ref = unsafe { &mut *handle };
-    // Mark reloading so twm_shell_drop does NOT drop the live WaylandServer
-    handle_ref.reloading = true;
-
-    let mut state_snapshot = match handle_ref.state.lock() {
-        Ok(s) => s.clone(),
-        Err(e) => {
-            error!("Failed to lock state for handoff: {e}");
-            return std::ptr::null_mut();
-        }
-    };
-    state_snapshot.abi_version = shell_abi_version();
-
-    let json = match serde_json::to_string(&state_snapshot) {
-        Ok(j) => j,
-        Err(e) => {
-            error!("Failed to serialise state for handoff: {e}");
-            return std::ptr::null_mut();
-        }
-    };
-
-    info!("State serialised for handoff ({} bytes).", json.len());
-
-    let bytes = json.into_bytes();
-    let len = bytes.len();
-    let ptr = unsafe { libc::malloc(len + 1) as *mut u8 };
-    if ptr.is_null() {
-        error!("Failed to malloc buffer for handoff state");
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len);
-        *ptr.add(len) = 0;
-    }
-
-    let handoff = unsafe { libc::malloc(std::mem::size_of::<HandoffState>()) as *mut HandoffState };
-    if handoff.is_null() {
-        unsafe { libc::free(ptr as *mut libc::c_void) };
-        error!("Failed to malloc HandoffState struct");
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        (*handoff).data = ptr as *mut libc::c_char;
-        (*handoff).len = len;
-        (*handoff).request_quit = handle_ref.request_quit;
-    }
-    crate::telemetry::record_latency_us(
-        "reload.handoff",
-        started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-    );
-    crate::telemetry::flush_now();
-    handoff
-}
-
-/// Cancel a handoff and restore the normal shutdown state.
-///
-/// Called by twm-host if loading the replacement library fails during hot-reload.
-///
-/// # Safety
-/// `handle` must be a valid non-null pointer returned by `twm_shell_init` or
-/// `twm_shell_resume`.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_cancel_handoff(handle: *mut ShellHandle) {
-    if handle.is_null() {
-        return;
-    }
-    let handle_ref = unsafe { &mut *handle };
-    handle_ref.reloading = false;
-    info!("Handoff cancelled; restored normal shutdown state on shell handle.");
-}
-
-/// Deserialise handoff state and return a live handle.
-///
-/// Consumes `state` — frees the C-allocated HandoffState and its buffer.
-///
-/// # Safety
-/// `state` must be a valid non-null `*mut HandoffState` from `twm_shell_handoff`.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_resume(state: *mut HandoffState) -> *mut ShellHandle {
-    init_shell_logger();
-    let resume_started = std::time::Instant::now();
-
-    if state.is_null() {
-        error!("twm_shell_resume called with null state");
-        return std::ptr::null_mut();
-    }
-
-    let (json_str, data_ptr, request_quit) = unsafe {
-        let handoff = &*state;
-        let slice = std::slice::from_raw_parts(handoff.data as *const u8, handoff.len);
-        let s = std::str::from_utf8(slice).map(String::from);
-        (s, handoff.data, handoff.request_quit)
-    };
-
-    unsafe {
-        if !data_ptr.is_null() {
-            libc::free(data_ptr as *mut libc::c_void);
-        }
-        libc::free(state as *mut libc::c_void);
-    }
-
-    let mut shell_state: ShellState = match json_str {
-        Ok(ref s) => match serde_json::from_str(s) {
-            Ok(st) => st,
-            Err(e) => {
-                error!("Failed to deserialise handoff state: {e}; starting fresh.");
-                ShellState::new()
-            }
-        },
-        Err(e) => {
-            error!("Handoff state UTF-8 decode error: {e}; starting fresh.");
-            ShellState::new()
-        }
-    };
-    if !check_handoff_abi(&shell_state) {
-        error!(
-            "Hot-reload ABI version mismatch (handoff={:#x}, current={:#x}); refusing live WaylandServer reattach.",
-            shell_state.abi_version,
-            shell_abi_version()
-        );
-        return std::ptr::null_mut();
-    }
-    shell_state.abi_version = shell_abi_version();
-    shell_state.reload_count += 1;
-    crate::telemetry::init_session(shell_state.backend_mode, &shell_state.layout);
-    crate::telemetry::inc("feature.wm.hot_reload");
-    shell_state.bar.close_button_rect = [shell_state.output_size[0] - 25, 2, 22, 20];
-    info!(
-        "Resumed after hot-reload #{} (prev active_tags={:b}, windows={})",
-        shell_state.reload_count,
-        shell_state.active_tags,
-        shell_state.windows.len()
-    );
-
-    let socket_path = shell_state
-        .socket_path
-        .as_ref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(crate::ipc::server::ipc_socket_path);
-
-    let wayland_server_ptr = shell_state.wayland_server_ptr;
-    let gpu_active = shell_state.gpu_backend_active;
-
-    let state_arc = Arc::new(Mutex::new(shell_state));
-    let observer = Arc::new(ObserverHub::new());
-
-    let mut handle = Box::new(ShellHandle::new(
-        Arc::clone(&state_arc),
-        Arc::clone(&observer),
-    ));
-    handle.request_quit = request_quit;
-
-    // Reattach live WaylandServer if preserved across reload
-    if wayland_server_ptr != 0 {
-        if gpu_active {
-            // Re-populate Smithay's per-.so EGL FFI table before touching live
-            // EGLContext/EGLDisplay/GlesRenderer objects owned by WaylandServer.
-            if let Err(e) = smithay::backend::egl::ffi::make_sure_egl_is_loaded() {
-                error!("Failed to load EGL FFI symbols during hot-reload resume: {e:?}");
-            }
-        }
-        let srv_ptr = wayland_server_ptr as *mut WaylandServer;
-        unsafe {
-            (*srv_ptr).reattach_shell_state(Arc::clone(&state_arc), Arc::clone(&observer));
-        }
-        handle.wayland_server = Some(srv_ptr);
-        info!("WaylandServer successfully reattached after hot-reload.");
-    }
-
-    match IpcServer::start_at(socket_path, Arc::clone(&state_arc), Arc::clone(&observer)) {
-        Ok(srv) => {
-            handle.ipc_server = Some(srv);
-        }
-        Err(e) => {
-            error!("IPC server failed to start after reload: {e}");
-        }
-    }
-
-    // Notify subscribers
-    let clients_preserved = state_arc
-        .lock()
-        .map(|s| s.windows.len() as u32)
-        .unwrap_or(0);
-    observer.broadcast(TwmEvent::HotReload {
-        status: "success".to_string(),
-        duration_ms: 0,
-        clients_preserved,
-    });
-    crate::telemetry::record_latency_us(
-        "reload.resume",
-        resume_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-    );
-
-    Box::into_raw(handle)
-}
-
-/// Process an input event injected from the host.
-///
-/// # Safety
-/// `handle` must be a valid non-null pointer. `code` must be a valid null-terminated C string.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_input_event(
-    handle: *mut ShellHandle,
-    device: u32, // 0: gamepad, 1: keyboard, 2: pointer
-    code: *const libc::c_char,
-    value: f64,
-) {
-    if handle.is_null() || code.is_null() {
-        return;
-    }
-
-    let handle_ref = unsafe { &*handle };
-    let code_str = unsafe { std::ffi::CStr::from_ptr(code) }.to_string_lossy();
-
-    if let Ok(mut state) = handle_ref.state.lock() {
-        match device {
-            0 => {
-                // Gamepad
-                if let Err(e) = crate::input::process_gamepad_event(
-                    &mut state,
-                    &handle_ref.observer,
-                    &code_str,
-                    value,
-                ) {
-                    error!("Gamepad event error: {e}");
-                }
-            }
-            1 if value > 0.5 => {
-                let parts: Vec<_> = code_str.split('+').collect();
-                let has = |modifier: &str| parts.iter().any(|part| part.eq_ignore_ascii_case(modifier));
-                let key = parts.last().copied().unwrap_or(code_str.as_ref());
-                let modifiers = crate::input::KeyModifiers::new(
-                    has("super") || has("logo"),
-                    has("ctrl"),
-                    has("shift"),
-                    has("alt"),
-                );
-                crate::input::process_key_event(
-                    &mut state,
-                    &handle_ref.observer,
-                    key,
-                    modifiers,
-                );
-            }
-            // Pointer event injection requires coordinates and a button state;
-            // physical pointer events are routed by the Wayland backend.
-            _ => {}
-        }
-    }
-}
-
-/// Free a `HandoffState` that was not consumed by `twm_shell_resume`.
-///
-/// # Safety
-/// `state` must be a valid non-null pointer from `twm_shell_handoff` that has
-/// not already been passed to `twm_shell_resume`.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_drop_handoff(state: *mut HandoffState) {
-    if state.is_null() {
-        return;
-    }
-    unsafe {
-        if !(*state).data.is_null() {
-            libc::free((*state).data as *mut libc::c_void);
-        }
-        libc::free(state as *mut libc::c_void);
-    }
-}
-
-/// Clean up shell shutdown.
-///
-/// # Safety
-/// `handle` must be a valid non-null pointer returned by `twm_shell_init` or
-/// `twm_shell_resume` and not yet freed.
-#[no_mangle]
-pub unsafe extern "C" fn twm_shell_drop(handle: *mut ShellHandle) {
-    if handle.is_null() {
-        return;
-    }
-    let handle = Box::from_raw(handle);
-    if !handle.reloading {
         crate::telemetry::inc("feature.wm.session_end");
         crate::telemetry::flush_now();
-        if let Some(srv_ptr) = handle.wayland_server {
-            if !srv_ptr.is_null() {
-                let _ = Box::from_raw(srv_ptr);
+        if let Ok(mut s) = self.state.lock() {
+            if !s.paused_pids.is_empty() {
+                crate::power::resume_clients(&s.paused_pids);
+                s.paused_pids.clear();
             }
         }
-    }
-    drop(handle);
-}
-
-#[cfg(test)]
-mod abi_tests {
-    use super::*;
-
-    #[test]
-    fn handoff_abi_check_rejects_mismatched_live_pointer() {
-        let mut state = ShellState::new();
-        assert_eq!(state.abi_version, shell_abi_version());
-        assert!(check_handoff_abi(&state));
-
-        state.wayland_server_ptr = 0xdead_beef;
-        assert!(check_handoff_abi(&state));
-
-        state.abi_version ^= 1;
-        assert!(!check_handoff_abi(&state));
-
-        state.wayland_server_ptr = 0;
-        assert!(check_handoff_abi(&state));
+        drop(self.wayland_server.take());
     }
 }

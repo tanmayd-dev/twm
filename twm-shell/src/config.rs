@@ -2,7 +2,7 @@
 //!
 //! All compositor configuration is read-only at compile time (dwm-style).
 //! To change any setting, edit this file (or `input/keyboard.rs`, `ui/*.rs`)
-//! and rebuild + hot-reload `libtwm_shell.so` via `twmctl reload` or `SIGUSR1`.
+//! and rebuild.
 
 // ---------------------------------------------------------------------------
 // Modifier key
@@ -85,6 +85,8 @@ pub const REPEAT_RATE: i32 = 40;
 pub const FOCUS_FOLLOWS_MOUSE: bool = true;
 /// Enable natural (reverse) scrolling on touchpads/mice that support it.
 pub const NATURAL_SCROLL: bool = true;
+/// Minimum horizontal 3-finger swipe distance (logical units) to switch workspace.
+pub const SWIPE_WORKSPACE_THRESHOLD: f64 = 45.0;
 /// Enable tap-to-click on touchpads.
 pub const TAP_TO_CLICK: bool = true;
 /// Pointer acceleration profile (`"adaptive"` or `"flat"`).
@@ -170,10 +172,3 @@ pub const IPC_SOCKET_FALLBACK: &str = "/tmp/twm-ipc.sock";
 pub const BATTERY_ALERT_THRESHOLD: u32 = 15;
 /// Game-mode activation debounce period in seconds.
 pub const GAME_MODE_DEBOUNCE_SECS: u64 = 3;
-
-// ---------------------------------------------------------------------------
-// Hot Reload
-// ---------------------------------------------------------------------------
-
-/// Signal used to request a hot-reload (SIGUSR1 = 10).
-pub const HOT_RELOAD_SIGNAL: i32 = nix::libc::SIGUSR1;

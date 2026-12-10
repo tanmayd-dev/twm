@@ -5,18 +5,16 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
 bindir="$prefix/bin"
-libdir="$prefix/lib"
 sessionsdir="$prefix/share/wayland-sessions"
 scriptsdir="$prefix/share/twm/scripts"
 
 cd "$root"
 cargo build --release --workspace
-install -d "$bindir" "$libdir" "$sessionsdir" "$scriptsdir"
+install -d "$bindir" "$sessionsdir" "$scriptsdir"
 install -m 0755 target/release/twm-host "$bindir/twm-host"
 install -m 0755 target/release/twmctl "$bindir/twmctl"
-install -m 0644 target/release/libtwm_shell.so "$libdir/libtwm_shell.so"
-# Remove any legacy .so next to twm-host that would shadow $libdir/libtwm_shell.so
-rm -f "$bindir/libtwm_shell.so"
+# Remove any legacy libtwm_shell.so from earlier hot-reload installs
+rm -f "$bindir/libtwm_shell.so" "$prefix/lib/libtwm_shell.so"
 install -m 0755 scripts/starttwm "$bindir/starttwm"
 install -m 0755 scripts/twm-screenshot "$bindir/twm-screenshot"
 for mod_script in scripts/modules/*; do

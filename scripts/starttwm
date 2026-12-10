@@ -13,16 +13,10 @@ export COLOR_SCHEME="${COLOR_SCHEME:-prefer-dark}"
 export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-qt5ct}"
 export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-Fusion}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-install_prefix="$(dirname -- "$script_dir")"
-default_shell_lib="$install_prefix/lib/libtwm_shell.so"
 default_host="$script_dir/twm-host"
 if [[ ! -x "$default_host" ]]; then
     default_host="$HOME/.local/bin/twm-host"
 fi
-if [[ ! -r "$default_shell_lib" ]]; then
-    default_shell_lib="$HOME/.local/lib/libtwm_shell.so"
-fi
-export TWM_SHELL_LIB="${TWM_SHELL_LIB:-$default_shell_lib}"
 
 # Display managers normally provide this. Keep a private runtime directory for
 # manual starts, with the permissions required by Wayland.
@@ -34,10 +28,6 @@ fi
 host="${TWM_HOST_BIN:-$default_host}"
 if [[ ! -x "$host" ]]; then
     echo "starttwm: twm-host is not installed at $host; run scripts/install.sh" >&2
-    exit 127
-fi
-if [[ ! -r "$TWM_SHELL_LIB" ]]; then
-    echo "starttwm: shell library not found at $TWM_SHELL_LIB; run scripts/install.sh" >&2
     exit 127
 fi
 
@@ -57,12 +47,12 @@ done
 # fi
 
 if (( backend_selected )); then
-    exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"
+    exec "$host" "$@"
 else
     # Keep nested launches inside an existing graphical session by default.
     if [[ -z "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" && -t 0 ]]; then
-        exec "$host" --shell-lib "$TWM_SHELL_LIB" "$@"
+        exec "$host" "$@"
     else
-        exec "$host" --winit --shell-lib "$TWM_SHELL_LIB" "$@"
+        exec "$host" --winit "$@"
     fi
 fi

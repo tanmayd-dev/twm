@@ -53,14 +53,10 @@ fn test_e2e_full_validation() -> Result<()> {
     }
     host.twmctl(&["dispatch", "set-layout", "tile"])?;
 
-    // Keep two real Wayland connections live over repeated state handoffs.
-    for _ in 0..3 {
-        host.reload()?;
-        let live = host.twmctl(&["get", "windows"])?;
-        assert_eq!(live.as_array().map(Vec::len), Some(2));
-        first.roundtrip()?;
-        second.roundtrip()?;
-    }
+    let live = host.twmctl(&["get", "windows"])?;
+    assert_eq!(live.as_array().map(Vec::len), Some(2));
+    first.roundtrip()?;
+    second.roundtrip()?;
 
     // Gamepad modal mode, analog delta, and a radial menu action.
     host.twmctl(&["inject", "gamepad", "BTN_MODE", "1"])?;

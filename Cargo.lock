@@ -1950,12 +1950,12 @@ dependencies = [
  "clap",
  "env_logger",
  "libc",
- "libloading",
  "log",
  "nix",
  "serde",
  "serde_json",
  "smithay",
+ "twm-shell",
 ]
 
 [[package]]

@@ -69,8 +69,6 @@ enum Command {
         #[command(subcommand)]
         action: Option<SysmenuSubcommand>,
     },
-    /// Trigger a zero-downtime hot reload
-    Reload,
     /// Gracefully quit the compositor
     Quit,
     /// Subscribe to live event stream (blocks until Ctrl-C / server disconnect)
@@ -587,10 +585,6 @@ fn main() -> Result<()> {
         }
 
         // ---- Lifecycle ----
-        Command::Reload => {
-            let resp = send_request(&sock, "reload", json!({}))?;
-            pretty_print(&resp);
-        }
         Command::Quit => {
             let resp = send_request(&sock, "quit", json!({}))?;
             pretty_print(&resp);

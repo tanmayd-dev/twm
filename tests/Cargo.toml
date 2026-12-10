@@ -19,10 +19,6 @@ name = "test_ipc"
 path = "src/test_ipc.rs"
 
 [[test]]
-name = "test_reload"
-path = "src/test_reload.rs"
-
-[[test]]
 name = "test_headless_clients"
 path = "src/test_headless_clients.rs"
 

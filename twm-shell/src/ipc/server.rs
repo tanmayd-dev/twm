@@ -539,13 +539,6 @@ fn dispatch_request(
             Err(err_msg) => Err(ErrorResponse::err(id, -32602, err_msg)),
         },
 
-        method::RELOAD => {
-            info!("IPC reload request received — sending SIGUSR1 to self.");
-            let pid = nix::unistd::getpid();
-            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGUSR1);
-            Ok(Response::ok(id, json!({"success": true})))
-        }
-
         method::QUIT => {
             info!("IPC quit request received — sending SIGTERM to self.");
             if let Ok(mut s) = state.lock() {

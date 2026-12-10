@@ -187,28 +187,6 @@ fn test_gamepad_and_tablet_full_suite() -> Result<()> {
     assert_eq!(metrics["tablet"]["cursor"], serde_json::json!([900.0, 700.0]));
     assert_eq!(metrics["gamepad"]["mode"], "wm");
 
-    // -----------------------------------------------------------------------
-    // Step 10: Verify hot reload preserves gamepad mode and tablet configuration
-    // -----------------------------------------------------------------------
-    host.reload()?;
-
-    let state_after_reload = host.twmctl(&["get", "state"])?;
-    assert_eq!(
-        state_after_reload["gamepad_mode"], "wm",
-        "gamepad_mode must be preserved across hot reload"
-    );
-    assert_eq!(
-        state_after_reload["tablet_confined"], true,
-        "tablet_confined must be preserved across hot reload"
-    );
-
-    let windows_after_reload = host.twmctl(&["get", "windows"])?;
-    assert_eq!(
-        windows_after_reload.as_array().unwrap().len(),
-        1,
-        "Client window must be preserved across hot reload"
-    );
-
     client2.unmap_and_close()?;
     Ok(())
 }
