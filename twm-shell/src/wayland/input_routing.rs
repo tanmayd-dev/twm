@@ -4,16 +4,24 @@ use super::scene::{collect_layer_surfaces, ordered_visible_slots, point_in_rect}
 use super::{ActiveKeyRepeat, WaylandState};
 use log::{debug, error};
 use std::time::{Duration, Instant};
+use crate::ipc::observer::TwmEvent;
 use smithay::{
-    backend::input::{Axis, AxisSource, Event, InputBackend, PointerAxisEvent},
+    backend::input::{
+        Axis, AxisSource, Event, GestureBeginEvent, GestureEndEvent, GesturePinchUpdateEvent as _,
+        GestureSwipeUpdateEvent as _, InputBackend, PointerAxisEvent,
+    },
     desktop::{utils::under_from_surface_tree, PopupManager, WindowSurfaceType},
     input::{
         keyboard::{keysyms, FilterResult},
-        pointer::AxisFrame,
+        pointer::{
+            AxisFrame, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent,
+        },
     },
     output::Output,
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point},
+    utils::{Logical, Point, SERIAL_COUNTER},
     wayland::{compositor, shell::{wlr_layer::Layer as WlrLayer, xdg::SurfaceCachedState}},
 };
 
@@ -165,7 +173,19 @@ pub(super) fn process_keyboard_key(
 fn is_repeatable_compositor_key(name: &str, overlay_open: bool) -> bool {
     if matches!(
         name,
-        "up" | "down" | "left" | "right" | "tab" | "backspace" | "j" | "k" | "h" | "l"
+        "up" | "down"
+            | "left"
+            | "right"
+            | "tab"
+            | "backspace"
+            | "j"
+            | "k"
+            | "h"
+            | "l"
+            | "xf86audioraisevolume"
+            | "xf86audiolowervolume"
+            | "xf86monbrightnessup"
+            | "xf86monbrightnessdown"
     ) {
         return true;
     }
@@ -382,5 +402,255 @@ pub(super) fn surface_geometry_offset(surface: &WlSurface) -> Point<i32, Logical
             .map(|geometry| geometry.loc)
             .unwrap_or_default()
     })
+}
+
+/// Tracks an active compositor-intercepted 3-finger touchpad swipe gesture.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SwipeGestureState {
+    pub(super) dx: f64,
+    pub(super) dy: f64,
+    pub(super) triggered: bool,
+}
+
+/// Returns `Some(1)` (next workspace) or `Some(-1)` (previous workspace) when a
+/// horizontal 3-finger swipe crosses the threshold, respecting natural scroll direction.
+fn swipe_workspace_step(dx: f64, dy: f64, natural_scroll: bool) -> Option<isize> {
+    let abs_x = dx.abs();
+    let abs_y = dy.abs();
+    if abs_x < crate::config::SWIPE_WORKSPACE_THRESHOLD || abs_x <= abs_y * 1.2 {
+        return None;
+    }
+    let next_workspace = if natural_scroll { dx < 0.0 } else { dx > 0.0 };
+    Some(if next_workspace { 1 } else { -1 })
+}
+
+/// Switch the active workspace tag by `step` (+1 next, -1 prev), wrapping around `1..=NUM_TAGS`.
+pub(super) fn switch_workspace_step(state: &mut WaylandState, step: isize) {
+    if state.session_locked {
+        return;
+    }
+    let changed = if let Ok(mut shell) = state.shell_state.lock() {
+        let num_tags = crate::config::NUM_TAGS as isize;
+        let current_num = if shell.active_tags.count_ones() == 1 {
+            shell.active_tags.trailing_zeros() as isize + 1
+        } else {
+            1
+        };
+        let target_num = ((current_num - 1 + step).rem_euclid(num_tags) + 1) as u32;
+        let previous = shell.active_tags;
+        let next = 1u32 << (target_num - 1);
+        if previous != next {
+            shell.active_tags = next;
+            state.observer.broadcast(TwmEvent::TagChanged {
+                previous,
+                current: next,
+            });
+            crate::wm::update_focus(&mut shell, &state.observer, None);
+            crate::wm::recompute_current_layout(&mut shell);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        state.sync_seat_focus();
+        state.route_pointer_focus_only();
+        state.needs_render = true;
+    }
+}
+
+pub(super) fn handle_gesture_swipe_begin<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GestureSwipeBeginEvent,
+) {
+    if event.fingers() == 3 && !state.session_locked {
+        state.swipe_gesture = Some(SwipeGestureState::default());
+        return;
+    }
+    state.swipe_gesture = None;
+    state.route_pointer_focus_only();
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_swipe_begin(
+            state,
+            &GestureSwipeBeginEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: event.time_msec(),
+                fingers: event.fingers(),
+            },
+        );
+    }
+}
+
+pub(super) fn handle_gesture_swipe_update<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GestureSwipeUpdateEvent,
+) {
+    if let Some(ref mut swipe) = state.swipe_gesture {
+        swipe.dx += event.delta_x();
+        swipe.dy += event.delta_y();
+        if !swipe.triggered {
+            if let Some(step) =
+                swipe_workspace_step(swipe.dx, swipe.dy, crate::config::NATURAL_SCROLL)
+            {
+                swipe.triggered = true;
+                switch_workspace_step(state, step);
+            }
+        }
+        return;
+    }
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_swipe_update(
+            state,
+            &GestureSwipeUpdateEvent {
+                time: event.time_msec(),
+                delta: event.delta(),
+            },
+        );
+    }
+}
+
+pub(super) fn handle_gesture_swipe_end<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GestureSwipeEndEvent,
+) {
+    if let Some(swipe) = state.swipe_gesture.take() {
+        if !event.cancelled() && !swipe.triggered {
+            if let Some(step) =
+                swipe_workspace_step(swipe.dx, swipe.dy, crate::config::NATURAL_SCROLL)
+            {
+                switch_workspace_step(state, step);
+            }
+        }
+        return;
+    }
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_swipe_end(
+            state,
+            &GestureSwipeEndEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: event.time_msec(),
+                cancelled: event.cancelled(),
+            },
+        );
+    }
+}
+
+pub(super) fn forward_gesture_pinch_begin<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GesturePinchBeginEvent,
+) {
+    state.route_pointer_focus_only();
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_pinch_begin(
+            state,
+            &GesturePinchBeginEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: event.time_msec(),
+                fingers: event.fingers(),
+            },
+        );
+    }
+}
+
+pub(super) fn forward_gesture_pinch_update<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GesturePinchUpdateEvent,
+) {
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_pinch_update(
+            state,
+            &GesturePinchUpdateEvent {
+                time: event.time_msec(),
+                delta: event.delta(),
+                scale: event.scale(),
+                rotation: event.rotation(),
+            },
+        );
+    }
+}
+
+pub(super) fn forward_gesture_pinch_end<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GesturePinchEndEvent,
+) {
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_pinch_end(
+            state,
+            &GesturePinchEndEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: event.time_msec(),
+                cancelled: event.cancelled(),
+            },
+        );
+    }
+}
+
+pub(super) fn forward_gesture_hold_begin<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GestureHoldBeginEvent,
+) {
+    state.route_pointer_focus_only();
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_hold_begin(
+            state,
+            &GestureHoldBeginEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: event.time_msec(),
+                fingers: event.fingers(),
+            },
+        );
+    }
+}
+
+pub(super) fn forward_gesture_hold_end<B: InputBackend>(
+    state: &mut WaylandState,
+    event: B::GestureHoldEndEvent,
+) {
+    if let Some(pointer) = state.seat.get_pointer() {
+        pointer.gesture_hold_end(
+            state,
+            &GestureHoldEndEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: event.time_msec(),
+                cancelled: event.cancelled(),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::swipe_workspace_step;
+
+    #[test]
+    fn swipe_natural_scroll_direction() {
+        // Swiping fingers left (dx < 0) pulls the next workspace into view (+1)
+        assert_eq!(swipe_workspace_step(-60.0, 5.0, true), Some(1));
+        // Swiping fingers right (dx > 0) pulls the previous workspace into view (-1)
+        assert_eq!(swipe_workspace_step(60.0, -5.0, true), Some(-1));
+    }
+
+    #[test]
+    fn swipe_non_natural_scroll_direction() {
+        assert_eq!(swipe_workspace_step(60.0, 0.0, false), Some(1));
+        assert_eq!(swipe_workspace_step(-60.0, 0.0, false), Some(-1));
+    }
+
+    #[test]
+    fn swipe_ignores_below_threshold_or_vertical() {
+        assert_eq!(swipe_workspace_step(20.0, 0.0, true), None);
+        assert_eq!(swipe_workspace_step(50.0, 60.0, true), None);
+    }
+
+    #[test]
+    fn volume_and_brightness_keys_are_repeatable() {
+        assert!(super::is_repeatable_compositor_key("xf86audiolowervolume", false));
+        assert!(super::is_repeatable_compositor_key("xf86audioraisevolume", false));
+        assert!(super::is_repeatable_compositor_key("xf86monbrightnessdown", false));
+        assert!(super::is_repeatable_compositor_key("xf86monbrightnessup", false));
+        assert!(!super::is_repeatable_compositor_key("xf86audiomute", false));
+    }
 }
 
