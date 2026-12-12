@@ -4,8 +4,8 @@
 //! - Slice 0: Close (closes focused window)
 //! - Slice 1: Float (toggle floating state)
 //! - Slice 2: Fullscreen (toggle fullscreen state)
-//! - Slice 3: Master (promote window to master)
-//! - Slice 4: Tile (reset to default tile layout)
+//! - Slice 3: Move Next (move focused window to next workspace tag)
+//! - Slice 4: Move Prev (move focused window to previous workspace tag)
 //! - Slice 5: Tag Next (switch to next workspace tag)
 //! - Slice 6: Tag Prev (switch to previous workspace tag)
 //! - Slice 7: Spotlight (toggle spotlight HUD)
@@ -20,8 +20,8 @@ pub const RADIAL_SLICES: [&str; 8] = [
     "Close",
     "Float",
     "Fullscreen",
-    "Master",
-    "Tile",
+    "Move Next",
+    "Move Prev",
     "Tag Next",
     "Tag Prev",
     "Spotlight",
@@ -91,6 +91,52 @@ impl RadialMenuState {
     }
 }
 
+fn single_tag_number(tags: u32) -> Option<u32> {
+    (tags.count_ones() == 1).then(|| tags.trailing_zeros() + 1)
+}
+
+fn step_tag_number(current: u32, delta: i32) -> u32 {
+    let idx = (current.clamp(1, 9) - 1) as i32;
+    ((idx + delta).rem_euclid(9) + 1) as u32
+}
+
+fn move_focused_window_by_tag_step(
+    state: &mut ShellState,
+    observer: &Arc<ObserverHub>,
+    delta: i32,
+) {
+    if state.focused_id == 0 {
+        return;
+    }
+    if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
+        let base = single_tag_number(state.active_tags)
+            .or_else(|| single_tag_number(w.tag))
+            .unwrap_or(1);
+        let target_tag = step_tag_number(base, delta);
+        w.tag = tag_to_mask(target_tag);
+    }
+    update_focus(state, observer, None);
+    recompute_current_layout(state);
+}
+
+fn switch_active_tag_by_step(
+    state: &mut ShellState,
+    observer: &Arc<ObserverHub>,
+    delta: i32,
+) {
+    let active_num = single_tag_number(state.active_tags).unwrap_or(1);
+    let target_tag = step_tag_number(active_num, delta);
+    let prev_mask = state.active_tags;
+    let new_mask = tag_to_mask(target_tag);
+    state.active_tags = new_mask;
+    observer.broadcast(TwmEvent::TagChanged {
+        previous: prev_mask,
+        current: new_mask,
+    });
+    update_focus(state, observer, None);
+    recompute_current_layout(state);
+}
+
 /// Select and execute a radial menu slice on `ShellState`.
 pub fn execute_radial_slice(
     state: &mut ShellState,
@@ -128,57 +174,20 @@ pub fn execute_radial_slice(
             recompute_current_layout(state);
         }
         3 => {
-            // Master
-            if state.focused_id != 0 {
-                let id = state.focused_id;
-                if let Some(pos) = state.windows.iter().position(|w| w.id == id) {
-                    let win = state.windows.remove(pos);
-                    state.windows.insert(0, win);
-                }
-                update_focus(state, observer, Some(id));
-                recompute_current_layout(state);
-            }
+            // Move Next (one workspace after)
+            move_focused_window_by_tag_step(state, observer, 1);
         }
         4 => {
-            // Tile
-            state.layout = "tile".to_string();
-            recompute_current_layout(state);
+            // Move Prev (one workspace before)
+            move_focused_window_by_tag_step(state, observer, -1);
         }
         5 => {
             // Tag Next
-            let active_num = if state.active_tags.count_ones() == 1 {
-                state.active_tags.trailing_zeros() + 1
-            } else {
-                1
-            };
-            let next_tag = if active_num >= 9 { 1 } else { active_num + 1 };
-            let prev_mask = state.active_tags;
-            let new_mask = tag_to_mask(next_tag);
-            state.active_tags = new_mask;
-            observer.broadcast(TwmEvent::TagChanged {
-                previous: prev_mask,
-                current: new_mask,
-            });
-            update_focus(state, observer, None);
-            recompute_current_layout(state);
+            switch_active_tag_by_step(state, observer, 1);
         }
         6 => {
             // Tag Prev
-            let active_num = if state.active_tags.count_ones() == 1 {
-                state.active_tags.trailing_zeros() + 1
-            } else {
-                1
-            };
-            let prev_tag = if active_num <= 1 { 9 } else { active_num - 1 };
-            let prev_mask = state.active_tags;
-            let new_mask = tag_to_mask(prev_tag);
-            state.active_tags = new_mask;
-            observer.broadcast(TwmEvent::TagChanged {
-                previous: prev_mask,
-                current: new_mask,
-            });
-            update_focus(state, observer, None);
-            recompute_current_layout(state);
+            switch_active_tag_by_step(state, observer, -1);
         }
         7 => {
             // Spotlight
@@ -207,5 +216,43 @@ mod tests {
 
         menu.hide();
         assert!(!menu.visible);
+    }
+
+    #[test]
+    fn test_radial_menu_move_window_prev_and_next_workspace() {
+        let mut state = ShellState::new();
+        let observer = Arc::new(ObserverHub::new());
+        state.active_tags = tag_to_mask(1);
+        state.windows.push(crate::WindowEntry {
+            id: 1,
+            title: "w1".to_string(),
+            tag: tag_to_mask(1),
+            focused: true,
+            ..Default::default()
+        });
+        state.windows.push(crate::WindowEntry {
+            id: 2,
+            title: "w2".to_string(),
+            tag: tag_to_mask(1),
+            ..Default::default()
+        });
+        state.focused_id = 1;
+
+        assert!(!RADIAL_SLICES.contains(&"Master"));
+        assert!(!RADIAL_SLICES.contains(&"Tile"));
+        assert_eq!(RADIAL_SLICES[3], "Move Next");
+        assert_eq!(RADIAL_SLICES[4], "Move Prev");
+
+        // Move focused window (id=1) to next workspace (tag 2)
+        let label = execute_radial_slice(&mut state, 3, &observer).unwrap();
+        assert_eq!(label, "Move Next");
+        assert_eq!(state.windows[0].tag, tag_to_mask(2));
+        assert_eq!(state.focused_id, 2);
+
+        // Move newly focused window (id=2) to previous workspace (tag 1 wraps to tag 9)
+        let label = execute_radial_slice(&mut state, 4, &observer).unwrap();
+        assert_eq!(label, "Move Prev");
+        assert_eq!(state.windows[1].tag, tag_to_mask(9));
+        assert_eq!(state.focused_id, 0);
     }
 }
