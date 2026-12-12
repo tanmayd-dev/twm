@@ -114,6 +114,7 @@ use crate::{ShellState, WindowEntry};
 
 pub mod cursor;
 pub mod drm;
+pub mod ext_image_copy_capture;
 pub mod grabs;
 pub mod headless_gpu;
 pub mod protocols;
@@ -194,6 +195,8 @@ pub struct WaylandState {
     pub relative_pointer_state: RelativePointerManagerState,
     pub screencopy_state: screencopy::ScreencopyManagerState,
     pub pending_screencopies: Vec<screencopy::PendingScreencopy>,
+    pub ext_capture_state: ext_image_copy_capture::ExtImageCopyCaptureState,
+    pub pending_ext_captures: Vec<ext_image_copy_capture::PendingExtCapture>,
     pub viewporter_state: ViewporterState,
     pub presentation_state: PresentationState,
     pub fractional_scale_state: FractionalScaleManagerState,
@@ -250,6 +253,7 @@ pub struct WaylandState {
     last_osk_nav_tick: Instant,
     last_gamepad_scan: Instant,
     last_input_dir_mtime: Option<std::time::SystemTime>,
+    #[allow(dead_code)]
     pub(crate) key_dispatch:
         fn(&mut ShellState, &Arc<ObserverHub>, &str, crate::input::KeyModifiers) -> bool,
     pub(crate) ui_click_dispatch: fn(&mut WaylandState, f64, f64) -> bool,
@@ -1722,6 +1726,7 @@ pub struct WaylandServer {
     pub socket_path: PathBuf,
     started_at: Instant,
     status_refresh: Arc<(Mutex<crate::StatusControl>, Condvar)>,
+    #[allow(dead_code)]
     status_shell: Arc<Mutex<Arc<Mutex<ShellState>>>>,
     pactl_pid: Arc<Mutex<Option<u32>>>,
     pub wakeup_ping: ping::Ping,
@@ -1812,6 +1817,8 @@ impl WaylandServer {
         let pointer_constraints_state = PointerConstraintsState::new::<WaylandState>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<WaylandState>(&dh);
         let screencopy_state = screencopy::ScreencopyManagerState::new::<WaylandState>(&dh);
+        let ext_capture_state =
+            ext_image_copy_capture::ExtImageCopyCaptureState::new::<WaylandState>(&dh);
         let xwayland_shell_state = XWaylandShellState::new::<WaylandState>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
@@ -1985,6 +1992,8 @@ impl WaylandServer {
             relative_pointer_state,
             screencopy_state,
             pending_screencopies: Vec::new(),
+            ext_capture_state,
+            pending_ext_captures: Vec::new(),
             viewporter_state,
             presentation_state,
             fractional_scale_state,
@@ -2315,7 +2324,7 @@ impl WaylandServer {
             wayland_state.sync_shell_outputs();
         }
 
-        if backend_mode != 1 {
+        if backend_mode == 0 || backend_mode == 2 {
             let child_wayland = std::env::var("XDG_RUNTIME_DIR")
                 .ok()
                 .and_then(|dir| {
@@ -2350,7 +2359,7 @@ impl WaylandServer {
 
         let status_shell = Arc::new(Mutex::new(Arc::clone(&shell_state)));
         let pactl_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-        if backend_mode != 1 {
+        if backend_mode == 0 || backend_mode == 2 {
             // Event-driven audio watcher: blocks in read() at 0.0% CPU until volume/sink changes.
             let audio_refresh = Arc::clone(&status_refresh);
             let audio_pid = Arc::clone(&pactl_pid);
@@ -2528,7 +2537,8 @@ impl WaylandServer {
             let want_frame = self.state.needs_render
                 || animating
                 || has_screenshot
-                || !self.state.pending_screencopies.is_empty();
+                || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty();
             let timeout = if want_frame {
                 Duration::ZERO
             } else if self.state.active_key_repeat.is_some() {
@@ -2564,6 +2574,7 @@ impl WaylandServer {
                 || animating
                 || has_screenshot
                 || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty()
             {
                 self.state.needs_render = false;
                 self.render_nested(has_screenshot)?;
@@ -2595,7 +2606,8 @@ impl WaylandServer {
             let want_frame = self.state.needs_render
                 || animating
                 || has_screenshot
-                || !self.state.pending_screencopies.is_empty();
+                || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty();
             let timeout = if want_frame {
                 let gpu = self.state.headless_gpu.as_ref().unwrap();
                 let elapsed = gpu.last_frame_at.elapsed();
@@ -2630,11 +2642,13 @@ impl WaylandServer {
             let want_frame = self.state.needs_render
                 || animating
                 || has_screenshot
-                || !self.state.pending_screencopies.is_empty();
+                || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty();
             let due = self.state.headless_gpu.as_ref().is_some_and(|gpu| {
                 gpu.last_frame_at.elapsed() >= gpu.frame_interval
                     || has_screenshot
                     || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty()
             });
             if want_frame && due {
                 self.state.needs_render = false;
@@ -2672,10 +2686,12 @@ impl WaylandServer {
             let want_frame = self.state.needs_render
                 || animating
                 || has_screenshot
-                || !self.state.pending_screencopies.is_empty();
+                || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty();
             let timeout = if (want_frame && !frame_pending)
                 || has_screenshot
                 || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty()
             {
                 Duration::ZERO
             } else if animating {
@@ -2712,6 +2728,7 @@ impl WaylandServer {
                 || animating
                 || has_screenshot
                 || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty()
             {
                 let frame_ready = self
                     .state
@@ -2742,6 +2759,11 @@ impl WaylandServer {
         // Headless test mode: clean up unsupported GPU screencopies and pump events.
         for pending in self.state.pending_screencopies.drain(..) {
             pending.frame.failed();
+        }
+        for pending in self.state.pending_ext_captures.drain(..) {
+            pending
+                .frame
+                .failed(wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason::Stopped);
         }
         if let Some(locker) = self.state.pending_lock.take() {
             locker.lock();
@@ -2776,6 +2798,7 @@ impl WaylandServer {
         let result = (|| -> Result<()> {
             let size = backend.window_size();
             let screencopies = std::mem::take(&mut self.state.pending_screencopies);
+            let ext_captures = std::mem::take(&mut self.state.pending_ext_captures);
             let elapsed = self.started_at.elapsed();
             let age = if self.state.nested_has_presented {
                 let _ = backend
@@ -2825,6 +2848,24 @@ impl WaylandServer {
                     pending.overlay_cursor,
                 );
                 screencopy::complete_screencopy(renderer, size, &copy_elements, &pending, elapsed);
+            }
+            for pending in ext_captures {
+                let copy_elements = build_scene_elements_for_output(
+                    renderer,
+                    &mut self.state,
+                    &out_clone,
+                    (0, 0),
+                    size.w,
+                    size.h,
+                    pending.overlay_cursor,
+                );
+                ext_image_copy_capture::complete_ext_capture(
+                    renderer,
+                    size,
+                    &copy_elements,
+                    &pending,
+                    elapsed,
+                );
             }
             if has_screenshot {
                 fulfill_pending_screenshot(renderer, &mut self.state, &out_clone, (0, 0), size);
@@ -2879,6 +2920,7 @@ impl WaylandServer {
         let result = (|| -> Result<()> {
             let size = gpu.size;
             let screencopies = std::mem::take(&mut self.state.pending_screencopies);
+            let ext_captures = std::mem::take(&mut self.state.pending_ext_captures);
             let elapsed = self.started_at.elapsed();
             let out_clone = self.state.output.clone();
             let elements = build_scene_elements_for_output(
@@ -2903,6 +2945,24 @@ impl WaylandServer {
                     pending.overlay_cursor,
                 );
                 screencopy::complete_screencopy(
+                    &mut gpu.renderer,
+                    size,
+                    &copy_elements,
+                    &pending,
+                    elapsed,
+                );
+            }
+            for pending in ext_captures {
+                let copy_elements = build_scene_elements_for_output(
+                    &mut gpu.renderer,
+                    &mut self.state,
+                    &out_clone,
+                    (0, 0),
+                    size.w,
+                    size.h,
+                    pending.overlay_cursor,
+                );
+                ext_image_copy_capture::complete_ext_capture(
                     &mut gpu.renderer,
                     size,
                     &copy_elements,
@@ -2951,6 +3011,7 @@ impl WaylandServer {
         let mut any_scanout = false;
         let result = (|| -> Result<()> {
             let screencopies = std::mem::take(&mut self.state.pending_screencopies);
+            let ext_captures = std::mem::take(&mut self.state.pending_ext_captures);
             let elapsed = self.started_at.elapsed();
             for pending in screencopies {
                 let target_idx = pending
@@ -2977,6 +3038,39 @@ impl WaylandServer {
                         pending.overlay_cursor,
                     );
                     screencopy::complete_screencopy(
+                        &mut physical.renderer,
+                        (w, h).into(),
+                        &copy_elements,
+                        &pending,
+                        elapsed,
+                    );
+                }
+            }
+            for pending in ext_captures {
+                let target_idx = pending
+                    .output
+                    .as_ref()
+                    .and_then(|req| {
+                        physical
+                            .outputs()
+                            .iter()
+                            .position(|o| o.output.name() == req.name())
+                    })
+                    .unwrap_or(0);
+                if let Some(out) = physical.outputs().get(target_idx) {
+                    let out_obj = out.output.clone();
+                    let out_loc = out.location;
+                    let (w, h) = out.size;
+                    let copy_elements = build_scene_elements_for_output(
+                        &mut physical.renderer,
+                        &mut self.state,
+                        &out_obj,
+                        out_loc,
+                        w,
+                        h,
+                        pending.overlay_cursor,
+                    );
+                    ext_image_copy_capture::complete_ext_capture(
                         &mut physical.renderer,
                         (w, h).into(),
                         &copy_elements,

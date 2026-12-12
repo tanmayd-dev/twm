@@ -1,6 +1,6 @@
 //! Smithay Wayland & XWayland protocol handler trait implementations for `WaylandState`.
 
-use super::{grabs, screencopy, ClientState, WaylandState};
+use super::{ext_image_copy_capture, grabs, screencopy, ClientState, WaylandState};
 use crate::ipc::observer::TwmEvent;
 use crate::WindowEntry;
 use log::debug;
@@ -613,6 +613,17 @@ impl screencopy::ScreencopyHandler for WaylandState {
     }
 }
 
+impl ext_image_copy_capture::ExtImageCopyCaptureHandler for WaylandState {
+    fn output_size(&self, output: Option<&Output>) -> Size<i32, Logical> {
+        screencopy::ScreencopyHandler::output_size(self, output)
+    }
+
+    fn queue_ext_capture(&mut self, request: ext_image_copy_capture::PendingExtCapture) {
+        self.pending_ext_captures.push(request);
+        self.needs_render = true;
+    }
+}
+
 impl XWaylandShellHandler for WaylandState {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
         &mut self.xwayland_shell_state
@@ -931,6 +942,30 @@ smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
 smithay::reexports::wayland_server::delegate_global_dispatch!(WaylandState: [
     wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1: ()
 ] => screencopy::ScreencopyManagerState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_capture_source::v1::server::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1: ()
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_global_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_capture_source::v1::server::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1: ()
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_capture_source::v1::server::ext_image_capture_source_v1::ExtImageCaptureSourceV1: ext_image_copy_capture::ExtCaptureSourceData
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1: ()
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_global_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1: ()
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1: ext_image_copy_capture::ExtCaptureSessionData
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1: ext_image_copy_capture::ExtCaptureCursorSessionData
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
+smithay::reexports::wayland_server::delegate_dispatch!(WaylandState: [
+    wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1: ext_image_copy_capture::ExtCaptureFrameData
+] => ext_image_copy_capture::ExtImageCopyCaptureState);
 
 // ---------------------------------------------------------------------------
 // Wayland Server Wrapper

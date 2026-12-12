@@ -1957,6 +1957,7 @@ dependencies = [
  "serde_json",
  "smithay",
  "tempfile",
+ "wayland-protocols",
  "wayland-protocols-wlr",
 ]
 
