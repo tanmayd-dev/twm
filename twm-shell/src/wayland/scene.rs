@@ -34,7 +34,6 @@ pub(super) struct WindowSlot {
     pub(super) geometry: [i32; 4],
     pub(super) floating: bool,
     pub(super) fullscreen: bool,
-    pub(super) focused: bool,
     pub(super) border_color: [f32; 4],
     pub(super) alpha: f32,
 }
@@ -49,7 +48,6 @@ pub(super) fn ordered_visible_slots(shell: &ShellState) -> Vec<WindowSlot> {
             geometry: w.geometry,
             floating: w.floating,
             fullscreen: w.fullscreen,
-            focused: w.focused,
             border_color: if w.focused {
                 crate::config::BORDER_FOCUSED_RGBA
             } else {
@@ -222,27 +220,29 @@ pub(super) fn build_scene_elements_for_output(
                 let bw = crate::wm::effective_border_width(&shell, tiled_count, layout_kind);
                 let fc = crate::config::BORDER_FOCUSED_RGBA;
                 let nc = crate::config::BORDER_NORMAL_RGBA;
-                for mut slot in ordered_visible_slots(&shell) {
-                    if let Some(w_ref) = shell.windows.iter().find(|w| w.id == slot.id) {
-                        let mut geom = shell.animated_geometry(w_ref, frame_now);
-                        let ([dx, dy], alpha) =
-                            shell.ui_anim.window_visual_transform(slot.id, frame_now, scale);
-                        geom[0] += dx;
-                        geom[1] += dy;
-                        slot.alpha = alpha;
-                        slot.border_color = shell.ui_anim.window_border_color(
-                            slot.id,
-                            slot.focused,
-                            fc,
-                            nc,
-                            frame_now,
-                            scale,
-                        );
-                        if rect_intersects(geom, out_rect) {
-                            windows_buf.push((slot, geom));
-                        }
+                for w in shell.windows.iter().filter(|w| w.visible) {
+                    let mut geom = shell.animated_geometry(w, frame_now);
+                    let ([dx, dy], alpha) =
+                        shell.ui_anim.window_visual_transform(w.id, frame_now, scale);
+                    geom[0] += dx;
+                    geom[1] += dy;
+                    if rect_intersects(geom, out_rect) {
+                        let slot = WindowSlot {
+                            id: w.id,
+                            geometry: w.geometry,
+                            floating: w.floating,
+                            fullscreen: w.fullscreen,
+                            border_color: shell.ui_anim.window_border_color(
+                                w.id, w.focused, fc, nc, frame_now, scale,
+                            ),
+                            alpha,
+                        };
+                        windows_buf.push((slot, geom));
                     }
                 }
+                windows_buf.sort_by_key(|(s, _)| {
+                    window_sort_key(s.id, s.floating, s.fullscreen, &shell.focus_stack)
+                });
                 (overlays, bar_dock, bw)
             }
             Err(_) => (

@@ -41,8 +41,14 @@ pub fn tag_to_mask(tag: u32) -> u32 {
 
 /// Push a window ID to the top of the MRU focus stack.
 pub fn push_focus(focus_stack: &mut Vec<u32>, id: u32) {
-    focus_stack.retain(|&x| x != id);
-    focus_stack.insert(0, id);
+    if focus_stack.first() == Some(&id) {
+        return;
+    }
+    if let Some(pos) = focus_stack.iter().position(|&x| x == id) {
+        focus_stack[..=pos].rotate_right(1);
+    } else {
+        focus_stack.insert(0, id);
+    }
 }
 
 /// Remove a window ID from the focus stack.
@@ -83,16 +89,19 @@ pub fn update_focus(
     if let Some(id) = target_id {
         state.focused_id = id;
         push_focus(&mut state.focus_stack, id);
+        let need_broadcast = prev_focused != id;
         let mut title = String::new();
         for w in state.windows.iter_mut() {
             if w.id == id {
                 w.focused = true;
-                title = w.title.clone();
+                if need_broadcast {
+                    title = w.title.clone();
+                }
             } else {
                 w.focused = false;
             }
         }
-        if prev_focused != id {
+        if need_broadcast {
             observer.broadcast(TwmEvent::FocusChanged { id, title });
         }
     } else {
@@ -138,24 +147,22 @@ fn layout_area_for(rect: [i32; 4], work_area: Option<[i32; 4]>, bar_h: u32) -> (
     }
 }
 
+fn active_output_rect_and_work_area(state: &ShellState) -> ([i32; 4], Option<[i32; 4]>) {
+    let out = state
+        .outputs
+        .iter()
+        .find(|o| o.name == state.output)
+        .or_else(|| state.outputs.first());
+    let rect = out.map(|o| o.rect).unwrap_or_else(|| state.output_geometry());
+    let work_area = out.and_then(|o| o.work_area).or(state.work_area);
+    (rect, work_area)
+}
+
 /// Predict the tiled client geometry for a newly opening window so the very first
 /// `xdg_toplevel.configure` already carries the exact final tiled dimensions.
 pub fn predict_next_client_size(state: &ShellState) -> [i32; 2] {
     let bar_h = state.effective_bar_height();
-    let rect = state
-        .outputs
-        .iter()
-        .find(|o| o.name == state.output)
-        .or_else(|| state.outputs.first())
-        .map(|o| o.rect)
-        .unwrap_or_else(|| state.output_geometry());
-    let work_area = state
-        .outputs
-        .iter()
-        .find(|o| o.name == state.output)
-        .or_else(|| state.outputs.first())
-        .and_then(|o| o.work_area)
-        .or(state.work_area);
+    let (rect, work_area) = active_output_rect_and_work_area(state);
     let (area, eff_bar) = layout_area_for(rect, work_area, bar_h);
     let layout_kind: LayoutKind = state.layout.parse().unwrap_or(LayoutKind::Tile);
     let dummy = WindowEntry {
@@ -264,36 +271,41 @@ pub fn recompute_current_layout(state: &mut ShellState) {
         w.visible = is_entry_visible(w, state.active_tags);
     }
 
-    let outputs = state.outputs.clone();
-    let primary_name = &outputs[0].name;
+    let num_outputs = state.outputs.len();
     let mut any_visible = false;
+    let mut indices = Vec::with_capacity(state.windows.len());
 
-    for out in &outputs {
-        let indices: Vec<usize> = state
-            .windows
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| {
+    for out_idx in 0..num_outputs {
+        indices.clear();
+        {
+            let out = &state.outputs[out_idx];
+            let primary_name = &state.outputs[0].name;
+            let is_primary = &out.name == primary_name;
+            for (i, w) in state.windows.iter().enumerate() {
                 if !w.visible {
-                    return false;
+                    continue;
                 }
-                if w.output_name.is_empty()
-                    || !outputs.iter().any(|candidate| candidate.name == w.output_name)
+                let belongs = if w.output_name.is_empty()
+                    || !state.outputs.iter().any(|c| c.name == w.output_name)
                 {
-                    &out.name == primary_name
+                    is_primary
                 } else {
                     w.output_name == out.name
+                };
+                if belongs {
+                    indices.push(i);
                 }
-            })
-            .map(|(i, _)| i)
-            .collect();
+            }
+        }
 
         if indices.is_empty() {
             continue;
         }
         any_visible = true;
-        let out_bar_h = if &out.name == primary_name { bar_h } else { 0 };
-        let (area, eff_bar) = layout_area_for(out.rect, out.work_area, out_bar_h);
+        let out_rect = state.outputs[out_idx].rect;
+        let out_work_area = state.outputs[out_idx].work_area;
+        let out_bar_h = if out_idx == 0 { bar_h } else { 0 };
+        let (area, eff_bar) = layout_area_for(out_rect, out_work_area, out_bar_h);
         apply_layout_indices(
             layout_kind,
             &mut state.windows,
@@ -307,7 +319,7 @@ pub fn recompute_current_layout(state: &mut ShellState) {
         );
         for &i in &indices {
             if state.windows[i].fullscreen {
-                state.windows[i].geometry = out.rect;
+                state.windows[i].geometry = out_rect;
             }
         }
     }

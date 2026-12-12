@@ -359,6 +359,27 @@ pub(crate) fn render_bar_and_dock(
 // Anti-Aliased Premultiplied RGBA Rasterization Primitives
 // ---------------------------------------------------------------------------
 
+/// Rasterize an overlay into a reusable `SHADOW_PAD`-margined scratch buffer and
+/// premultiplied-alpha blit it onto `buffer`.
+fn blit_padded_overlay<F>(
+    buffer: &mut [u8],
+    size: (u32, u32),
+    scratch: &mut Vec<u8>,
+    rect: [i32; 4],
+    rasterize: F,
+) where
+    F: FnOnce(&mut [u8], i32, i32),
+{
+    let [x, y, w, h] = rect;
+    let bw = (w + SHADOW_PAD * 2).max(1);
+    let bh = (h + SHADOW_PAD * 2).max(1);
+    let needed = (bw * bh * 4) as usize;
+    scratch.clear();
+    scratch.resize(needed, 0);
+    rasterize(scratch, bw, bh);
+    blit_premul(buffer, size, scratch, bw, bh, x - SHADOW_PAD, y - SHADOW_PAD);
+}
+
 pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u8> {
     let mut buffer = vec![0u8; (width * height * 4) as usize];
     let size = (width, height);
@@ -420,31 +441,24 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         .filter(|w| crate::wm::is_entry_visible(w, state.active_tags))
         .count();
 
+    let mut overlay_scratch = Vec::new();
+
     if state.dock.is_visible(visible_windows_count) {
-        let [dx, dy, dw, dh] = state.dock.geometry;
-        let bw = dw + SHADOW_PAD * 2;
-        let bh = dh + SHADOW_PAD * 2;
-        let mut sub = vec![0u8; (bw * bh * 4) as usize];
-        rasterize_dock(&mut sub, bw, bh, SHADOW_PAD, state, now);
-        blit_premul(&mut buffer, size, &sub, bw, bh, dx - SHADOW_PAD, dy - SHADOW_PAD);
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.dock.geometry, |sub, bw, bh| {
+            rasterize_dock(sub, bw, bh, SHADOW_PAD, state, now);
+        });
     }
 
     if state.spotlight.visible {
-        let [sx, sy, sw, sh] = state.spotlight.geometry;
-        let bw = sw + SHADOW_PAD * 2;
-        let bh = sh + SHADOW_PAD * 2;
-        let mut sub = vec![0u8; (bw * bh * 4) as usize];
-        rasterize_spotlight(&mut sub, bw, bh, SHADOW_PAD, state, now);
-        blit_premul(&mut buffer, size, &sub, bw, bh, sx - SHADOW_PAD, sy - SHADOW_PAD);
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.spotlight.geometry, |sub, bw, bh| {
+            rasterize_spotlight(sub, bw, bh, SHADOW_PAD, state, now);
+        });
     }
 
     if state.sysmenu.visible {
-        let [mx, my, mw, mh] = state.sysmenu.geometry;
-        let bw = mw + SHADOW_PAD * 2;
-        let bh = mh + SHADOW_PAD * 2;
-        let mut sub = vec![0u8; (bw * bh * 4) as usize];
-        rasterize_sysmenu(&mut sub, bw, bh, SHADOW_PAD, state, now);
-        blit_premul(&mut buffer, size, &sub, bw, bh, mx - SHADOW_PAD, my - SHADOW_PAD);
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.sysmenu.geometry, |sub, bw, bh| {
+            rasterize_sysmenu(sub, bw, bh, SHADOW_PAD, state, now);
+        });
     }
 
     if state.battery.perimeter_border.active {
@@ -462,28 +476,16 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
     if state.radial_menu.visible {
         let [cx, cy] = state.radial_menu.center;
         let r = (state.radial_menu.radius as i32).max(60);
-        let bw = r * 2 + SHADOW_PAD * 2;
-        let bh = r * 2 + SHADOW_PAD * 2;
-        let mut sub = vec![0u8; (bw * bh * 4) as usize];
-        rasterize_radial(&mut sub, bw, bh, SHADOW_PAD, &state.radial_menu);
-        blit_premul(
-            &mut buffer,
-            size,
-            &sub,
-            bw,
-            bh,
-            cx - r - SHADOW_PAD,
-            cy - r - SHADOW_PAD,
-        );
+        let rect = [cx - r, cy - r, r * 2, r * 2];
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, rect, |sub, bw, bh| {
+            rasterize_radial(sub, bw, bh, SHADOW_PAD, &state.radial_menu);
+        });
     }
 
     if state.osk.visible {
-        let [ox, oy, ow, oh] = state.osk.geometry;
-        let bw = ow + SHADOW_PAD * 2;
-        let bh = oh + SHADOW_PAD * 2;
-        let mut sub = vec![0u8; (bw * bh * 4) as usize];
-        rasterize_osk(&mut sub, bw, bh, SHADOW_PAD, &state.osk);
-        blit_premul(&mut buffer, size, &sub, bw, bh, ox - SHADOW_PAD, oy - SHADOW_PAD);
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.osk.geometry, |sub, bw, bh| {
+            rasterize_osk(sub, bw, bh, SHADOW_PAD, &state.osk);
+        });
     }
 
     buffer

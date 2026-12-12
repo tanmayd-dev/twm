@@ -217,6 +217,78 @@ fn queue_copy<D: ScreencopyHandler>(
 }
 
 /// Render `elements` into an offscreen GLES texture and copy `region` to `shm_buffer`.
+pub(crate) fn render_and_copy_to_shm_buffer(
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    output_size: Size<i32, Physical>,
+    elements: &[SurfaceElement],
+    region: Rectangle<i32, Logical>,
+    buffer: &WlBuffer,
+) -> anyhow::Result<()> {
+    let w = region.size.w.max(1);
+    let h = region.size.h.max(1);
+    let buf_size: Size<i32, BufferCoord> = (output_size.w, output_size.h).into();
+
+    let mut tex: GlesTexture = renderer
+        .create_buffer(Fourcc::Argb8888, buf_size)
+        .map_err(|e| anyhow::anyhow!("create_buffer failed: {e:?}"))?;
+    let mut target = renderer
+        .bind(&mut tex)
+        .map_err(|e| anyhow::anyhow!("bind offscreen failed: {e:?}"))?;
+    let full_damage = Rectangle::from_size(output_size);
+    {
+        let mut frame = renderer
+            .render(&mut target, output_size, Transform::Normal)
+            .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
+        frame
+            .clear(Color32F::new(0.157, 0.161, 0.137, 1.0), &[full_damage])
+            .map_err(|e| anyhow::anyhow!("clear failed: {e:?}"))?;
+        let _ = draw_render_elements(&mut frame, 1.0, elements, &[full_damage])
+            .map_err(|e| anyhow::anyhow!("draw_render_elements failed: {e:?}"))?;
+        let _ = frame
+            .finish()
+            .map_err(|e| anyhow::anyhow!("finish failed: {e:?}"))?;
+    }
+    let copy_rect: Rectangle<i32, BufferCoord> =
+        Rectangle::new((region.loc.x, region.loc.y).into(), (w, h).into());
+    let mapping = renderer
+        .copy_framebuffer(&target, copy_rect, Fourcc::Argb8888)
+        .map_err(|e| anyhow::anyhow!("copy_framebuffer failed: {e:?}"))?;
+    let pixels = renderer
+        .map_texture(&mapping)
+        .map_err(|e| anyhow::anyhow!("map_texture failed: {e:?}"))?;
+
+    with_buffer_contents_mut(buffer, |ptr, len, buf_data| {
+        let needed = (buf_data.stride * h) as usize;
+        if buf_data.width != w
+            || buf_data.height != h
+            || len < needed
+            || !matches!(
+                buf_data.format,
+                wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
+            )
+        {
+            return Err(anyhow::anyhow!("invalid shm buffer parameters"));
+        }
+        let row_bytes = (w * 4) as usize;
+        let dst_stride = buf_data.stride as usize;
+        // SAFETY: `ptr` is valid for `len` bytes per Smithay's SHM pool contract.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        for row in 0..h as usize {
+            let src_start = row * row_bytes;
+            let dst_start = row * dst_stride;
+            if src_start + row_bytes <= pixels.len() && dst_start + row_bytes <= dst.len() {
+                dst[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&pixels[src_start..src_start + row_bytes]);
+            }
+        }
+        Ok(())
+    })
+    .map_err(|e| anyhow::anyhow!("shm buffer lock failed: {e:?}"))??;
+
+    Ok(())
+}
+
+/// Render `elements` into an offscreen GLES texture and copy `region` to `shm_buffer`.
 pub(crate) fn complete_screencopy(
     renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
     output_size: Size<i32, Physical>,
@@ -227,68 +299,8 @@ pub(crate) fn complete_screencopy(
     let region = pending.region;
     let w = region.size.w.max(1);
     let h = region.size.h.max(1);
-    let buf_size: Size<i32, BufferCoord> = (output_size.w, output_size.h).into();
-
-    let copy_result = (|| -> anyhow::Result<()> {
-        let mut tex: GlesTexture = renderer
-            .create_buffer(Fourcc::Argb8888, buf_size)
-            .map_err(|e| anyhow::anyhow!("create_buffer failed: {e:?}"))?;
-        let mut target = renderer
-            .bind(&mut tex)
-            .map_err(|e| anyhow::anyhow!("bind offscreen failed: {e:?}"))?;
-        let full_damage = Rectangle::from_size(output_size);
-        {
-            let mut frame = renderer
-                .render(&mut target, output_size, Transform::Normal)
-                .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
-            frame
-                .clear(Color32F::new(0.157, 0.161, 0.137, 1.0), &[full_damage])
-                .map_err(|e| anyhow::anyhow!("clear failed: {e:?}"))?;
-            let _ = draw_render_elements(&mut frame, 1.0, elements, &[full_damage])
-                .map_err(|e| anyhow::anyhow!("draw_render_elements failed: {e:?}"))?;
-            let _ = frame
-                .finish()
-                .map_err(|e| anyhow::anyhow!("finish failed: {e:?}"))?;
-        }
-        let copy_rect: Rectangle<i32, BufferCoord> =
-            Rectangle::new((region.loc.x, region.loc.y).into(), (w, h).into());
-        let mapping = renderer
-            .copy_framebuffer(&target, copy_rect, Fourcc::Argb8888)
-            .map_err(|e| anyhow::anyhow!("copy_framebuffer failed: {e:?}"))?;
-        let pixels = renderer
-            .map_texture(&mapping)
-            .map_err(|e| anyhow::anyhow!("map_texture failed: {e:?}"))?;
-
-        with_buffer_contents_mut(&pending.buffer, |ptr, len, buf_data| {
-            let needed = (buf_data.stride * h) as usize;
-            if buf_data.width != w
-                || buf_data.height != h
-                || len < needed
-                || !matches!(
-                    buf_data.format,
-                    wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
-                )
-            {
-                return Err(anyhow::anyhow!("invalid shm buffer parameters"));
-            }
-            let row_bytes = (w * 4) as usize;
-            let dst_stride = buf_data.stride as usize;
-            // SAFETY: `ptr` is valid for `len` bytes per Smithay's SHM pool contract.
-            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            for row in 0..h as usize {
-                let src_start = row * row_bytes;
-                let dst_start = row * dst_stride;
-                if src_start + row_bytes <= pixels.len() && dst_start + row_bytes <= dst.len() {
-                    dst[dst_start..dst_start + row_bytes]
-                        .copy_from_slice(&pixels[src_start..src_start + row_bytes]);
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| anyhow::anyhow!("shm buffer lock failed: {e:?}"))??;
-
-        Ok(())
-    })();
+    let copy_result =
+        render_and_copy_to_shm_buffer(renderer, output_size, elements, region, &pending.buffer);
 
     if let Err(error) = copy_result {
         log::warn!("Screencopy failed: {error:#}");
@@ -308,7 +320,7 @@ pub(crate) fn complete_screencopy(
         .ready((secs >> 32) as u32, (secs & 0xffff_ffff) as u32, nsec);
 }
 
-fn monotonic_now() -> Option<(u64, u32)> {
+pub(crate) fn monotonic_now() -> Option<(u64, u32)> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

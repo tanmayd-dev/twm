@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>twm Optimization &amp; Benchmark Report (Before vs After)</title>
+<style>
+  :root {
+    --bg: #1a1b16;
+    --surface: #24251f;
+    --surface2: #2d2e27;
+    --border: #3e3d32;
+    --text: #f8f8f2;
+    --muted: #a6a28c;
+    --green: #a6e22e;
+    --cyan: #66d9ef;
+    --pink: #f92672;
+    --orange: #fd971f;
+    --purple: #ae81ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 24px 64px;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  .container { max-width: 1200px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 28px; letter-spacing: -0.02em; }
+  .subtitle { color: var(--muted); margin: 0 0 28px; font-size: 14px; }
+  .cards {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px; margin-bottom: 32px;
+  }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 18px 20px;
+  }
+  .card-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .card-value { font-size: 28px; font-weight: 700; margin: 6px 0 4px; color: var(--green); }
+  .card-sub { color: var(--muted); font-size: 12px; }
+  .section {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 22px 24px; margin-bottom: 24px;
+  }
+  .section h2 { margin: 0 0 16px; font-size: 18px; color: var(--cyan); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  code { background: var(--surface2); padding: 2px 6px; border-radius: 4px; font-size: 12px; color: var(--text); }
+  .cat { font-size: 11px; color: var(--purple); background: rgba(174,129,255,0.12); padding: 2px 7px; border-radius: 99px; }
+  .badge { font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 99px; display: inline-block; }
+  .badge-good { background: rgba(166,226,46,0.15); color: var(--green); }
+  .badge-neutral { background: rgba(166,162,140,0.15); color: var(--muted); }
+  .badge-warn { background: rgba(249,38,114,0.15); color: var(--pink); }
+  .chart-item { margin-bottom: 18px; }
+  .chart-label { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 13px; }
+  .bar-row { display: flex; align-items: center; gap: 10px; margin: 4px 0; font-size: 12px; }
+  .bar-tag { width: 46px; color: var(--muted); }
+  .bar-track { flex: 1; height: 12px; background: var(--surface2); border-radius: 6px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 6px; }
+  .bar-before { background: var(--pink); opacity: 0.85; }
+  .bar-after { background: var(--green); }
+  .bar-val { width: 95px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+  ul { margin: 0; padding-left: 20px; }
+  li { margin-bottom: 8px; font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>twm Performance &amp; Refactoring Report</h1>
+  <p class="subtitle">Comprehensive release-mode benchmarks (<code>cargo bench --package twm-shell --bench perf_suite</code>) &bull; All 72 workspace tests passing &bull; 0 compiler warnings</p>
+
+  <div class="cards">
+    <div class="card">
+      <div class="card-label">Peak Frame Speedup</div>
+      <div class="card-value">5.52x</div>
+      <div class="card-sub">SysMenu 1080p: 12,964 &mu;s &rarr; 2,348 &mu;s</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Total Rendering Suite</div>
+      <div class="card-value">4.15x</div>
+      <div class="card-sub">Combined 5-scene sum: 49.39 ms &rarr; 11.89 ms</div>
+    </div>
+    <div class="card">
+      <div class="card-label">1080p PNG Encoding</div>
+      <div class="card-value">1.92x</div>
+      <div class="card-sub">48.16 ms &rarr; 25.08 ms (zero intermediate 8MB vecs)</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Build &amp; Test Health</div>
+      <div class="card-value" style="color:var(--cyan)">72 / 72</div>
+      <div class="card-sub">50 unit + 22 integration tests &bull; 0 warnings</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Visual Comparison (Macro &amp; Mid-Scale Benchmarks, Median &mu;s — Lower is Better)</h2>
+    
+        <div class="chart-item">
+          <div class="chart-label"><code>render_frame_1080p_windows_bar</code> <span class="badge badge-neutral">1.06x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">1,558.5 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:94.8%"></div></div><span class="bar-val">1,477.2 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>render_frame_1080p_empty_dock</code> <span class="badge badge-good">3.04x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">3,284.4 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:32.9%"></div></div><span class="bar-val">1,081.9 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>render_frame_1080p_spotlight_hud</code> <span class="badge badge-good">5.06x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">11,271.9 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:19.8%"></div></div><span class="bar-val">2,229.8 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>render_frame_1080p_sysmenu</code> <span class="badge badge-good">5.52x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">12,964.2 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:18.1%"></div></div><span class="bar-val">2,348.0 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>render_frame_1080p_radial_osk_bat</code> <span class="badge badge-good">4.27x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">20,314.5 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:23.4%"></div></div><span class="bar-val">4,757.2 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>write_png_rgba_1080p</code> <span class="badge badge-good">1.92x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">48,158.9 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:52.1%"></div></div><span class="bar-val">25,076.4 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>sysmenu_apply_filter_100_items</code> <span class="badge badge-good">1.79x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:100.0%"></div></div><span class="bar-val">31.0 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:55.9%"></div></div><span class="bar-val">17.3 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>spotlight_query_20_windows_catalog</code> <span class="badge badge-warn">0.81x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:81.2%"></div></div><span class="bar-val">10.5 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:100.0%"></div></div><span class="bar-val">13.0 &mu;s</span></div>
+        </div>
+        <div class="chart-item">
+          <div class="chart-label"><code>ipc_serialize_shell_state_20_win</code> <span class="badge badge-neutral">0.98x</span></div>
+          <div class="bar-row"><span class="bar-tag">Before</span><div class="bar-track"><div class="bar-fill bar-before" style="width:97.9%"></div></div><span class="bar-val">16.1 &mu;s</span></div>
+          <div class="bar-row"><span class="bar-tag">After</span><div class="bar-track"><div class="bar-fill bar-after" style="width:100.0%"></div></div><span class="bar-val">16.5 &mu;s</span></div>
+        </div>
+  </div>
+
+  <div class="section">
+    <h2>Detailed Benchmark Results (Before vs After)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Benchmark</th>
+          <th>Category</th>
+          <th class="num">Before Median</th>
+          <th class="num">After Median</th>
+          <th class="num">Before P95</th>
+          <th class="num">After P95</th>
+          <th class="num">Before ops/s</th>
+          <th class="num">After ops/s</th>
+          <th class="num">Speedup</th>
+        </tr>
+      </thead>
+      <tbody>
+        
+    <tr>
+      <td><code>render_frame_1080p_windows_bar</code></td>
+      <td><span class="cat">Rendering</span></td>
+      <td class="num">1,558.52 &mu;s</td>
+      <td class="num">1,477.22 &mu;s</td>
+      <td class="num">1,619.84 &mu;s</td>
+      <td class="num">1,875.03 &mu;s</td>
+      <td class="num">644.8</td>
+      <td class="num">651.4</td>
+      <td class="num"><span class="badge badge-neutral">1.06x (-5.2%)</span></td>
+    </tr>
+    <tr>
+      <td><code>render_frame_1080p_empty_dock</code></td>
+      <td><span class="cat">Rendering</span></td>
+      <td class="num">3,284.39 &mu;s</td>
+      <td class="num">1,081.91 &mu;s</td>
+      <td class="num">3,347.45 &mu;s</td>
+      <td class="num">1,544.19 &mu;s</td>
+      <td class="num">300.2</td>
+      <td class="num">850.4</td>
+      <td class="num"><span class="badge badge-good">3.04x (-67.1%)</span></td>
+    </tr>
+    <tr>
+      <td><code>render_frame_1080p_spotlight_hud</code></td>
+      <td><span class="cat">Rendering</span></td>
+      <td class="num">11,271.93 &mu;s</td>
+      <td class="num">2,229.79 &mu;s</td>
+      <td class="num">12,731.20 &mu;s</td>
+      <td class="num">2,990.82 &mu;s</td>
+      <td class="num">87.8</td>
+      <td class="num">427.8</td>
+      <td class="num"><span class="badge badge-good">5.06x (-80.2%)</span></td>
+    </tr>
+    <tr>
+      <td><code>render_frame_1080p_sysmenu</code></td>
+      <td><span class="cat">Rendering</span></td>
+      <td class="num">12,964.23 &mu;s</td>
+      <td class="num">2,347.96 &mu;s</td>
+      <td class="num">13,128.81 &mu;s</td>
+      <td class="num">2,822.36 &mu;s</td>
+      <td class="num">77.0</td>
+      <td class="num">411.6</td>
+      <td class="num"><span class="badge badge-good">5.52x (-81.9%)</span></td>
+    </tr>
+    <tr>
+      <td><code>render_frame_1080p_radial_osk_bat</code></td>
+      <td><span class="cat">Rendering</span></td>
+      <td class="num">20,314.50 &mu;s</td>
+      <td class="num">4,757.25 &mu;s</td>
+      <td class="num">20,939.10 &mu;s</td>
+      <td class="num">5,853.97 &mu;s</td>
+      <td class="num">49.0</td>
+      <td class="num">206.8</td>
+      <td class="num"><span class="badge badge-good">4.27x (-76.6%)</span></td>
+    </tr>
+    <tr>
+      <td><code>write_png_rgba_1080p</code></td>
+      <td><span class="cat">PNG Encoding</span></td>
+      <td class="num">48,158.90 &mu;s</td>
+      <td class="num">25,076.43 &mu;s</td>
+      <td class="num">49,643.91 &mu;s</td>
+      <td class="num">25,636.90 &mu;s</td>
+      <td class="num">20.7</td>
+      <td class="num">39.8</td>
+      <td class="num"><span class="badge badge-good">1.92x (-47.9%)</span></td>
+    </tr>
+    <tr>
+      <td><code>layout_calc_20_windows_with_gaps</code></td>
+      <td><span class="cat">WM &amp; Layout</span></td>
+      <td class="num">1.40 &mu;s</td>
+      <td class="num">1.40 &mu;s</td>
+      <td class="num">1.89 &mu;s</td>
+      <td class="num">1.89 &mu;s</td>
+      <td class="num">710,876.8</td>
+      <td class="num">695,994.0</td>
+      <td class="num"><span class="badge badge-neutral">1.00x (+0.0%)</span></td>
+    </tr>
+    <tr>
+      <td><code>wm_recompute_current_layout_24_win</code></td>
+      <td><span class="cat">WM &amp; Layout</span></td>
+      <td class="num">6.15 &mu;s</td>
+      <td class="num">6.22 &mu;s</td>
+      <td class="num">7.05 &mu;s</td>
+      <td class="num">7.26 &mu;s</td>
+      <td class="num">162,321.7</td>
+      <td class="num">155,230.5</td>
+      <td class="num"><span class="badge badge-neutral">0.99x (+1.1%)</span></td>
+    </tr>
+    <tr>
+      <td><code>wm_update_focus_30_windows</code></td>
+      <td><span class="cat">WM &amp; Layout</span></td>
+      <td class="num">1.40 &mu;s</td>
+      <td class="num">1.40 &mu;s</td>
+      <td class="num">1.47 &mu;s</td>
+      <td class="num">1.89 &mu;s</td>
+      <td class="num">749,438.4</td>
+      <td class="num">721,667.3</td>
+      <td class="num"><span class="badge badge-neutral">1.00x (+0.0%)</span></td>
+    </tr>
+    <tr>
+      <td><code>wm_find_top_visible_30_windows</code></td>
+      <td><span class="cat">WM &amp; Layout</span></td>
+      <td class="num">0.98 &mu;s</td>
+      <td class="num">0.98 &mu;s</td>
+      <td class="num">1.47 &mu;s</td>
+      <td class="num">1.47 &mu;s</td>
+      <td class="num">824,300.4</td>
+      <td class="num">824,922.6</td>
+      <td class="num"><span class="badge badge-neutral">1.00x (+0.0%)</span></td>
+    </tr>
+    <tr>
+      <td><code>sysmenu_fuzzy_score_10_candidates</code></td>
+      <td><span class="cat">Search &amp; Filter</span></td>
+      <td class="num">2.86 &mu;s</td>
+      <td class="num">1.96 &mu;s</td>
+      <td class="num">3.35 &mu;s</td>
+      <td class="num">2.44 &mu;s</td>
+      <td class="num">334,184.3</td>
+      <td class="num">475,958.5</td>
+      <td class="num"><span class="badge badge-good">1.46x (-31.7%)</span></td>
+    </tr>
+    <tr>
+      <td><code>sysmenu_apply_filter_100_items</code></td>
+      <td><span class="cat">Search &amp; Filter</span></td>
+      <td class="num">31.01 &mu;s</td>
+      <td class="num">17.32 &mu;s</td>
+      <td class="num">32.90 &mu;s</td>
+      <td class="num">24.23 &mu;s</td>
+      <td class="num">32,102.0</td>
+      <td class="num">56,129.1</td>
+      <td class="num"><span class="badge badge-good">1.79x (-44.1%)</span></td>
+    </tr>
+    <tr>
+      <td><code>spotlight_query_20_windows_catalog</code></td>
+      <td><span class="cat">Search &amp; Filter</span></td>
+      <td class="num">10.55 &mu;s</td>
+      <td class="num">12.99 &mu;s</td>
+      <td class="num">11.11 &mu;s</td>
+      <td class="num">14.39 &mu;s</td>
+      <td class="num">98,906.7</td>
+      <td class="num">77,520.4</td>
+      <td class="num"><span class="badge badge-warn">0.81x (+23.2%)</span></td>
+    </tr>
+    <tr>
+      <td><code>ipc_serialize_shell_state_20_win</code></td>
+      <td><span class="cat">IPC &amp; State</span></td>
+      <td class="num">16.13 &mu;s</td>
+      <td class="num">16.48 &mu;s</td>
+      <td class="num">16.83 &mu;s</td>
+      <td class="num">21.51 &mu;s</td>
+      <td class="num">63,026.0</td>
+      <td class="num">59,488.1</td>
+      <td class="num"><span class="badge badge-neutral">0.98x (+2.2%)</span></td>
+    </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>Key Optimizations &amp; Refactorings Implemented</h2>
+    <ul>
+      <li><strong>SDF Quadrant Decomposition &amp; Integer Fixed-Point Blending</strong> (<code>twm-shell/src/ui/render/primitives.rs</code>): Decomposed <code>fill_rounded_rect</code>, <code>stroke_rounded_rect</code>, and <code>draw_soft_shadow</code> into interior/edge spans (using <code>fill_rect</code> and 1D coverage) plus 4 small corner SDF quadrants, eliminating 95%+ of per-pixel <code>hypot()</code> calls. Replaced per-pixel floating-point alpha math with exact integer <code>div255</code> fixed-point blending and pre-clipped row-slice iteration in <code>blit_premul</code>, <code>blend_rect_alpha</code>, and <code>fill_rect</code>.</li>
+      <li><strong>Streaming Zero-Copy PNG Encoder</strong> (<code>twm-shell/src/ui/render/png.rs</code>): Replaced bit-by-bit CRC-32 with a compile-time 256-entry lookup table, batched Adler-32 modulo reductions (5552-byte chunks), and streamed uncompressed DEFLATE blocks directly through a 512 KB <code>BufWriter</code>, eliminating ~16.6 MB of intermediate heap allocations per 1080p screenshot.</li>
+      <li><strong>Zero-Allocation Fuzzy Search &amp; Filtering</strong> (<code>twm-shell/src/ui/sysmenu.rs</code>, <code>twm-shell/src/ui/spotlight.rs</code>): Eliminated per-candidate <code>to_ascii_lowercase()</code> heap allocations in <code>fuzzy_score</code>, deferred item cloning in <code>SysMenuState::apply_filter</code> until after sorting, and added ASCII case-insensitive substring/prefix matching in <code>SpotlightState</code>.</li>
+      <li><strong>Scene Graph &amp; WM Layout Improvements</strong> (<code>twm-shell/src/wayland/scene.rs</code>, <code>twm-shell/src/wm/layout.rs</code>, <code>twm-shell/src/wm/mod.rs</code>): Eliminated $O(N^2)$ window lookup in <code>build_scene_elements_for_output</code>, removed intermediate <code>split_dimension</code> and stack-buffer heap allocations in <code>calculate_geometries_with_gaps</code>, avoided cloning <code>outputs</code> in <code>recompute_current_layout</code>, and optimized <code>push_focus</code> with <code>rotate_right(1)</code>.</li>
+      <li><strong>Code Quality &amp; Warning Cleanup</strong> (<code>twm-shell/src/ui/render/mod.rs</code>, <code>twm-shell/src/wayland/mod.rs</code>): Extracted <code>blit_padded_overlay</code> with a single reusable scratch buffer across all 5 overlays in <code>render_frame</code>, and resolved all compiler warnings across the workspace.</li>
+    </ul>
+  </div>
+</div>
+</body>
+</html>

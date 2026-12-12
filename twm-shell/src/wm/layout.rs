@@ -143,6 +143,29 @@ pub fn calculate_geometries(
     )
 }
 
+/// Assign a column of `indices` across `total_height` without intermediate allocations.
+#[inline]
+fn assign_tile_column(
+    results: &mut [[i32; 4]],
+    indices: &[usize],
+    x: i32,
+    y: i32,
+    width: i32,
+    total_height: i32,
+    cell_gap: i32,
+) {
+    let count = indices.len();
+    let mut rem_total = total_height;
+    let mut offset = 0;
+    for (i, &idx) in indices.iter().enumerate() {
+        let rem_count = (count - i) as i32;
+        let size = rem_total / rem_count;
+        results[idx] = apply_cell_gap([x, y + offset, width, size], cell_gap);
+        offset += size;
+        rem_total -= size;
+    }
+}
+
 /// Compute pixel-exact geometries for each visible window with inner/outer gaps.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_geometries_with_gaps(
@@ -163,7 +186,9 @@ pub fn calculate_geometries_with_gaps(
     let work = raw_work.inset(gaps_outer);
     let mut results = vec![[0, 0, 0, 0]; windows.len()];
 
-    let mut tiled_indices = Vec::with_capacity(windows.len());
+    let mut stack_buf = [0usize; 32];
+    let mut heap_buf: Vec<usize> = Vec::new();
+    let mut tiled_len = 0usize;
 
     for (i, win) in windows.iter().enumerate() {
         if win.fullscreen {
@@ -176,10 +201,23 @@ pub fn calculate_geometries_with_gaps(
                     default_floating_rect(raw_work)
                 }
             });
+        } else if tiled_len < stack_buf.len() && heap_buf.is_empty() {
+            stack_buf[tiled_len] = i;
+            tiled_len += 1;
         } else {
-            tiled_indices.push(i);
+            if heap_buf.is_empty() {
+                heap_buf.reserve(windows.len());
+                heap_buf.extend_from_slice(&stack_buf[..tiled_len]);
+            }
+            heap_buf.push(i);
         }
     }
+
+    let tiled_indices: &[usize] = if heap_buf.is_empty() {
+        &stack_buf[..tiled_len]
+    } else {
+        &heap_buf
+    };
 
     if tiled_indices.is_empty() {
         return results;
@@ -192,34 +230,37 @@ pub fn calculate_geometries_with_gaps(
         LayoutKind::Tile => {
             let m_count = (nmaster as usize).max(1);
             if n <= m_count {
-                let h_splits = split_dimension(work.height, n);
-                for (slot, &idx) in tiled_indices.iter().enumerate() {
-                    let (y_off, h) = h_splits[slot];
-                    results[idx] =
-                        apply_cell_gap([work.x, work.y + y_off, work.width, h], cell_gap);
-                }
+                assign_tile_column(
+                    &mut results,
+                    tiled_indices,
+                    work.x,
+                    work.y,
+                    work.width,
+                    work.height,
+                    cell_gap,
+                );
             } else {
                 let master_w = ((work.width as f32) * mfact).round() as i32;
                 let stack_w = work.width - master_w;
 
-                let master_indices = &tiled_indices[..m_count];
-                let stack_indices = &tiled_indices[m_count..];
-
-                let master_h_splits = split_dimension(work.height, master_indices.len());
-                for (slot, &idx) in master_indices.iter().enumerate() {
-                    let (y_off, h) = master_h_splits[slot];
-                    results[idx] =
-                        apply_cell_gap([work.x, work.y + y_off, master_w, h], cell_gap);
-                }
-
-                let stack_h_splits = split_dimension(work.height, stack_indices.len());
-                for (slot, &idx) in stack_indices.iter().enumerate() {
-                    let (y_off, h) = stack_h_splits[slot];
-                    results[idx] = apply_cell_gap(
-                        [work.x + master_w, work.y + y_off, stack_w, h],
-                        cell_gap,
-                    );
-                }
+                assign_tile_column(
+                    &mut results,
+                    &tiled_indices[..m_count],
+                    work.x,
+                    work.y,
+                    master_w,
+                    work.height,
+                    cell_gap,
+                );
+                assign_tile_column(
+                    &mut results,
+                    &tiled_indices[m_count..],
+                    work.x + master_w,
+                    work.y,
+                    stack_w,
+                    work.height,
+                    cell_gap,
+                );
             }
         }
     }

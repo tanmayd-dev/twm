@@ -165,6 +165,19 @@ pub struct SpotlightState {
     pub selected_index: usize,
 }
 
+#[inline]
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 impl Default for SpotlightState {
     fn default() -> Self {
         Self::new(1920, 1080)
@@ -250,14 +263,12 @@ impl SpotlightState {
 
     pub fn input_char(&mut self, c: char, windows: &[crate::WindowEntry]) {
         self.query.push(c);
-        let q = self.query.clone();
-        self.query(&q, windows);
+        self.refresh_candidates(windows);
     }
 
     pub fn backspace(&mut self, windows: &[crate::WindowEntry]) {
         self.query.pop();
-        let q = self.query.clone();
-        self.query(&q, windows);
+        self.refresh_candidates(windows);
     }
 
     pub fn execute_selected(&mut self) {
@@ -266,10 +277,16 @@ impl SpotlightState {
 
     /// Process search query and return matching candidates.
     pub fn query(&mut self, text: &str, windows: &[crate::WindowEntry]) -> Vec<SpotlightCandidate> {
-        self.query = text.to_string();
+        self.query.clear();
+        self.query.push_str(text);
+        self.refresh_candidates(windows);
+        self.candidates.clone()
+    }
+
+    fn refresh_candidates(&mut self, windows: &[crate::WindowEntry]) {
         self.selected_index = 0;
-        let trimmed = text.trim();
-        let mut results = Vec::new();
+        let trimmed = self.query.trim();
+        self.candidates.clear();
 
         // 1. Calculator evaluation
         if let Some(calc_val) = evaluate_calculator(trimmed) {
@@ -278,24 +295,40 @@ impl SpotlightState {
             } else {
                 format!("{calc_val}")
             };
-            results.push(SpotlightCandidate {
-                name: val_str.clone(),
+            self.candidates.push(SpotlightCandidate {
+                description: Some(format!("{trimmed} = {val_str}")),
+                name: val_str,
                 kind: "calculator".to_string(),
                 exec: None,
                 id: None,
-                description: Some(format!("{trimmed} = {val_str}")),
             });
         }
 
-        let query_lower = trimmed.to_lowercase();
-
         // 2. Active Windows (prioritized when matching)
+        let q_bytes = trimmed.as_bytes();
+        let is_ascii = trimmed.is_ascii();
+        let query_lower = if !is_ascii && !trimmed.is_empty() {
+            trimmed.to_lowercase()
+        } else {
+            String::new()
+        };
+
         for w in windows {
-            if query_lower.is_empty()
-                || w.title.to_lowercase().contains(&query_lower)
-                || w.app_id.to_lowercase().contains(&query_lower)
-            {
-                results.push(SpotlightCandidate {
+            let matches = if trimmed.is_empty() {
+                true
+            } else if is_ascii && w.title.is_ascii() && w.app_id.is_ascii() {
+                contains_ignore_ascii_case(w.title.as_bytes(), q_bytes)
+                    || contains_ignore_ascii_case(w.app_id.as_bytes(), q_bytes)
+            } else {
+                let q = if query_lower.is_empty() {
+                    trimmed.to_lowercase()
+                } else {
+                    query_lower.clone()
+                };
+                w.title.to_lowercase().contains(&q) || w.app_id.to_lowercase().contains(&q)
+            };
+            if matches {
+                self.candidates.push(SpotlightCandidate {
                     name: if w.title.is_empty() {
                         format!("Window #{}", w.id)
                     } else {
@@ -311,30 +344,39 @@ impl SpotlightState {
 
         // 3. Applications (exact prefix matches first, then substring)
         let catalog = app_catalog();
-        let mut prefix_matches = Vec::new();
-        let mut sub_matches = Vec::new();
-        for app in catalog {
-            if query_lower.is_empty() || app.name.to_ascii_lowercase().starts_with(&query_lower) {
-                prefix_matches.push(app);
-            } else if app.search_blob.contains(&query_lower) {
-                sub_matches.push(app);
+        let mut sub_indices = Vec::new();
+        for (idx, app) in catalog.iter().enumerate() {
+            if self.candidates.len() >= 24 {
+                break;
+            }
+            if trimmed.is_empty()
+                || (app.name.len() >= q_bytes.len()
+                    && app.name.as_bytes()[..q_bytes.len()].eq_ignore_ascii_case(q_bytes))
+            {
+                self.candidates.push(SpotlightCandidate {
+                    name: app.name.clone(),
+                    kind: "application".to_string(),
+                    exec: Some(app.exec.clone()),
+                    id: None,
+                    description: Some(app.description.clone()),
+                });
+            } else if contains_ignore_ascii_case(app.search_blob.as_bytes(), q_bytes) {
+                sub_indices.push(idx);
             }
         }
-        for app in prefix_matches.into_iter().chain(sub_matches) {
-            results.push(SpotlightCandidate {
+        for idx in sub_indices {
+            if self.candidates.len() >= 24 {
+                break;
+            }
+            let app = &catalog[idx];
+            self.candidates.push(SpotlightCandidate {
                 name: app.name.clone(),
                 kind: "application".to_string(),
                 exec: Some(app.exec.clone()),
                 id: None,
                 description: Some(app.description.clone()),
             });
-            if results.len() >= 24 {
-                break;
-            }
         }
-
-        self.candidates = results.clone();
-        results
     }
 }
 

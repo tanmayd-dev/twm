@@ -2,8 +2,30 @@
 
 use anyhow::{Context, Result};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
+
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            if c & 1 != 0 {
+                c = 0xedb8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
+            }
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
 
 pub fn capture_screenshot(state: &crate::ShellState, output_path: &Path) -> Result<()> {
     let [w, h] = state.output_size;
@@ -14,97 +36,136 @@ pub fn capture_screenshot(state: &crate::ShellState, output_path: &Path) -> Resu
 }
 
 pub fn write_png_rgba(width: u32, height: u32, rgba_data: &[u8], path: &Path) -> Result<()> {
-    let mut file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let file = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut out = BufWriter::with_capacity(512 * 1024, file);
 
-    file.write_all(&[137, 80, 78, 71, 13, 10, 26, 10])?;
+    out.write_all(&[137, 80, 78, 71, 13, 10, 26, 10])?;
 
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8);
-    ihdr.push(6);
-    ihdr.push(0);
-    ihdr.push(0);
-    ihdr.push(0);
-    write_chunk(&mut file, b"IHDR", &ihdr)?;
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    write_chunk(&mut out, b"IHDR", &ihdr)?;
 
-    let w_bytes = (width * 4) as usize;
-    let mut raw_data = Vec::with_capacity((height as usize) * (1 + w_bytes));
-    for y in 0..height as usize {
-        raw_data.push(0);
-        let row_start = y * w_bytes;
-        raw_data.extend_from_slice(&rgba_data[row_start..row_start + w_bytes]);
-    }
+    let w_bytes = (width as usize) * 4;
+    let h_usize = height as usize;
+    let raw_len = h_usize * (1 + w_bytes);
+    let num_blocks = raw_len.div_ceil(65535).max(1);
+    let idat_len = (2 + raw_len + num_blocks * 5 + 4) as u32;
 
-    let mut zlib_stream = Vec::new();
-    zlib_stream.push(0x78);
-    zlib_stream.push(0x01);
+    out.write_all(&idat_len.to_be_bytes())?;
+    out.write_all(b"IDAT")?;
+    let mut crc = crc32_update(crc32_init(), b"IDAT");
 
-    let mut offset = 0;
-    while offset < raw_data.len() {
-        let chunk_size = (raw_data.len() - offset).min(65535);
-        let is_final = (offset + chunk_size) == raw_data.len();
-        zlib_stream.push(if is_final { 0x01 } else { 0x00 });
-        let len = chunk_size as u16;
+    let zlib_hdr = [0x78u8, 0x01u8];
+    out.write_all(&zlib_hdr)?;
+    crc = crc32_update(crc, &zlib_hdr);
+
+    // Stream uncompressed deflate blocks row-by-row without allocating intermediate 8MB+ buffers.
+    let mut adler_s1 = 1u32;
+    let mut adler_s2 = 0u32;
+    let mut remaining_raw = raw_len;
+    let mut row = 0usize;
+    let mut row_pos = 0usize; // 0 = filter byte, 1..=w_bytes = rgba bytes
+
+    while remaining_raw > 0 {
+        let block_size = remaining_raw.min(65535);
+        let is_final = block_size == remaining_raw;
+        let len = block_size as u16;
         let nlen = !len;
-        zlib_stream.extend_from_slice(&len.to_le_bytes());
-        zlib_stream.extend_from_slice(&nlen.to_le_bytes());
-        zlib_stream.extend_from_slice(&raw_data[offset..offset + chunk_size]);
-        offset += chunk_size;
+        let mut blk_hdr = [0u8; 5];
+        blk_hdr[0] = if is_final { 0x01 } else { 0x00 };
+        blk_hdr[1..3].copy_from_slice(&len.to_le_bytes());
+        blk_hdr[3..5].copy_from_slice(&nlen.to_le_bytes());
+        out.write_all(&blk_hdr)?;
+        crc = crc32_update(crc, &blk_hdr);
+
+        let mut left_in_block = block_size;
+        while left_in_block > 0 {
+            if row_pos == 0 {
+                let filter = [0u8];
+                out.write_all(&filter)?;
+                crc = crc32_update(crc, &filter);
+                (adler_s1, adler_s2) = adler32_update(adler_s1, adler_s2, &filter);
+                row_pos = 1;
+                left_in_block -= 1;
+                if left_in_block == 0 {
+                    if row_pos > w_bytes {
+                        row += 1;
+                        row_pos = 0;
+                    }
+                    break;
+                }
+            }
+            let row_rem = (w_bytes + 1) - row_pos;
+            let take = left_in_block.min(row_rem);
+            let start = row * w_bytes + (row_pos - 1);
+            let slice = &rgba_data[start..start + take];
+            out.write_all(slice)?;
+            crc = crc32_update(crc, slice);
+            (adler_s1, adler_s2) = adler32_update(adler_s1, adler_s2, slice);
+            row_pos += take;
+            left_in_block -= take;
+            if row_pos > w_bytes {
+                row += 1;
+                row_pos = 0;
+            }
+        }
+        remaining_raw -= block_size;
     }
 
-    let adler = adler32(&raw_data);
-    zlib_stream.extend_from_slice(&adler.to_be_bytes());
-    write_chunk(&mut file, b"IDAT", &zlib_stream)?;
+    let adler = ((adler_s2 << 16) | adler_s1).to_be_bytes();
+    out.write_all(&adler)?;
+    crc = crc32_update(crc, &adler);
+    out.write_all(&crc32_finalize(crc).to_be_bytes())?;
 
-    write_chunk(&mut file, b"IEND", &[])?;
-    file.flush()?;
-
+    write_chunk(&mut out, b"IEND", &[])?;
+    out.flush()?;
     Ok(())
 }
 
-fn write_chunk(file: &mut File, chunk_type: &[u8; 4], data: &[u8]) -> Result<()> {
+fn write_chunk<W: Write>(out: &mut W, chunk_type: &[u8; 4], data: &[u8]) -> Result<()> {
     let len = data.len() as u32;
-    file.write_all(&len.to_be_bytes())?;
-    file.write_all(chunk_type)?;
-    file.write_all(data)?;
+    out.write_all(&len.to_be_bytes())?;
+    out.write_all(chunk_type)?;
+    out.write_all(data)?;
 
     let mut crc = crc32_init();
     crc = crc32_update(crc, chunk_type);
     crc = crc32_update(crc, data);
-    let crc_val = crc32_finalize(crc);
-    file.write_all(&crc_val.to_be_bytes())?;
+    out.write_all(&crc32_finalize(crc).to_be_bytes())?;
     Ok(())
 }
 
-fn adler32(data: &[u8]) -> u32 {
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
+#[inline]
+fn adler32_update(mut s1: u32, mut s2: u32, data: &[u8]) -> (u32, u32) {
+    // 5552 is the largest n such that 255*n*(n+1)/2 + (n+1)*(65521-1) <= 2^32-1.
+    for chunk in data.chunks(5552) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= 65521;
+        s2 %= 65521;
     }
-    (s2 << 16) | s1
+    (s1, s2)
 }
 
+#[inline]
 fn crc32_init() -> u32 {
     0xffff_ffff
 }
 
+#[inline]
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = CRC32_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc
 }
 
+#[inline]
 fn crc32_finalize(crc: u32) -> u32 {
     !crc
 }

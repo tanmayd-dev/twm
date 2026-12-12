@@ -307,9 +307,10 @@ impl SysMenuState {
     pub fn apply_filter(&mut self, output_w: i32, output_h: i32) {
         let q = self.query.trim();
         if q.is_empty() {
-            self.items = self.unfiltered_items.clone();
+            self.items.clear();
+            self.items.extend(self.unfiltered_items.iter().cloned());
         } else {
-            let mut scored: Vec<(i32, usize, SysMenuItem)> = self
+            let mut scored: Vec<(i32, usize)> = self
                 .unfiltered_items
                 .iter()
                 .enumerate()
@@ -318,11 +319,15 @@ impl SysMenuState {
                     let s_id = fuzzy_score(q, &item.id);
                     let s_hint = fuzzy_score(q, &item.hint).map(|s| s - 20);
                     let best = [s_label, s_id, s_hint].into_iter().flatten().max()?;
-                    Some((best, idx, item.clone()))
+                    Some((best, idx))
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            self.items = scored.into_iter().map(|(_, _, item)| item).collect();
+            scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            self.items.clear();
+            self.items.reserve(scored.len());
+            for (_, idx) in scored {
+                self.items.push(self.unfiltered_items[idx].clone());
+            }
         }
         self.selected_index = 0;
         self.reposition(output_w, output_h);
@@ -429,24 +434,38 @@ impl SysMenuState {
     }
 }
 
-/// Case-insensitive fuzzy subsequence scorer (higher = better match).
-pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
-    let q = query.to_ascii_lowercase();
-    let c = candidate.to_ascii_lowercase();
-    if q.is_empty() {
+#[inline]
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
         return Some(0);
     }
-    if c.starts_with(&q) {
-        return Some(1000 - c.len() as i32);
+    if nb.len() > hb.len() {
+        return None;
     }
-    if let Some(pos) = c.find(&q) {
-        return Some(600 - pos as i32 * 4 - c.len() as i32);
+    hb.windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
+}
+
+/// Case-insensitive fuzzy subsequence scorer (higher = better match).
+/// Zero-allocation implementation over UTF-8 / ASCII.
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    if candidate.len() >= query.len() && candidate.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes()) {
+        return Some(1000 - candidate.len() as i32);
+    }
+    if let Some(pos) = find_ignore_ascii_case(candidate, query) {
+        return Some(600 - pos as i32 * 4 - candidate.len() as i32);
     }
     let mut score = 100i32;
-    let mut q_chars = q.chars().peekable();
+    let mut q_chars = query.chars().map(|c| c.to_ascii_lowercase()).peekable();
     let mut prev_match = false;
     let mut prev_ch = ' ';
-    for (idx, ch) in c.chars().enumerate() {
+    for (idx, ch_raw) in candidate.chars().enumerate() {
+        let ch = ch_raw.to_ascii_lowercase();
         let Some(&target) = q_chars.peek() else {
             break;
         };

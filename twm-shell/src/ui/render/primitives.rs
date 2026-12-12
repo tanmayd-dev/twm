@@ -163,6 +163,31 @@ pub(super) fn darken_rgba(c: [u8; 4], amt: f32) -> [u8; 4] {
 }
 
 #[inline]
+fn div255(x: u32) -> u8 {
+    ((x + 1 + (x >> 8)) >> 8) as u8
+}
+
+#[inline]
+fn blend_pixel_slice(dst: &mut [u8], src_straight: [u8; 4], sa_u8: u8) {
+    if sa_u8 == 0 {
+        return;
+    }
+    if sa_u8 == 255 {
+        dst[0] = src_straight[0];
+        dst[1] = src_straight[1];
+        dst[2] = src_straight[2];
+        dst[3] = 255;
+        return;
+    }
+    let sa = sa_u8 as u32;
+    let inv = 255 - sa;
+    dst[0] = div255(src_straight[0] as u32 * sa + dst[0] as u32 * inv);
+    dst[1] = div255(src_straight[1] as u32 * sa + dst[1] as u32 * inv);
+    dst[2] = div255(src_straight[2] as u32 * sa + dst[2] as u32 * inv);
+    dst[3] = div255(sa * 255 + dst[3] as u32 * inv);
+}
+
+#[inline]
 pub(super) fn blend_pixel_premul(
     buffer: &mut [u8],
     screen_w: usize,
@@ -175,28 +200,13 @@ pub(super) fn blend_pixel_premul(
     if px < 0 || py < 0 || px >= screen_w as i32 || py >= screen_h as i32 {
         return;
     }
-    let sa = (src_straight[3] as f32 / 255.0) * cov.clamp(0.0, 1.0);
-    if sa <= 0.001 {
+    let sa_f = (src_straight[3] as f32) * cov.clamp(0.0, 1.0);
+    if sa_f <= 0.4 {
         return;
     }
+    let sa_u8 = (sa_f + 0.5).min(255.0) as u8;
     let offset = (py as usize * screen_w + px as usize) * 4;
-    if sa >= 0.999 {
-        buffer[offset] = src_straight[0];
-        buffer[offset + 1] = src_straight[1];
-        buffer[offset + 2] = src_straight[2];
-        buffer[offset + 3] = 255;
-        return;
-    }
-    let sr = src_straight[0] as f32 * sa;
-    let sg = src_straight[1] as f32 * sa;
-    let sb = src_straight[2] as f32 * sa;
-    let inv = 1.0 - sa;
-    buffer[offset] = (sr + buffer[offset] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-    buffer[offset + 1] = (sg + buffer[offset + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-    buffer[offset + 2] = (sb + buffer[offset + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-    buffer[offset + 3] = (sa * 255.0 + buffer[offset + 3] as f32 * inv)
-        .round()
-        .clamp(0.0, 255.0) as u8;
+    blend_pixel_slice(&mut buffer[offset..offset + 4], src_straight, sa_u8);
 }
 
 #[inline]
@@ -204,6 +214,44 @@ pub(super) fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: 
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn fill_sdf_box(
+    buffer: &mut [u8],
+    sw: usize,
+    sh: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+    color: [u8; 4],
+) {
+    let x0 = x0.max(0);
+    let y0 = y0.max(0);
+    let x1 = x1.min(sw as i32);
+    let y1 = y1.min(sh as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for py in y0..y1 {
+        let fy = py as f32 + 0.5;
+        let row_off = (py as usize * sw + x0 as usize) * 4;
+        let row = &mut buffer[row_off..row_off + (x1 - x0) as usize * 4];
+        for (i, px) in (x0..x1).enumerate() {
+            let fx = px as f32 + 0.5;
+            let dist = rounded_rect_sdf(fx, fy, cx, cy, hx, hy, r);
+            if dist < 0.75 {
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let sa = ((color[3] as f32) * cov + 0.5).min(255.0) as u8;
+                blend_pixel_slice(&mut row[i * 4..i * 4 + 4], color, sa);
+            }
+        }
+    }
 }
 
 pub(super) fn fill_rounded_rect(
@@ -214,33 +262,75 @@ pub(super) fn fill_rounded_rect(
     color: [u8; 4],
 ) {
     let [x, y, w, h] = rect;
-    if w <= 0 || h <= 0 {
+    if w <= 0 || h <= 0 || color[3] == 0 {
         return;
     }
     let sw = screen_size.0 as usize;
     let sh = screen_size.1 as usize;
     let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5).max(0.0);
-    if r <= 0.01 && color[3] == 255 {
+    if r <= 0.01 {
         fill_rect(buffer, screen_size, rect, color);
         return;
     }
+    let ri = (r.ceil() as i32 + 1).min(w / 2).min(h / 2);
     let cx = x as f32 + w as f32 * 0.5;
     let cy = y as f32 + h as f32 * 0.5;
     let hx = w as f32 * 0.5;
     let hy = h as f32 * 0.5;
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(sw as i32);
-    let y1 = (y + h).min(sh as i32);
 
+    if ri > 0 && 2 * ri < w && 2 * ri < h {
+        // Interior spans (zero SDF evaluations)
+        fill_rect(buffer, screen_size, [x + ri, y, w - 2 * ri, ri], color);
+        fill_rect(buffer, screen_size, [x, y + ri, w, h - 2 * ri], color);
+        fill_rect(buffer, screen_size, [x + ri, y + h - ri, w - 2 * ri, ri], color);
+        // Four corner quadrants only
+        fill_sdf_box(buffer, sw, sh, x, y, x + ri, y + ri, cx, cy, hx, hy, r, color);
+        fill_sdf_box(buffer, sw, sh, x + w - ri, y, x + w, y + ri, cx, cy, hx, hy, r, color);
+        fill_sdf_box(buffer, sw, sh, x, y + h - ri, x + ri, y + h, cx, cy, hx, hy, r, color);
+        fill_sdf_box(buffer, sw, sh, x + w - ri, y + h - ri, x + w, y + h, cx, cy, hx, hy, r, color);
+    } else {
+        fill_sdf_box(buffer, sw, sh, x, y, x + w, y + h, cx, cy, hx, hy, r, color);
+    }
+}
+
+fn stroke_sdf_box(
+    buffer: &mut [u8],
+    sw: usize,
+    sh: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    let x0 = x0.max(0);
+    let y0 = y0.max(0);
+    let x1 = x1.min(sw as i32);
+    let y1 = y1.min(sh as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
-        for px in x0..x1 {
+        let row_off = (py as usize * sw + x0 as usize) * 4;
+        let row = &mut buffer[row_off..row_off + (x1 - x0) as usize * 4];
+        for (i, px) in (x0..x1).enumerate() {
             let fx = px as f32 + 0.5;
             let dist = rounded_rect_sdf(fx, fy, cx, cy, hx, hy, r);
-            if dist < 0.75 {
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                blend_pixel_premul(buffer, sw, sh, px, py, color, cov);
+            if dist < 0.75 && dist > -(thickness + 0.75) {
+                let outer = (0.5 - dist).clamp(0.0, 1.0);
+                let inner = (dist + thickness + 0.5).clamp(0.0, 1.0);
+                let cov = outer.min(inner);
+                if cov > 0.005 {
+                    let sa = ((color[3] as f32) * cov + 0.5).min(255.0) as u8;
+                    blend_pixel_slice(&mut row[i * 4..i * 4 + 4], color, sa);
+                }
             }
         }
     }
@@ -255,7 +345,7 @@ pub(super) fn stroke_rounded_rect(
     color: [u8; 4],
 ) {
     let [x, y, w, h] = rect;
-    if w <= 0 || h <= 0 || thickness <= 0.0 {
+    if w <= 0 || h <= 0 || thickness <= 0.0 || color[3] == 0 {
         return;
     }
     let sw = screen_size.0 as usize;
@@ -265,23 +355,89 @@ pub(super) fn stroke_rounded_rect(
     let cy = y as f32 + h as f32 * 0.5;
     let hx = w as f32 * 0.5;
     let hy = h as f32 * 0.5;
-    let x0 = x.max(0);
-    let y0 = y.max(0);
-    let x1 = (x + w).min(sw as i32);
-    let y1 = (y + h).min(sh as i32);
+    let corner = ((r + thickness).ceil() as i32 + 1).min(w / 2).min(h / 2);
 
+    if corner > 0 && 2 * corner < w && 2 * corner < h {
+        let band = (thickness.ceil() as i32 + 1).min(corner);
+        // Top & bottom straight edge strips (1D coverage per row)
+        for py in y..(y + band) {
+            let dist = (py as f32 + 0.5 - cy).abs() - hy;
+            let cov = (0.5 - dist).clamp(0.0, 1.0).min((dist + thickness + 0.5).clamp(0.0, 1.0));
+            if cov > 0.005 {
+                let a = ((color[3] as f32) * cov + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [x + corner, py, w - 2 * corner, 1], [color[0], color[1], color[2], a]);
+            }
+        }
+        for py in (y + h - band)..(y + h) {
+            let dist = (py as f32 + 0.5 - cy).abs() - hy;
+            let cov = (0.5 - dist).clamp(0.0, 1.0).min((dist + thickness + 0.5).clamp(0.0, 1.0));
+            if cov > 0.005 {
+                let a = ((color[3] as f32) * cov + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [x + corner, py, w - 2 * corner, 1], [color[0], color[1], color[2], a]);
+            }
+        }
+        // Left & right straight edge strips (1D coverage per column)
+        for px in x..(x + band) {
+            let dist = (px as f32 + 0.5 - cx).abs() - hx;
+            let cov = (0.5 - dist).clamp(0.0, 1.0).min((dist + thickness + 0.5).clamp(0.0, 1.0));
+            if cov > 0.005 {
+                let a = ((color[3] as f32) * cov + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [px, y + corner, 1, h - 2 * corner], [color[0], color[1], color[2], a]);
+            }
+        }
+        for px in (x + w - band)..(x + w) {
+            let dist = (px as f32 + 0.5 - cx).abs() - hx;
+            let cov = (0.5 - dist).clamp(0.0, 1.0).min((dist + thickness + 0.5).clamp(0.0, 1.0));
+            if cov > 0.005 {
+                let a = ((color[3] as f32) * cov + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [px, y + corner, 1, h - 2 * corner], [color[0], color[1], color[2], a]);
+            }
+        }
+        // Four corner quadrants
+        stroke_sdf_box(buffer, sw, sh, x, y, x + corner, y + corner, cx, cy, hx, hy, r, thickness, color);
+        stroke_sdf_box(buffer, sw, sh, x + w - corner, y, x + w, y + corner, cx, cy, hx, hy, r, thickness, color);
+        stroke_sdf_box(buffer, sw, sh, x, y + h - corner, x + corner, y + h, cx, cy, hx, hy, r, thickness, color);
+        stroke_sdf_box(buffer, sw, sh, x + w - corner, y + h - corner, x + w, y + h, cx, cy, hx, hy, r, thickness, color);
+    } else {
+        stroke_sdf_box(buffer, sw, sh, x, y, x + w, y + h, cx, cy, hx, hy, r, thickness, color);
+    }
+}
+
+fn shadow_sdf_box(
+    buffer: &mut [u8],
+    sw: usize,
+    sh: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    r: f32,
+    sp: f32,
+    max_alpha: u8,
+) {
+    let x0 = x0.max(0);
+    let y0 = y0.max(0);
+    let x1 = x1.min(sw as i32);
+    let y1 = y1.min(sh as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     for py in y0..y1 {
         let fy = py as f32 + 0.5;
-        for px in x0..x1 {
+        let row_off = (py as usize * sw + x0 as usize) * 4;
+        let row = &mut buffer[row_off..row_off + (x1 - x0) as usize * 4];
+        for (i, px) in (x0..x1).enumerate() {
             let fx = px as f32 + 0.5;
             let dist = rounded_rect_sdf(fx, fy, cx, cy, hx, hy, r);
-            if dist < 0.75 && dist > -(thickness + 0.75) {
-                let outer = (0.5 - dist).clamp(0.0, 1.0);
-                let inner = (dist + thickness + 0.5).clamp(0.0, 1.0);
-                let cov = outer.min(inner);
-                if cov > 0.005 {
-                    blend_pixel_premul(buffer, sw, sh, px, py, color, cov);
-                }
+            if dist > -1.0 && dist < sp {
+                let t = (1.0 - (dist.max(0.0) / sp)).clamp(0.0, 1.0);
+                let falloff = t * t;
+                let sa = ((max_alpha as f32) * falloff + 0.5).min(255.0) as u8;
+                blend_pixel_slice(&mut row[i * 4..i * 4 + 4], [0, 0, 0, max_alpha], sa);
             }
         }
     }
@@ -296,7 +452,7 @@ pub(super) fn draw_soft_shadow(
     max_alpha: u8,
 ) {
     let [x, y, w, h] = rect;
-    if w <= 0 || h <= 0 || spread <= 0 {
+    if w <= 0 || h <= 0 || spread <= 0 || max_alpha == 0 {
         return;
     }
     let sw = screen_size.0 as usize;
@@ -307,22 +463,59 @@ pub(super) fn draw_soft_shadow(
     let hx = w as f32 * 0.5;
     let hy = h as f32 * 0.5;
     let sp = spread as f32;
-    let x0 = (x - spread).max(0);
-    let y0 = (y - spread).max(0);
-    let x1 = (x + w + spread).min(sw as i32);
-    let y1 = (y + h + spread + 2).min(sh as i32);
+    let x0 = x - spread;
+    let y0 = y - spread;
+    let x1 = x + w + spread;
+    let y1 = y + h + spread + 2;
+    let ri = (r.ceil() as i32 + 1).min(w / 2).min(h / 2);
 
-    for py in y0..y1 {
-        let fy = py as f32 + 0.5;
-        for px in x0..x1 {
-            let fx = px as f32 + 0.5;
-            let dist = rounded_rect_sdf(fx, fy, cx, cy, hx, hy, r);
+    if 2 * ri < w && 2 * ri < h {
+        let mid_x0 = x + ri;
+        let mid_x1 = x + w - ri;
+        let mid_y0 = y + ri;
+        let mid_y1 = y + h - ri;
+
+        // Top & bottom straight bands (1D falloff per row, skip interior!)
+        for py in y0..(y + 2) {
+            let dist = (py as f32 + 0.5 - cy).abs() - hy;
             if dist > -1.0 && dist < sp {
                 let t = (1.0 - (dist.max(0.0) / sp)).clamp(0.0, 1.0);
-                let falloff = t * t;
-                blend_pixel_premul(buffer, sw, sh, px, py, [0, 0, 0, max_alpha], falloff);
+                let a = ((max_alpha as f32) * (t * t) + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [mid_x0, py, mid_x1 - mid_x0, 1], [0, 0, 0, a]);
             }
         }
+        for py in (y + h - 1)..y1 {
+            let dist = (py as f32 + 0.5 - cy).abs() - hy;
+            if dist > -1.0 && dist < sp {
+                let t = (1.0 - (dist.max(0.0) / sp)).clamp(0.0, 1.0);
+                let a = ((max_alpha as f32) * (t * t) + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [mid_x0, py, mid_x1 - mid_x0, 1], [0, 0, 0, a]);
+            }
+        }
+        // Left & right straight bands (1D falloff per column)
+        for px in x0..(x + 2) {
+            let dist = (px as f32 + 0.5 - cx).abs() - hx;
+            if dist > -1.0 && dist < sp {
+                let t = (1.0 - (dist.max(0.0) / sp)).clamp(0.0, 1.0);
+                let a = ((max_alpha as f32) * (t * t) + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [px, mid_y0, 1, mid_y1 - mid_y0], [0, 0, 0, a]);
+            }
+        }
+        for px in (x + w - 1)..x1 {
+            let dist = (px as f32 + 0.5 - cx).abs() - hx;
+            if dist > -1.0 && dist < sp {
+                let t = (1.0 - (dist.max(0.0) / sp)).clamp(0.0, 1.0);
+                let a = ((max_alpha as f32) * (t * t) + 0.5).min(255.0) as u8;
+                fill_rect(buffer, screen_size, [px, mid_y0, 1, mid_y1 - mid_y0], [0, 0, 0, a]);
+            }
+        }
+        // Four corner regions
+        shadow_sdf_box(buffer, sw, sh, x0, y0, mid_x0, mid_y0, cx, cy, hx, hy, r, sp, max_alpha);
+        shadow_sdf_box(buffer, sw, sh, mid_x1, y0, x1, mid_y0, cx, cy, hx, hy, r, sp, max_alpha);
+        shadow_sdf_box(buffer, sw, sh, x0, mid_y1, mid_x0, y1, cx, cy, hx, hy, r, sp, max_alpha);
+        shadow_sdf_box(buffer, sw, sh, mid_x1, mid_y1, x1, y1, cx, cy, hx, hy, r, sp, max_alpha);
+    } else {
+        shadow_sdf_box(buffer, sw, sh, x0, y0, x1, y1, cx, cy, hx, hy, r, sp, max_alpha);
     }
 }
 
@@ -409,15 +602,35 @@ pub(super) fn blend_rect_alpha(
     rect: [i32; 4],
     color: [u8; 4],
 ) {
+    if color[3] == 0 {
+        return;
+    }
     let (screen_w, screen_h) = screen_size;
     let [x, y, w, h] = rect;
-    let x0 = x.clamp(0, screen_w as i32);
-    let x1 = (x + w).clamp(0, screen_w as i32);
-    let y0 = y.clamp(0, screen_h as i32);
-    let y1 = (y + h).clamp(0, screen_h as i32);
+    let x0 = x.clamp(0, screen_w as i32) as usize;
+    let x1 = (x + w).clamp(0, screen_w as i32) as usize;
+    let y0 = y.clamp(0, screen_h as i32) as usize;
+    let y1 = (y + h).clamp(0, screen_h as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let sa = color[3] as u32;
+    let inv = 255 - sa;
+    let sr = color[0] as u32 * sa;
+    let sg = color[1] as u32 * sa;
+    let sb = color[2] as u32 * sa;
+    let sa_255 = sa * 255;
+    let stride = screen_w as usize * 4;
+    let row_len = (x1 - x0) * 4;
+    let x_off = x0 * 4;
+
     for py in y0..y1 {
-        for px in x0..x1 {
-            blend_pixel_premul(buffer, screen_w as usize, screen_h as usize, px, py, color, 1.0);
+        let row_start = py * stride + x_off;
+        for p in buffer[row_start..row_start + row_len].chunks_exact_mut(4) {
+            p[0] = div255(sr + p[0] as u32 * inv);
+            p[1] = div255(sg + p[1] as u32 * inv);
+            p[2] = div255(sb + p[2] as u32 * inv);
+            p[3] = div255(sa_255 + p[3] as u32 * inv);
         }
     }
 }
@@ -584,30 +797,37 @@ pub(super) fn blit_premul(
 ) {
     let dw = dst_size.0 as i32;
     let dh = dst_size.1 as i32;
-    for sy in 0..src_h {
-        let py = dst_y + sy;
-        if py < 0 || py >= dh {
-            continue;
-        }
-        for sx in 0..src_w {
-            let px = dst_x + sx;
-            if px < 0 || px >= dw {
+    let sy0 = (-dst_y).max(0);
+    let sy1 = src_h.min(dh - dst_y);
+    let sx0 = (-dst_x).max(0);
+    let sx1 = src_w.min(dw - dst_x);
+    if sy0 >= sy1 || sx0 >= sx1 {
+        return;
+    }
+    let span = (sx1 - sx0) as usize * 4;
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dw as usize * 4;
+    let sx_off = sx0 as usize * 4;
+    let dx_off = (dst_x + sx0) as usize * 4;
+
+    for sy in sy0..sy1 {
+        let s_start = sy as usize * src_stride + sx_off;
+        let d_start = (dst_y + sy) as usize * dst_stride + dx_off;
+        let s_row = &src[s_start..s_start + span];
+        let d_row = &mut dst[d_start..d_start + span];
+        for (sp, dp) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+            let sa = sp[3];
+            if sa == 0 {
                 continue;
             }
-            let so = ((sy * src_w + sx) * 4) as usize;
-            let sa = src[so + 3] as f32 / 255.0;
-            if sa <= 0.001 {
-                continue;
-            }
-            let doff = ((py * dw + px) * 4) as usize;
-            if sa >= 0.999 {
-                dst[doff..doff + 4].copy_from_slice(&src[so..so + 4]);
+            if sa == 255 {
+                dp.copy_from_slice(sp);
             } else {
-                let inv = 1.0 - sa;
-                dst[doff] = (src[so] as f32 + dst[doff] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[doff + 1] = (src[so + 1] as f32 + dst[doff + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[doff + 2] = (src[so + 2] as f32 + dst[doff + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                dst[doff + 3] = 255;
+                let inv = (255 - sa) as u32;
+                dp[0] = (sp[0] as u32 + ((dp[0] as u32 * inv + 128) >> 8)).min(255) as u8;
+                dp[1] = (sp[1] as u32 + ((dp[1] as u32 * inv + 128) >> 8)).min(255) as u8;
+                dp[2] = (sp[2] as u32 + ((dp[2] as u32 * inv + 128) >> 8)).min(255) as u8;
+                dp[3] = 255;
             }
         }
     }
@@ -624,12 +844,17 @@ pub(super) fn fill_rect(buffer: &mut [u8], screen_size: (u32, u32), rect: [i32; 
     let x1 = (x + w).clamp(0, screen_w as i32) as usize;
     let y0 = y.clamp(0, screen_h as i32) as usize;
     let y1 = (y + h).clamp(0, screen_h as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = screen_w as usize * 4;
+    let row_len = (x1 - x0) * 4;
+    let x_off = x0 * 4;
 
     for py in y0..y1 {
-        let row_start = (py * screen_w as usize) * 4;
-        for px in x0..x1 {
-            let offset = row_start + px * 4;
-            buffer[offset..offset + 4].copy_from_slice(&color);
+        let row_start = py * stride + x_off;
+        for px in buffer[row_start..row_start + row_len].chunks_exact_mut(4) {
+            px.copy_from_slice(&color);
         }
     }
 }
