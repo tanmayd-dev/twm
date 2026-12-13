@@ -16,7 +16,6 @@
 | Spotlight built-in application catalog | [`twm-shell/src/ui/spotlight.rs`](../twm-shell/src/ui/spotlight.rs) | `./scripts/install.sh` + restart `twm` |
 | Empty-workspace dock pinned items | [`twm-shell/src/ui/dock.rs`](../twm-shell/src/ui/dock.rs) | `./scripts/install.sh` + restart `twm` |
 | Desktop wallpaper | [`assets/wallpaper.ppm`](../assets/wallpaper.ppm) (compiled into binary) | `./scripts/install.sh` + restart `twm` |
-| Custom power-profile handler | `~/.config/twm/scripts/twm-power-profile` or `~/.local/bin/twm-power-profile` | Immediate (no rebuild) |
 | Modular launcher & helper scripts | [`scripts/modules/`](../scripts/modules/) or `~/.config/twm/scripts/` | Immediate (no rebuild) |
 | Session environment variables & backend selection | [`scripts/starttwm`](../scripts/starttwm) | Next session start |
 
@@ -49,8 +48,8 @@ To add or override a script without recompiling, drop an executable script into 
 ## 3. Power Profiles (`twm-shell/src/ui/bar_popups.rs`)
 
 Clicking the battery widget on the bar opens the 3-profile selector (`power-saver`, `balanced`, `performance`).
-- If an executable `twm-power-profile` script exists in `~/.config/twm/scripts/` or `~/.local/bin/`, `twm` invokes it with the selected profile name (`power-saver`, `balanced`, or `performance`) so you can drive custom sysfs/CPU/GPU knobs directly.
-- Otherwise `twm` uses `powerprofilesctl` (and `cpupower frequency-set -g performance` when `powerprofilesctl` does not expose a native `performance` platform driver).
+- `twm` reads `/sys/devices/system/cpu/cpufreq/policy0/scaling_governor` and writes directly to `/sys/devices/system/cpu/cpufreq/policy*/scaling_governor`, `/sys/devices/system/cpu/cpufreq/boost`, and `/sys/class/drm/card*/device/power_dpm_force_performance_level` asynchronously on a background thread.
+- Ensure your user (`wheel`) has write access to those sysfs paths via `/etc/tmpfiles.d/twm-power.conf`.
 
 ---
 

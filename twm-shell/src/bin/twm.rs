@@ -51,7 +51,7 @@ struct Args {
     #[arg(long, short = 's')]
     startup: Option<String>,
 
-    /// Do not run ~/.local/bin/twm-autostart when no startup command is given
+    /// Do not start the built-in clipboard watcher (wl-paste --watch cliphist store)
     #[arg(long, default_value_t = false)]
     no_autostart: bool,
 
