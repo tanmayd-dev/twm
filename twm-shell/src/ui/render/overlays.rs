@@ -748,6 +748,23 @@ pub(super) fn rasterize_bt_popup(
     }
 }
 
+fn draw_tag_icon(buf: &mut [u8], size: (u32, u32), idx: usize, x: i32, y: i32, color: [u8; 4]) {
+    // 8x8 pixel icons for tags 6..9 (indices 5..=8)
+    let rows: [u8; 8] = match idx {
+        5 => [0x7e, 0xff, 0xff, 0xff, 0x7e, 0x18, 0x10, 0x00], // Chat bubble
+        6 => [0x1e, 0x12, 0x12, 0x12, 0x72, 0xf6, 0x60, 0x00], // Music note
+        7 => [0x3c, 0x5a, 0x81, 0xff, 0x81, 0x5a, 0x3c, 0x00], // Web globe
+        _ => [0x00, 0x7e, 0xdb, 0xff, 0xff, 0xa5, 0x00, 0x00], // Gamepad
+    };
+    for (ry, bits) in rows.iter().enumerate() {
+        for rx in 0..8 {
+            if (bits & (0x80 >> rx)) != 0 {
+                fill_rect(buf, size, [x + rx, y + ry as i32, 1, 1], color);
+            }
+        }
+    }
+}
+
 pub(super) fn rasterize_tag_grid(
     buf: &mut [u8],
     bw: i32,
@@ -789,7 +806,12 @@ pub(super) fn rasterize_tag_grid(
         stroke_rounded_rect(buf, size, [lx, ly, cw, ch], 7.0, 1.5, border);
 
         let label = crate::config::TAG_GRID_LABELS.get(idx).copied().unwrap_or("?");
-        draw_text(buf, size, label, lx + 10, ly + 12, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        if idx >= 5 {
+            draw_tag_icon(buf, size, idx, lx + 12, ly + 11, [0x66, 0xd9, 0xef, 0xff]);
+            draw_text(buf, size, label, lx + 26, ly + 12, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        } else {
+            draw_text(buf, size, label, lx + 10, ly + 12, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        }
 
         let win_count = state.windows.iter().filter(|win| (win.tag & (1u32 << idx)) != 0).count();
         let count_str = if win_count == 0 {

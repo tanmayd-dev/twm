@@ -103,8 +103,8 @@ impl BarState {
             .collect()
     }
 
-    /// Return tag indicators visible in the bar: free tags (1..=5) are always
-    /// shown; dedicated tags (6..=9) are auto-hidden unless occupied or active.
+    /// Return tag indicators visible in the bar: only free tags (1..=5) are
+    /// displayed in the bar; tags 6..=9 are hidden from the bar and accessed via bindings.
     pub fn visible_tag_indicators(
         &self,
         active_tags: u32,
@@ -112,7 +112,7 @@ impl BarState {
     ) -> Vec<TagIndicator> {
         self.tag_indicators(active_tags, windows)
             .into_iter()
-            .filter(|t| t.tag <= crate::config::FREE_TAGS || t.active || t.occupied)
+            .filter(|t| t.tag <= crate::config::FREE_TAGS)
             .collect()
     }
 

@@ -1586,8 +1586,24 @@ impl WaylandState {
                         shell.pending_closes.push(focused_id);
                     }
                     handled = true;
-                } else if (6.0..222.0).contains(&x) {
-                    let tag_index = ((x - 6.0) / 24.0).floor() as u32;
+                } else if let Some(tag_index) = shell
+                    .bar
+                    .visible_tag_indicators(shell.active_tags, &shell.windows)
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, ind)| {
+                        let [tx, ty, tw, th] = crate::ui::bar::tag_pill_rect(bh, idx);
+                        if x >= tx as f64
+                            && x < (tx + tw) as f64
+                            && y >= ty as f64
+                            && y < (ty + th) as f64
+                        {
+                            Some(ind.tag - 1)
+                        } else {
+                            None
+                        }
+                    })
+                {
                     if tag_index < crate::config::NUM_TAGS as u32 {
                         shell
                             .ui_anim
