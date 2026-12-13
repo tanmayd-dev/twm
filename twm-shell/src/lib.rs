@@ -117,6 +117,12 @@ pub struct ShellState {
     /// Native system/power menu overlay state
     #[serde(default)]
     pub sysmenu: crate::ui::sysmenu::SysMenuState,
+    /// Built-in notification daemon toast stack
+    #[serde(default)]
+    pub notifications: crate::ui::notifications::NotificationState,
+    /// Built-in volume control popup
+    #[serde(default)]
+    pub volume_popup: crate::ui::volume::VolumePopupState,
     /// Gamepad state
     #[serde(default)]
     pub gamepad: crate::input::gamepad::GamepadState,
@@ -158,6 +164,12 @@ pub struct ShellState {
     /// Backend mode (0=DRM, 1=Headless, 2=Winit, 3=HeadlessGpu).
     #[serde(default)]
     pub backend_mode: u32,
+    /// Window ID currently brought forward from the scratchpad (if any).
+    #[serde(default)]
+    pub scratchpad_active: Option<u32>,
+    /// Window IDs already visited during the current scratchpad cycle.
+    #[serde(default)]
+    pub scratchpad_visited: Vec<u32>,
     /// Live status-widget refresh signal shared with background status watcher.
     #[serde(skip, default = "default_status_refresh")]
     pub status_refresh: Arc<(Mutex<StatusControl>, std::sync::Condvar)>,
@@ -245,6 +257,8 @@ impl ShellState {
             bar,
             dock: crate::ui::dock::DockState::new(1920, 1080),
             spotlight: crate::ui::spotlight::SpotlightState::new(1920, 1080),
+            notifications: Default::default(),
+            volume_popup: Default::default(),
             battery: crate::ui::battery::BatteryState::new(),
             gamepad_mode: default_gamepad_mode(),
             tablet_confined: false,
@@ -267,6 +281,8 @@ impl ShellState {
             render_latencies_us: std::collections::VecDeque::with_capacity(600),
             gpu_backend_active: false,
             backend_mode: 0,
+            scratchpad_active: None,
+            scratchpad_visited: Vec::new(),
             status_refresh: default_status_refresh(),
         }
     }

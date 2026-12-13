@@ -95,6 +95,8 @@ pub(super) struct UiCaches {
     pub(super) radial: Option<CachedSurface>,
     pub(super) osk: Option<CachedSurface>,
     pub(super) sysmenu: Option<CachedSurface>,
+    pub(super) volume_popup: Option<CachedSurface>,
+    pub(super) notifications: Option<CachedSurface>,
     pub(super) battery_edges: [SolidColorBuffer; 4],
     pub(super) window_borders: HashMap<u32, [SolidColorBuffer; 4]>,
 }
@@ -108,6 +110,8 @@ impl Default for UiCaches {
             radial: None,
             osk: None,
             sysmenu: None,
+            volume_popup: None,
+            notifications: None,
             battery_edges: std::array::from_fn(|_| SolidColorBuffer::default()),
             window_borders: HashMap::new(),
         }
@@ -781,6 +785,14 @@ pub(super) fn glyph(character: char) -> [u8; 7] {
         '\u{26a1}' => [6, 12, 30, 6, 12, 24, 16],
         '\u{25ae}' => [4, 14, 10, 14, 14, 14, 14],
         '\u{25f7}' => [14, 21, 21, 23, 17, 17, 14],
+        '\u{2022}' => [0, 0, 14, 14, 14, 0, 0],
+        '\u{2026}' => [0, 0, 0, 0, 0, 0, 21],
+        '\u{2013}' | '\u{2014}' => [0, 0, 0, 31, 0, 0, 0],
+        '\u{2190}' => [0, 4, 8, 31, 8, 4, 0],
+        '\u{2192}' => [0, 4, 2, 31, 2, 4, 0],
+        '\u{2191}' => [4, 14, 21, 4, 4, 4, 4],
+        '\u{2193}' => [4, 4, 4, 4, 21, 14, 4],
+        '\u{2713}' => [0, 1, 2, 4, 20, 8, 0],
         ' ' => [0; 7],
         _ => [0, 14, 17, 17, 17, 14, 0],
     }

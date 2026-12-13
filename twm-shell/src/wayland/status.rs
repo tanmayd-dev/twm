@@ -181,7 +181,7 @@ pub(super) fn refresh_status_widgets(
         }
         let items = [
             if vol_changed {
-                volume.map(|v| ("twm-volume", v, Some("pavucontrol")))
+                volume.map(|v| ("twm-volume", v, Some("twm:volume")))
             } else {
                 None
             },

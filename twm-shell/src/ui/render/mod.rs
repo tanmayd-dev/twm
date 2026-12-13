@@ -252,6 +252,72 @@ pub(crate) fn render_foreground_overlays(
                 }
             }
         }
+
+        if state.volume_popup.visible {
+            let [vx, vy, vw, vh] = state.volume_popup.geometry;
+            let bw = vw + SHADOW_PAD * 2;
+            let bh = vh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, vw);
+            key = hash_i32(key, vh);
+            key = hash_u32(key, state.volume_popup.volume_pct);
+            key = hash_u32(key, state.volume_popup.muted as u32);
+            key = hash_u32(key, state.volume_popup.mic_muted as u32);
+            key = hash_bytes(key, state.volume_popup.sink_name.as_bytes());
+            let surface = caches
+                .volume_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_volume_popup(buf, w, h, SHADOW_PAD, &state.volume_popup);
+            });
+            if let Some(el) = surface.element(renderer, vx - SHADOW_PAD, vy - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        let visible_notifs = state.notifications.visible_items();
+        if !visible_notifs.is_empty() {
+            let min_x = visible_notifs
+                .iter()
+                .map(|n| n.geometry[0])
+                .min()
+                .unwrap_or(0);
+            let min_y = visible_notifs
+                .iter()
+                .map(|n| n.geometry[1])
+                .min()
+                .unwrap_or(0);
+            let max_y = visible_notifs
+                .iter()
+                .map(|n| n.geometry[1] + n.geometry[3])
+                .max()
+                .unwrap_or(min_y + 48);
+            let nw = crate::ui::notifications::NOTIFICATION_WIDTH;
+            let nh = (max_y - min_y).max(1);
+            let bw = nw + SHADOW_PAD * 2;
+            let bh = nh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, nw);
+            key = hash_i32(key, nh);
+            for n in visible_notifs {
+                key = hash_u32(key, n.id);
+                key = hash_u32(key, n.urgency as u32);
+                key = hash_i32(key, n.geometry[1]);
+                key = hash_i32(key, n.geometry[3]);
+                key = hash_bytes(key, n.app_name.as_bytes());
+                key = hash_bytes(key, n.summary.as_bytes());
+                key = hash_bytes(key, n.body.as_bytes());
+            }
+            let surface = caches
+                .notifications
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_notifications(buf, w, h, SHADOW_PAD, min_y, visible_notifs);
+            });
+            if let Some(el) = surface.element(renderer, min_x - SHADOW_PAD, min_y - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
     });
     elements
 }

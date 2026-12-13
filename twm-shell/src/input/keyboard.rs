@@ -1,7 +1,7 @@
 //! Dwl-style keyboard bindings and window-manager actions.
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
-use crate::wm::{is_window_visible, recompute_current_layout, update_focus};
+use crate::wm::{focus_step, is_window_visible, recompute_current_layout, update_focus};
 use crate::ShellState;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -44,6 +44,50 @@ pub fn process_key_event(
     modifiers: KeyModifiers,
 ) -> bool {
     let key = key.to_ascii_lowercase();
+    // Always allow screenshot shortcuts even when Spotlight/SysMenu/overlays are open.
+    match key.as_str() {
+        "s" if modifiers == KeyModifiers::LOGO => {
+            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot region; else exec \"$HOME/.local/bin/screenshot\" region; fi");
+            return true;
+        }
+        "s" if modifiers == KeyModifiers::LOGO_SHIFT => {
+            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot window; else exec \"$HOME/.local/bin/screenshot\" window; fi");
+            return true;
+        }
+        "s" if modifiers == KeyModifiers::LOGO_CTRL_SHIFT => {
+            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
+            return true;
+        }
+        "print" if modifiers == KeyModifiers::NONE => {
+            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
+            return true;
+        }
+        _ => {}
+    }
+    if state.volume_popup.visible && modifiers == KeyModifiers::NONE {
+        match key.as_str() {
+            "escape" => {
+                state.volume_popup.hide();
+                return true;
+            }
+            "left" | "minus" => {
+                state.volume_popup.step_volume(-5);
+                crate::signal_status_refresh(&state.status_refresh);
+                return true;
+            }
+            "right" | "equal" => {
+                state.volume_popup.step_volume(5);
+                crate::signal_status_refresh(&state.status_refresh);
+                return true;
+            }
+            "m" => {
+                state.volume_popup.toggle_mute();
+                crate::signal_status_refresh(&state.status_refresh);
+                return true;
+            }
+            _ => {}
+        }
+    }
     if state.spotlight.visible {
         if modifiers != KeyModifiers::NONE
             && modifiers != KeyModifiers::SHIFT
@@ -256,7 +300,7 @@ pub fn process_key_event(
             toggle_scratchpad(state, observer);
         }
         "grave" if exact(KeyModifiers::LOGO_SHIFT) => {
-            toggle_focused_in_scratchpad(state, observer);
+            push_focused_to_scratchpad(state, observer);
         }
         "backspace" if exact(KeyModifiers::LOGO) => {
             let [ow, oh] = state.output_size;
@@ -381,7 +425,7 @@ pub fn process_key_event(
             toggle_scratchpad(state, observer);
         }
         "tab" if exact(KeyModifiers::LOGO_SHIFT) => {
-            toggle_focused_in_scratchpad(state, observer);
+            push_focused_to_scratchpad(state, observer);
         }
         "0" if exact(KeyModifiers::LOGO) => view_tags(state, observer, tag_mask()),
         "0" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_to_tag(state, observer, tag_mask()),
@@ -444,62 +488,88 @@ fn format_keybind_metric(modifiers: KeyModifiers, key: &str) -> String {
     format!("feature.keybind.{}", parts.join("+"))
 }
 
+fn show_scratchpad_window(state: &mut ShellState, observer: &Arc<ObserverHub>, idx: usize) {
+    let out = state.output_geometry();
+    let bar_h = state.effective_bar_height() as i32;
+    let wid = state.windows[idx].id;
+    let w = &mut state.windows[idx];
+    w.scratchpad = false;
+    w.tag = state.active_tags.max(1);
+    w.floating = true;
+    if w.floating_geometry.is_none() {
+        let avail_w = out[2].max(1);
+        let avail_h = (out[3] - bar_h).max(1);
+        let fw = (avail_w * 3 / 5).max(480).min(avail_w);
+        let fh = (avail_h * 3 / 5).max(360).min(avail_h);
+        w.floating_geometry = Some([
+            out[0] + (avail_w - fw) / 2,
+            out[1] + bar_h + (avail_h - fh) / 2,
+            fw,
+            fh,
+        ]);
+    }
+    state.scratchpad_active = Some(wid);
+    if !state.scratchpad_visited.contains(&wid) {
+        state.scratchpad_visited.push(wid);
+    }
+    update_focus(state, observer, Some(wid));
+}
+
 fn toggle_scratchpad(state: &mut ShellState, observer: &Arc<ObserverHub>) {
     crate::telemetry::inc("feature.wm.scratchpad_toggle");
-    if let Some(idx) = state.windows.iter().position(|w| w.scratchpad) {
-        let out = state.output_geometry();
-        let bar_h = state.effective_bar_height() as i32;
-        let wid = state.windows[idx].id;
-        let w = &mut state.windows[idx];
-        w.scratchpad = false;
-        w.tag = state.active_tags.max(1);
-        w.floating = true;
-        if w.floating_geometry.is_none() {
-            let avail_w = out[2].max(1);
-            let avail_h = (out[3] - bar_h).max(1);
-            let fw = (avail_w * 3 / 5).max(480).min(avail_w);
-            let fh = (avail_h * 3 / 5).max(360).min(avail_h);
-            w.floating_geometry = Some([
-                out[0] + (avail_w - fw) / 2,
-                out[1] + bar_h + (avail_h - fh) / 2,
-                fw,
-                fh,
-            ]);
+
+    if let Some(active_id) = state.scratchpad_active {
+        if let Some(cur_idx) = state
+            .windows
+            .iter()
+            .position(|w| w.id == active_id && !w.scratchpad)
+        {
+            let cur_focused_and_visible = state.focused_id == active_id
+                && crate::wm::is_entry_visible(&state.windows[cur_idx], state.active_tags);
+            if !cur_focused_and_visible {
+                show_scratchpad_window(state, observer, cur_idx);
+                return;
+            }
+
+            if !state.scratchpad_visited.contains(&active_id) {
+                state.scratchpad_visited.push(active_id);
+            }
+            state.windows[cur_idx].scratchpad = true;
+            state.windows[cur_idx].floating = true;
+
+            if let Some(next_idx) = state
+                .windows
+                .iter()
+                .position(|w| w.scratchpad && !state.scratchpad_visited.contains(&w.id))
+            {
+                show_scratchpad_window(state, observer, next_idx);
+            } else {
+                state.scratchpad_active = None;
+                state.scratchpad_visited.clear();
+                update_focus(state, observer, None);
+            }
+            return;
         }
-        update_focus(state, observer, Some(wid));
-    } else if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
+    }
+
+    state.scratchpad_active = None;
+    state.scratchpad_visited.clear();
+    if let Some(idx) = state.windows.iter().position(|w| w.scratchpad) {
+        show_scratchpad_window(state, observer, idx);
+    }
+}
+
+fn push_focused_to_scratchpad(state: &mut ShellState, observer: &Arc<ObserverHub>) {
+    if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
+        let wid = w.id;
         w.scratchpad = true;
         w.floating = true;
-        update_focus(state, observer, None);
-    }
-}
-
-fn toggle_focused_in_scratchpad(state: &mut ShellState, observer: &Arc<ObserverHub>) {
-    if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
-        w.scratchpad = !w.scratchpad;
-        if w.scratchpad {
-            w.floating = true;
+        if state.scratchpad_active == Some(wid) {
+            state.scratchpad_active = None;
         }
+        state.scratchpad_visited.retain(|&id| id != wid);
         update_focus(state, observer, None);
     }
-}
-
-fn focus_step(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
-    let visible: Vec<u32> = state
-        .windows
-        .iter()
-        .filter(|w| crate::wm::is_entry_visible(w, state.active_tags))
-        .map(|w| w.id)
-        .collect();
-    if visible.is_empty() {
-        return;
-    }
-    let current = visible
-        .iter()
-        .position(|id| *id == state.focused_id)
-        .unwrap_or(0) as isize;
-    let next = (current + step).rem_euclid(visible.len() as isize) as usize;
-    update_focus(state, observer, Some(visible[next]));
 }
 
 fn view_tags(state: &mut ShellState, observer: &Arc<ObserverHub>, tags: u32) {
@@ -1155,6 +1225,108 @@ mod tests {
         ));
         assert!(state.windows[0].scratchpad);
         assert_eq!(state.focused_id, 2);
+    }
+
+    #[test]
+    fn mod_tab_does_nothing_when_scratchpad_is_empty() {
+        let (mut state, observer) = state_with_windows();
+        state.output_size = [1920, 1080];
+        recompute_current_layout(&mut state);
+        assert_eq!(state.focused_id, 1);
+
+        // Super+Tab with empty scratchpad must not push the workspace window to scratchpad
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO
+        ));
+        assert!(!state.windows[0].scratchpad);
+        assert!(!state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 1);
+        assert!(state.scratchpad_active.is_none());
+    }
+
+    #[test]
+    fn mod_tab_cycles_multiple_scratchpad_windows_and_refocuses_unfocused() {
+        let (mut state, observer) = state_with_windows();
+        state.output_size = [1920, 1080];
+        recompute_current_layout(&mut state);
+
+        // Push #1 and #2 to scratchpad via Super+Shift+Tab
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO_SHIFT
+        ));
+        assert_eq!(state.focused_id, 2);
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO_SHIFT
+        ));
+        assert!(state.windows[0].scratchpad);
+        assert!(state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 3);
+
+        // First Super+Tab brings #1 forward
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO
+        ));
+        assert!(!state.windows[0].scratchpad);
+        assert!(state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 1);
+
+        // Switching focus to workspace window #3 and pressing Super+Tab brings #1 back to focus
+        update_focus(&mut state, &observer, Some(3));
+        assert_eq!(state.focused_id, 3);
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO
+        ));
+        assert!(!state.windows[0].scratchpad);
+        assert!(state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 1);
+
+        // Super+Tab while #1 is focused cycles: hides #1 and brings #2 forward
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO
+        ));
+        assert!(state.windows[0].scratchpad);
+        assert!(!state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 2);
+
+        // Super+Tab while #2 is focused hides #2 and returns focus to workspace (#3)
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO
+        ));
+        assert!(state.windows[0].scratchpad);
+        assert!(state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 3);
+
+        // Next Super+Tab starts the cycle again at #1
+        assert!(process_key_event(
+            &mut state,
+            &observer,
+            "tab",
+            KeyModifiers::LOGO
+        ));
+        assert!(!state.windows[0].scratchpad);
+        assert!(state.windows[1].scratchpad);
+        assert_eq!(state.focused_id, 1);
     }
 
     #[test]

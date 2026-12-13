@@ -601,9 +601,11 @@ pub(super) fn rasterize_radial(
     stroke_circle_aa(buf, size, cx, cy, disc_r * 0.34, 1.0, [0x3d, 0x3c, 0x32, 0xb0]);
     fill_circle_aa(buf, size, cx, cy, 4.0, [0xfd, 0x97, 0x1f, 0xd0]);
 
+    let n = radial.slices.len().max(1);
+    let slice_arc = (2.0 * std::f64::consts::PI) / (n as f64);
     let ring_r = (w.min(h) as f64) * 0.34;
     for (idx, label) in radial.slices.iter().enumerate() {
-        let angle = (idx as f64) * (std::f64::consts::PI / 4.0);
+        let angle = radial.start_angle + (idx as f64) * slice_arc;
         let sx = cx as i32 + (angle.cos() * ring_r).round() as i32 - 38;
         let sy = cy as i32 + (angle.sin() * ring_r).round() as i32 - 12;
         let selected = radial.selected_slice == Some(idx as u32);
@@ -863,4 +865,232 @@ pub(super) fn rasterize_sysmenu(
         [0x7c, 0x78, 0x64, 0xff],
     );
 }
+
+pub(super) fn rasterize_volume_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    vol: &crate::ui::volume::VolumePopupState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, gw, gh] = vol.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
+    draw_top_specular(buf, size, panel, 10.0, 26);
+
+    let border_col = if vol.muted {
+        [0xf9, 0x26, 0x72, 0xe8]
+    } else {
+        [0x66, 0xd9, 0xef, 0xe8]
+    };
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, border_col);
+
+    // Header: ♪ AUDIO + percentage
+    let header_col = if vol.muted {
+        [0xf9, 0x26, 0x72, 0xff]
+    } else {
+        [0x66, 0xd9, 0xef, 0xff]
+    };
+    draw_text(buf, size, "\u{266a} AUDIO", pad + 14, pad + 13, 1, header_col);
+    let pct_str = if vol.muted {
+        "MUTED".to_string()
+    } else {
+        format!("{:>3}%", vol.volume_pct)
+    };
+    let pct_x = pad + gw - 14 - (pct_str.chars().count() as i32 * 6);
+    draw_text(
+        buf,
+        size,
+        &pct_str,
+        pct_x,
+        pad + 13,
+        1,
+        if vol.muted {
+            [0xf9, 0x26, 0x72, 0xff]
+        } else {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        },
+    );
+
+    // Sink name
+    let max_sink_chars = ((gw - 28) / 6).max(8) as usize;
+    let sink_label: String = if vol.sink_name.chars().count() > max_sink_chars {
+        let mut s: String = vol
+            .sink_name
+            .chars()
+            .take(max_sink_chars.saturating_sub(1))
+            .collect();
+        s.push('~');
+        s
+    } else {
+        vol.sink_name.clone()
+    };
+    draw_text(
+        buf,
+        size,
+        &sink_label,
+        pad + 14,
+        pad + 30,
+        1,
+        [0xa6, 0xa6, 0x9a, 0xff],
+    );
+
+    // Slider track
+    let sr = vol.slider_rect();
+    let sx = sr[0] - gx + pad;
+    let sy = sr[1] - gy + pad;
+    let sw = sr[2];
+    let sh = sr[3];
+    let track_y = sy + (sh - 6) / 2;
+    fill_rounded_rect(buf, size, [sx, track_y, sw, 6], 3.0, [0x3b, 0x3a, 0x32, 0xff]);
+
+    let fill_ratio = (vol.volume_pct.min(100) as f32) / 100.0;
+    let fill_w = ((sw as f32) * fill_ratio).round() as i32;
+    let fill_col = if vol.muted {
+        [0xf9, 0x26, 0x72, 0xd0]
+    } else {
+        [0x66, 0xd9, 0xef, 0xff]
+    };
+    if fill_w > 0 {
+        fill_rounded_rect(buf, size, [sx, track_y, fill_w.max(6), 6], 3.0, fill_col);
+    }
+    let knob_cx = (sx + fill_w).clamp(sx + 5, sx + sw - 5) as f32;
+    let knob_cy = (sy + sh / 2) as f32;
+    fill_circle_aa(buf, size, knob_cx, knob_cy, 6.5, [0xf8, 0xf8, 0xf2, 0xff]);
+    stroke_circle_aa(buf, size, knob_cx, knob_cy, 6.5, 1.2, fill_col);
+
+    // Buttons: [-5], [+5], [MUTE], [MIC]
+    let draw_btn = |buf: &mut [u8], r: [i32; 4], label: &str, bg: [u8; 4], border: [u8; 4], fg: [u8; 4]| {
+        let bx = r[0] - gx + pad;
+        let by = r[1] - gy + pad;
+        let bw_r = r[2];
+        let bh_r = r[3];
+        fill_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, bg);
+        stroke_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, 1.0, border);
+        let tw = label.chars().count() as i32 * 6;
+        let tx = bx + (bw_r - tw) / 2;
+        let ty = by + (bh_r - 7) / 2;
+        draw_text(buf, size, label, tx, ty, 1, fg);
+    };
+
+    draw_btn(
+        buf,
+        vol.vol_down_rect(),
+        "-5",
+        [0x34, 0x35, 0x2d, 0xff],
+        [0x50, 0x4f, 0x45, 0xff],
+        [0xf8, 0xf8, 0xf2, 0xff],
+    );
+    draw_btn(
+        buf,
+        vol.vol_up_rect(),
+        "+5",
+        [0x34, 0x35, 0x2d, 0xff],
+        [0x50, 0x4f, 0x45, 0xff],
+        [0xf8, 0xf8, 0xf2, 0xff],
+    );
+    draw_btn(
+        buf,
+        vol.mute_rect(),
+        if vol.muted { "UNMUTE" } else { "MUTE" },
+        if vol.muted {
+            [0x46, 0x22, 0x2f, 0xff]
+        } else {
+            [0x24, 0x36, 0x3b, 0xff]
+        },
+        if vol.muted {
+            [0xf9, 0x26, 0x72, 0xe0]
+        } else {
+            [0x66, 0xd9, 0xef, 0xc0]
+        },
+        if vol.muted {
+            [0xff, 0xc8, 0xd8, 0xff]
+        } else {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        },
+    );
+    draw_btn(
+        buf,
+        vol.mic_mute_rect(),
+        if vol.mic_muted { "MIC OFF" } else { "MIC ON" },
+        if vol.mic_muted {
+            [0x44, 0x24, 0x2c, 0xff]
+        } else {
+            [0x2a, 0x38, 0x24, 0xff]
+        },
+        if vol.mic_muted {
+            [0xf9, 0x26, 0x72, 0xc0]
+        } else {
+            [0xa6, 0xe2, 0x2e, 0xc0]
+        },
+        [0xf8, 0xf8, 0xf2, 0xff],
+    );
+}
+
+pub(super) fn rasterize_notifications(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    origin_y: i32,
+    items: &[crate::ui::notifications::NotificationItem],
+) {
+    use crate::ui::notifications::{wrap_lines, NotificationUrgency};
+
+    let size = (bw as u32, bh as u32);
+    for item in items.iter().rev() {
+        let [_, iy, iw, ih] = item.geometry;
+        let lx = pad;
+        let ly = (iy - origin_y) + pad;
+        let panel = [lx, ly, iw, ih];
+
+        let (accent, bg) = match item.urgency {
+            NotificationUrgency::Low => ([0x75, 0x71, 0x5e, 0xe0], [0x24, 0x25, 0x1f, 0xf0]),
+            NotificationUrgency::Normal => ([0x66, 0xd9, 0xef, 0xe8], [0x28, 0x29, 0x23, 0xf2]),
+            NotificationUrgency::Critical => ([0xf9, 0x26, 0x72, 0xf5], [0x33, 0x20, 0x27, 0xf6]),
+        };
+
+        draw_soft_shadow(buf, size, panel, 8.0, pad, 56);
+        fill_rounded_rect(buf, size, panel, 8.0, bg);
+        draw_top_specular(buf, size, panel, 8.0, 22);
+        stroke_rounded_rect(buf, size, panel, 8.0, 1.5, accent);
+
+        // Left accent bar
+        fill_rounded_rect(buf, size, [lx + 4, ly + 8, 3, ih - 16], 1.5, accent);
+
+        let mut cy = ly + 9;
+        if !item.app_name.trim().is_empty() {
+            let app: String = item.app_name.chars().take(36).collect();
+            draw_text(buf, size, &app.to_uppercase(), lx + 14, cy, 1, accent);
+            draw_text(buf, size, "x", lx + iw - 16, cy, 1, [0x75, 0x71, 0x5e, 0xff]);
+            cy += 13;
+        } else {
+            draw_text(buf, size, "x", lx + iw - 16, cy, 1, [0x75, 0x71, 0x5e, 0xff]);
+        }
+
+        let sum_lines = wrap_lines(&item.summary, 46, 2);
+        if sum_lines.is_empty() {
+            draw_text(buf, size, "Notification", lx + 14, cy, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+            cy += 12;
+        } else {
+            for line in sum_lines {
+                draw_text(buf, size, &line, lx + 14, cy, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+                cy += 12;
+            }
+        }
+
+        let body_lines = wrap_lines(&item.body, 48, 4);
+        if !body_lines.is_empty() {
+            cy += 2;
+            for line in body_lines {
+                draw_text(buf, size, &line, lx + 14, cy, 1, [0xc8, 0xc8, 0xbe, 0xff]);
+                cy += 11;
+            }
+        }
+    }
+}
+
 

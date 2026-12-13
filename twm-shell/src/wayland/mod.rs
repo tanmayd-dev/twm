@@ -122,6 +122,7 @@ pub mod screencopy;
 
 pub mod handlers;
 pub mod input_routing;
+pub mod notifications_dbus;
 pub mod scene;
 pub mod status;
 
@@ -515,7 +516,7 @@ impl WaylandState {
         self.idle_notifier_state.notify_activity(&self.seat);
         let time_msec = self.started_at.elapsed().as_millis() as u32;
 
-        let (entered_wm, in_wm, forward_button, forward_enter, osk_evdev_tap, move_pointer) =
+        let (entered_wm, in_wm, forward_button, forward_enter, forward_arrows, osk_evdev_tap, move_pointer) =
             if let Ok(mut shell) = self.shell_state.lock() {
                 let prev_mode = shell.gamepad_mode.clone();
                 let prev_radial = shell.radial_menu.visible;
@@ -555,6 +556,78 @@ impl WaylandState {
                 };
 
                 let forward_enter = in_wm && is_east && !prev_radial && !prev_osk && !prev_spotlight;
+                let mut forward_arrows: Vec<(u32, smithay::backend::input::KeyState)> = Vec::new();
+                if in_wm && !prev_radial && !prev_osk && !prev_spotlight {
+                    let btn_state = if value > 0.5 {
+                        smithay::backend::input::KeyState::Pressed
+                    } else {
+                        smithay::backend::input::KeyState::Released
+                    };
+                    match name {
+                        "BTN_DPAD_UP" | "DPAD_UP" | "UP" => forward_arrows.push((103, btn_state)),
+                        "BTN_DPAD_LEFT" | "DPAD_LEFT" | "LEFT" => {
+                            forward_arrows.push((105, btn_state))
+                        }
+                        "BTN_DPAD_RIGHT" | "DPAD_RIGHT" | "RIGHT" => {
+                            forward_arrows.push((106, btn_state))
+                        }
+                        "BTN_DPAD_DOWN" | "DPAD_DOWN" | "DOWN" => {
+                            forward_arrows.push((108, btn_state))
+                        }
+                        "ABS_HAT0X" | "HAT0X" => {
+                            let next_key = if value > 0.5 {
+                                Some(106)
+                            } else if value < -0.5 {
+                                Some(105)
+                            } else {
+                                None
+                            };
+                            if next_key != shell.gamepad.hat_x_key {
+                                if let Some(prev) = shell.gamepad.hat_x_key {
+                                    forward_arrows.push((
+                                        prev,
+                                        smithay::backend::input::KeyState::Released,
+                                    ));
+                                }
+                                if let Some(next) = next_key {
+                                    forward_arrows.push((
+                                        next,
+                                        smithay::backend::input::KeyState::Pressed,
+                                    ));
+                                }
+                                shell.gamepad.hat_x_key = next_key;
+                            }
+                        }
+                        "ABS_HAT0Y" | "HAT0Y" => {
+                            let next_key = if value > 0.5 {
+                                Some(108)
+                            } else if value < -0.5 {
+                                Some(103)
+                            } else {
+                                None
+                            };
+                            if next_key != shell.gamepad.hat_y_key {
+                                if let Some(prev) = shell.gamepad.hat_y_key {
+                                    forward_arrows.push((
+                                        prev,
+                                        smithay::backend::input::KeyState::Released,
+                                    ));
+                                }
+                                if let Some(next) = next_key {
+                                    forward_arrows.push((
+                                        next,
+                                        smithay::backend::input::KeyState::Pressed,
+                                    ));
+                                }
+                                shell.gamepad.hat_y_key = next_key;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if !in_wm {
+                    shell.gamepad.hat_x_key = None;
+                    shell.gamepad.hat_y_key = None;
+                }
                 let osk_evdev_tap = if in_wm && prev_osk && is_south && value > 0.5 {
                     osk_key_before
                         .as_deref()
@@ -586,6 +659,7 @@ impl WaylandState {
                     in_wm,
                     forward_button,
                     forward_enter,
+                    forward_arrows,
                     osk_evdev_tap,
                     move_pointer,
                 )
@@ -625,6 +699,10 @@ impl WaylandState {
                 smithay::backend::input::KeyState::Released
             };
             self.send_synthetic_key(28, key_state, time_msec);
+        }
+
+        for (evdev_code, key_state) in forward_arrows {
+            self.send_synthetic_key(evdev_code, key_state, time_msec);
         }
 
         if let Some(evdev_code) = osk_evdev_tap {
@@ -794,6 +872,13 @@ impl WaylandState {
             if handled {
                 self.sync_seat_focus();
                 return;
+            }
+        } else if button_state == ButtonState::Released {
+            if let Ok(mut shell) = self.shell_state.lock() {
+                if shell.volume_popup.dragging_slider {
+                    shell.volume_popup.dragging_slider = false;
+                    crate::signal_status_refresh(&shell.status_refresh);
+                }
             }
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -1006,6 +1091,14 @@ impl WaylandState {
             .map(|mode| mode.size.w)
             .unwrap_or(1920);
         if let Ok(mut shell) = self.shell_state.lock() {
+            if shell.volume_popup.visible && shell.volume_popup.dragging_slider {
+                let pct = shell.volume_popup.slider_pct_at_x(x);
+                if pct != shell.volume_popup.volume_pct {
+                    shell.volume_popup.set_volume(pct);
+                    crate::signal_status_refresh(&shell.status_refresh);
+                    self.needs_render = true;
+                }
+            }
             let now = Instant::now();
             let scale = shell.anim_scale();
             let next = if shell.sysmenu.visible {
@@ -1147,6 +1240,15 @@ impl WaylandState {
     }
 
     fn handle_ui_click(&mut self, x: f64, y: f64) -> bool {
+        // Allow active overlay layer-shell surfaces (e.g. slurp) to receive clicks even when menus are open.
+        let has_overlay_layer = {
+            let map = layer_map_for_output(&self.output);
+            let found = map.layers_on(WlrLayer::Overlay).next().is_some();
+            found
+        };
+        if has_overlay_layer {
+            return false;
+        }
         let (output_width, output_height) = self
             .output
             .current_mode()
@@ -1158,6 +1260,44 @@ impl WaylandState {
         if let Ok(mut shell) = self.shell_state.lock() {
             shell.output_size = [output_width, output_height];
             let scale = shell.anim_scale();
+            if let Some(notif_id) = shell.notifications.item_at(x, y) {
+                shell.notifications.close(notif_id);
+                self.needs_render = true;
+                return true;
+            }
+            if shell.volume_popup.visible {
+                if let Some(hit) = shell.volume_popup.hit_test(x, y) {
+                    use crate::ui::volume::VolumeHit;
+                    match hit {
+                        VolumeHit::Slider(pct) => {
+                            shell.volume_popup.dragging_slider = true;
+                            shell.volume_popup.set_volume(pct);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        VolumeHit::VolDown => {
+                            shell.volume_popup.step_volume(-5);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        VolumeHit::VolUp => {
+                            shell.volume_popup.step_volume(5);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        VolumeHit::MuteToggle => {
+                            shell.volume_popup.toggle_mute();
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        VolumeHit::MicMuteToggle => {
+                            shell.volume_popup.toggle_mic_mute();
+                        }
+                        VolumeHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.volume_popup.hide();
+                    self.needs_render = true;
+                }
+            }
             if shell.sysmenu.visible {
                 if let Some(idx) = shell.sysmenu.item_at(x, y) {
                     shell.sysmenu.selected_index = idx;
@@ -1259,6 +1399,10 @@ impl WaylandState {
                                 .ui_anim
                                 .trigger_press(crate::ui::HoverTarget::BarWidget(idx), now, scale);
                             launch = shell.bar.widgets[idx].click.clone();
+                            if launch.as_deref() == Some("twm:volume") {
+                                launch = None;
+                                shell.volume_popup.toggle(output_width, bh);
+                            }
                             handled = true;
                             break;
                         }
@@ -2434,6 +2578,7 @@ impl WaylandServer {
                     }
                 }
             });
+            notifications_dbus::spawn_notification_daemon(Arc::clone(&shell_state));
         }
 
         Ok(WaylandServer {
