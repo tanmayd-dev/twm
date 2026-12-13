@@ -74,6 +74,7 @@ pub struct PhysicalBackend {
     udev_backend: Option<UdevBackend>,
     outputs: Vec<PhysicalOutput>,
     output_manager: GbmOutputManager,
+    pub dpms_off: bool,
     pub(crate) renderer: GlesRenderer,
     input_context: Libinput,
 }
@@ -150,6 +151,7 @@ impl PhysicalBackend {
             udev_backend: Some(udev),
             outputs,
             output_manager,
+            dpms_off: false,
             renderer,
             input_context,
         })
@@ -200,14 +202,16 @@ impl PhysicalBackend {
     }
 
     pub(crate) fn frame_ready(&self) -> bool {
-        self.output_manager.device().is_active()
+        !self.dpms_off
+            && self.output_manager.device().is_active()
             && self.outputs.iter().any(|out| !out.frame_pending)
     }
 
     pub(crate) fn output_frame_ready(&self, index: usize) -> bool {
-        self.outputs
-            .get(index)
-            .is_some_and(|out| !out.frame_pending && self.output_manager.device().is_active())
+        !self.dpms_off
+            && self.outputs
+                .get(index)
+                .is_some_and(|out| !out.frame_pending && self.output_manager.device().is_active())
     }
 
     pub(crate) fn is_frame_pending(&self) -> bool {
@@ -228,23 +232,7 @@ impl PhysicalBackend {
     }
 
     pub fn set_dpms(&mut self, on: bool) {
-        if !self.output_manager.device().is_active() {
-            return;
-        }
-        let dev = self.output_manager.device();
-        let val = if on { 0u64 } else { 3u64 };
-        for out in &self.outputs {
-            if let Ok(props) = dev.get_properties(out.connector) {
-                for prop_handle in props.as_props_and_values().0 {
-                    if let Ok(info) = dev.get_property(*prop_handle) {
-                        if info.name().to_str() == Ok("DPMS") {
-                            let _ = dev.set_property(out.connector, *prop_handle, val);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        self.dpms_off = !on;
     }
 
     pub fn set_gamma_gains(&mut self, gains: [f32; 3]) {

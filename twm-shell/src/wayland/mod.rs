@@ -860,6 +860,7 @@ impl WaylandState {
     }
 
     fn handle_pointer_button(&mut self, button_code: u32, button_state: ButtonState, time: u32) {
+        self.record_user_activity();
         if button_state == ButtonState::Pressed {
             // Tap-to-click may generate a button event without a new motion event.
             // Refresh pointer focus first so clicks target the surface under the cursor.
@@ -1107,6 +1108,7 @@ impl WaylandState {
     }
 
     fn clamp_pointer(&mut self) {
+        self.record_user_activity();
         if self
             .outputs
             .iter()
@@ -3024,6 +3026,9 @@ impl WaylandServer {
                     let dimmed = (cur / 4).max(5).min(cur);
                     s.brightness_popup.set_brightness(dimmed);
                 }
+                if act.dpms_off {
+                    s.brightness_popup.set_brightness(0);
+                }
                 if act.lock && !s.lockscreen.locked {
                     s.lockscreen.lock();
                     self.state.needs_render = true;
@@ -3691,12 +3696,18 @@ impl WaylandServer {
                     target.size.1,
                     true,
                 );
-                let (queued, scanout) = physical.present_output(target.index, &elements)?;
-                if queued {
-                    presented_any = true;
-                }
-                if scanout {
-                    any_scanout = true;
+                match physical.present_output(target.index, &elements) {
+                    Ok((queued, scanout)) => {
+                        if queued {
+                            presented_any = true;
+                        }
+                        if scanout {
+                            any_scanout = true;
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("DRM present_output failed: {err:#}");
+                    }
                 }
             }
 
