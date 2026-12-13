@@ -154,7 +154,7 @@ pub fn tag_pill_rect(bar_height: i32, index: usize) -> [i32; 4] {
 /// Geometry of the bar layout symbol pill `[x, y, w, h]`.
 pub fn layout_pill_rect(bar_height: i32) -> [i32; 4] {
     let tag_y = ((bar_height - 18) / 2).max(1);
-    [224, tag_y, 38, 18]
+    [132, tag_y, 38, 18]
 }
 
 /// Exact pixel rectangles `[x, y, w, h]` for each visible status widget in the bar.

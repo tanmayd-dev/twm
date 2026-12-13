@@ -1623,7 +1623,10 @@ impl WaylandState {
                         }
                         handled = true;
                     }
-                } else if (224.0..264.0).contains(&x) {
+                } else if {
+                    let [lx, _, lw, _] = crate::ui::bar::layout_pill_rect(bh);
+                    x >= lx as f64 && x < (lx + lw) as f64
+                } {
                     shell
                         .ui_anim
                         .trigger_press(crate::ui::HoverTarget::BarLayout, now, scale);
