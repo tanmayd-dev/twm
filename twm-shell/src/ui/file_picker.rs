@@ -45,7 +45,7 @@ impl FilePickerState {
             visible: false,
             save_mode: false,
             directory_mode: false,
-            show_hidden: true,
+            show_hidden: false,
             title: "Select File".to_string(),
             current_dir: home,
             filename: String::new(),
