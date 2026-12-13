@@ -51,6 +51,25 @@ pub fn push_focus(focus_stack: &mut Vec<u32>, id: u32) {
     }
 }
 
+/// Cycle focus forward or backward among visible windows on the active tags.
+pub fn focus_step(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
+    let visible: Vec<u32> = state
+        .windows
+        .iter()
+        .filter(|w| is_entry_visible(w, state.active_tags))
+        .map(|w| w.id)
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    let current = visible
+        .iter()
+        .position(|id| *id == state.focused_id)
+        .unwrap_or(0) as isize;
+    let next = (current + step).rem_euclid(visible.len() as isize) as usize;
+    update_focus(state, observer, Some(visible[next]));
+}
+
 /// Remove a window ID from the focus stack.
 pub fn remove_focus(focus_stack: &mut Vec<u32>, id: u32) {
     focus_stack.retain(|&x| x != id);

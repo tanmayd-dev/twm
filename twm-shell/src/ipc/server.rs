@@ -1725,21 +1725,28 @@ fn handle_dispatch(
 
         "scratchpad_toggle" => {
             let active_tags = s.active_tags.max(1);
-            let focused_id = s.focused_id;
             if let Some(w) = s.windows.iter_mut().find(|w| w.scratchpad) {
                 let wid = w.id;
                 w.scratchpad = false;
                 w.tag = active_tags;
                 w.floating = true;
+                s.scratchpad_active = Some(wid);
                 update_focus(&mut s, observer, Some(wid));
                 recompute_current_layout(&mut s);
                 Ok(json!({"success": true, "id": wid, "visible": true}))
-            } else if let Some(w) = s.windows.iter_mut().find(|w| w.id == focused_id) {
-                let wid = w.id;
-                w.scratchpad = true;
-                update_focus(&mut s, observer, None);
-                recompute_current_layout(&mut s);
-                Ok(json!({"success": true, "id": wid, "visible": false}))
+            } else if let Some(active_id) = s.scratchpad_active {
+                if let Some(w) = s.windows.iter_mut().find(|w| w.id == active_id && !w.scratchpad) {
+                    let wid = w.id;
+                    w.scratchpad = true;
+                    s.scratchpad_active = None;
+                    s.scratchpad_visited.clear();
+                    update_focus(&mut s, observer, None);
+                    recompute_current_layout(&mut s);
+                    Ok(json!({"success": true, "id": wid, "visible": false}))
+                } else {
+                    s.scratchpad_active = None;
+                    Ok(json!({"success": false, "reason": "No scratchpad windows"}))
+                }
             } else {
                 Ok(json!({"success": false, "reason": "No scratchpad windows"}))
             }
