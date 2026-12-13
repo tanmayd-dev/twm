@@ -6,11 +6,12 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
 bindir="$prefix/bin"
 sessionsdir="$prefix/share/wayland-sessions"
+portalsdir="$prefix/share/xdg-desktop-portal/portals"
 scriptsdir="$prefix/share/twm/scripts"
 
 cd "$root"
 cargo build --release --workspace
-install -d "$bindir" "$sessionsdir" "$scriptsdir"
+install -d "$bindir" "$sessionsdir" "$portalsdir" "$scriptsdir" "${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
 install -m 0755 target/release/twm "$bindir/twm"
 install -m 0755 target/release/twmctl "$bindir/twmctl"
 # Remove legacy binaries/libraries from earlier twm-host / hot-reload installs
@@ -24,6 +25,8 @@ for mod_script in scripts/modules/*; do
 done
 sed "s|@STARTTWM@|$bindir/starttwm|g" assets/twm.desktop > "$sessionsdir/twm.desktop"
 chmod 0644 "$sessionsdir/twm.desktop"
+install -m 0644 assets/twm.portal "$portalsdir/twm.portal"
+install -m 0644 assets/twm-portals.conf "${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal/twm-portals.conf"
 
 printf 'Installed twm to %s\n' "$prefix"
 printf 'Session command: %s/starttwm\n' "$bindir"
