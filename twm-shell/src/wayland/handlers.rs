@@ -37,10 +37,13 @@ use smithay::{
         output::OutputHandler,
         pointer_constraints::{with_pointer_constraint, PointerConstraintsHandler},
         selection::{
-            data_device::{set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler},
+            data_device::{
+                request_data_device_client_selection, set_data_device_focus, ClientDndGrabHandler,
+                DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            },
             primary_selection::{set_primary_focus, PrimarySelectionHandler, PrimarySelectionState},
             wlr_data_control::{DataControlHandler, DataControlState},
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
         },
         session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
         shell::{
@@ -499,6 +502,87 @@ impl OutputHandler for WaylandState {}
 
 impl SelectionHandler for WaylandState {
     type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        let Some(source) = source else {
+            return;
+        };
+        let mimes = source.mime_types();
+        let preferred = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+            .into_iter()
+            .find(|cand| mimes.iter().any(|m| m == cand));
+        let Some(mime) = preferred else {
+            return;
+        };
+        let Ok((read_fd, write_fd)) = nix::unistd::pipe() else {
+            return;
+        };
+        if request_data_device_client_selection(&seat, mime.to_string(), write_fd).is_err() {
+            return;
+        }
+        let shell_state = std::sync::Arc::clone(&self.shell_state);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut file = std::fs::File::from(read_fd);
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0usize;
+            while total < buf.len() {
+                match file.read(&mut buf[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if total > 0 {
+                if let Ok(text) = String::from_utf8(buf[..total].to_vec()) {
+                    if let Ok(mut s) = shell_state.lock() {
+                        s.clipboard.push_text(text);
+                    }
+                }
+            }
+        });
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        if !matches!(
+            mime_type.as_str(),
+            "text/plain;charset=utf-8" | "text/plain" | "UTF8_STRING"
+        ) {
+            return;
+        }
+        let text = self
+            .shell_state
+            .lock()
+            .ok()
+            .and_then(|s| s.clipboard.server_text.clone());
+        let Some(text) = text else {
+            return;
+        };
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::File::from(fd);
+            let _ = file.write_all(text.as_bytes());
+        });
+    }
 }
 
 impl DataDeviceHandler for WaylandState {
@@ -909,7 +993,27 @@ impl XwmHandler for WaylandState {
     }
 }
 
-impl ClientDndGrabHandler for WaylandState {}
+impl ClientDndGrabHandler for WaylandState {
+    fn started(
+        &mut self,
+        _source: Option<smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        self.dnd_icon = icon;
+        self.needs_render = true;
+    }
+
+    fn dropped(
+        &mut self,
+        _target: Option<WlSurface>,
+        _validated: bool,
+        _seat: Seat<Self>,
+    ) {
+        self.dnd_icon = None;
+        self.needs_render = true;
+    }
+}
 
 impl ServerDndGrabHandler for WaylandState {
     fn send(&mut self, _mime_type: String, _fd: std::os::fd::OwnedFd, _seat: Seat<Self>) {}

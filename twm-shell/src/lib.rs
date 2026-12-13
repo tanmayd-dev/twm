@@ -117,6 +117,21 @@ pub struct ShellState {
     /// Native system/power menu overlay state
     #[serde(default)]
     pub sysmenu: crate::ui::sysmenu::SysMenuState,
+    /// Native in-memory clipboard history overlay state
+    #[serde(default)]
+    pub clipboard: crate::ui::clipboard::ClipboardState,
+    /// Tag Grid Switcher (5 free + 4 dedicated) overlay state
+    #[serde(default)]
+    pub tag_grid: crate::ui::tag_grid::TagGridState,
+    /// Native Emoji & Unicode Picker overlay state
+    #[serde(default)]
+    pub emoji: crate::ui::emoji::EmojiPickerState,
+    /// Native FileChooser portal overlay state
+    #[serde(default)]
+    pub file_picker: crate::ui::file_picker::FilePickerState,
+    /// Native Screen-Share Target Picker overlay state
+    #[serde(default)]
+    pub share_picker: crate::ui::share_picker::SharePickerState,
     /// Built-in notification daemon toast stack
     #[serde(default)]
     pub notifications: crate::ui::notifications::NotificationState,
@@ -132,9 +147,24 @@ pub struct ShellState {
     /// Built-in clock & calendar popup
     #[serde(default)]
     pub clock_popup: crate::ui::bar_popups::ClockPopupState,
+    /// Built-in Wi-Fi (NetworkManager) popup
+    #[serde(default)]
+    pub network_popup: crate::ui::net_bt::NetworkPopupState,
+    /// Built-in Bluetooth (BlueZ) popup
+    #[serde(default)]
+    pub bt_popup: crate::ui::net_bt::BluetoothPopupState,
     /// Native Polkit authentication prompt overlay
     #[serde(default)]
     pub polkit_prompt: crate::ui::polkit::PolkitPromptState,
+    /// Native PAM lockscreen overlay
+    #[serde(default)]
+    pub lockscreen: crate::ui::lockscreen::LockScreenState,
+    /// Native idle policy engine (dim / DPMS / lock / suspend)
+    #[serde(default)]
+    pub idle: crate::power::idle::IdlePolicyState,
+    /// Toggleable Night Light state
+    #[serde(default)]
+    pub night_light: crate::ui::night_light::NightLightState,
     /// Gamepad state
     #[serde(default)]
     pub gamepad: crate::input::gamepad::GamepadState,
@@ -274,7 +304,12 @@ impl ShellState {
             brightness_popup: Default::default(),
             battery_popup: Default::default(),
             clock_popup: Default::default(),
+            network_popup: Default::default(),
+            bt_popup: Default::default(),
             polkit_prompt: Default::default(),
+            lockscreen: crate::ui::lockscreen::LockScreenState::new(),
+            idle: crate::power::idle::IdlePolicyState::default(),
+            night_light: crate::ui::night_light::NightLightState::default(),
             battery: crate::ui::battery::BatteryState::new(),
             gamepad_mode: default_gamepad_mode(),
             tablet_confined: false,
@@ -283,6 +318,11 @@ impl ShellState {
             radial_menu: crate::ui::radial::RadialMenuState::new(),
             osk: crate::ui::osk::OskState::new(1920, 1080),
             sysmenu: crate::ui::sysmenu::SysMenuState::new(1920, 1080),
+            clipboard: crate::ui::clipboard::ClipboardState::new(1920, 1080),
+            tag_grid: crate::ui::tag_grid::TagGridState::new(1920, 1080),
+            emoji: crate::ui::emoji::EmojiPickerState::new(1920, 1080),
+            file_picker: crate::ui::file_picker::FilePickerState::new(1920, 1080),
+            share_picker: crate::ui::share_picker::SharePickerState::new(1920, 1080),
             gamepad: crate::input::gamepad::GamepadState::new(),
             tablet: crate::input::tablet::TabletState::new(),
             pending_closes: Vec::new(),

@@ -123,8 +123,12 @@ pub mod screencopy;
 
 pub mod handlers;
 pub mod input_routing;
+pub mod mpris;
 pub mod notifications_dbus;
+pub mod output_mgmt;
 pub mod polkit_dbus;
+pub mod portal_dbus;
+pub mod tray_dbus;
 pub mod scene;
 pub mod status;
 
@@ -205,6 +209,10 @@ pub struct WaylandState {
     pub fractional_scale_state: FractionalScaleManagerState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub xdg_activation_state: XdgActivationState,
+    pub xdg_foreign_state: smithay::wayland::xdg_foreign::XdgForeignState,
+    pub dnd_icon: Option<WlSurface>,
+    pub pinch_scale: f64,
+    pub pinch_fingers: u32,
     pub content_type_state: ContentTypeState,
     pub alpha_modifier_state: AlphaModifierState,
     pub pointer_gestures_state: PointerGesturesState,
@@ -886,6 +894,10 @@ impl WaylandState {
                     shell.brightness_popup.dragging_slider = false;
                     crate::signal_status_refresh(&shell.status_refresh);
                 }
+                if shell.night_light.dragging_slider {
+                    shell.night_light.dragging_slider = false;
+                    crate::signal_status_refresh(&shell.status_refresh);
+                }
             }
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -960,6 +972,34 @@ impl WaylandState {
             .get(&id)
             .cloned()
             .or_else(|| self.x11_surfaces.get(&id).and_then(|x11| x11.wl_surface()))
+    }
+
+    pub(super) fn record_user_activity(&mut self) {
+        self.idle_notifier_state.notify_activity(&self.seat);
+        if self.physical.is_none() {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let actions = if let Ok(mut s) = self.shell_state.lock() {
+            let act = s.idle.record_activity(now_ms);
+            if act.undim {
+                if let Some(prev) = s.idle.saved_brightness.take() {
+                    s.brightness_popup.set_brightness(prev);
+                }
+            }
+            act
+        } else {
+            crate::power::idle::IdleActions::default()
+        };
+        if actions.dpms_on {
+            if let Some(drm) = self.physical.as_mut() {
+                drm.set_dpms(true);
+            }
+            self.needs_render = true;
+        }
     }
 
     fn sync_seat_focus(&mut self) {
@@ -1122,6 +1162,14 @@ impl WaylandState {
                     self.needs_render = true;
                 }
             }
+            if shell.night_light.visible && shell.night_light.dragging_slider {
+                let k = shell.night_light.kelvin_at_x(x);
+                if k != shell.night_light.kelvin || !shell.night_light.enabled {
+                    shell.night_light.set_kelvin(k);
+                    crate::signal_status_refresh(&shell.status_refresh);
+                    self.needs_render = true;
+                }
+            }
             let now = Instant::now();
             let scale = shell.anim_scale();
             let next = if shell.sysmenu.visible {
@@ -1143,14 +1191,25 @@ impl WaylandState {
                 let bh = crate::config::BAR_HEIGHT as i32;
                 if shell.bar.is_close_button_hit(x, y) {
                     crate::ui::HoverTarget::BarClose
-                } else if let Some(tag_idx) = (0..crate::config::NUM_TAGS).find(|&idx| {
-                    let [tx, ty, tw, th] = crate::ui::bar::tag_pill_rect(bh, idx);
-                    x >= tx as f64
-                        && x < (tx + tw) as f64
-                        && y >= ty as f64
-                        && y < (ty + th) as f64
-                }) {
-                    crate::ui::HoverTarget::BarTag(tag_idx as u32)
+                } else if let Some(tag_idx) = shell
+                    .bar
+                    .visible_tag_indicators(shell.active_tags, &shell.windows)
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, ind)| {
+                        let [tx, ty, tw, th] = crate::ui::bar::tag_pill_rect(bh, idx);
+                        if x >= tx as f64
+                            && x < (tx + tw) as f64
+                            && y >= ty as f64
+                            && y < (ty + th) as f64
+                        {
+                            Some(ind.tag - 1)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    crate::ui::HoverTarget::BarTag(tag_idx)
                 } else {
                     let [lx, ly, lw, lh] = crate::ui::bar::layout_pill_rect(bh);
                     if x >= lx as f64
@@ -1364,6 +1423,70 @@ impl WaylandState {
                     self.needs_render = true;
                 }
             }
+            if shell.night_light.visible {
+                if let Some(hit) = shell.night_light.hit_test(x, y) {
+                    use crate::ui::night_light::NightLightHit;
+                    match hit {
+                        NightLightHit::Toggle => {
+                            shell.night_light.toggle();
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        NightLightHit::Slider(k) => {
+                            shell.night_light.dragging_slider = true;
+                            shell.night_light.set_kelvin(k);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        NightLightHit::StepDown => {
+                            shell.night_light.step_kelvin(-250);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        NightLightHit::StepUp => {
+                            shell.night_light.step_kelvin(250);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        NightLightHit::Preset(k) => {
+                            shell.night_light.set_kelvin(k);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        NightLightHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.night_light.hide_popup();
+                    self.needs_render = true;
+                }
+            }
+            if shell.network_popup.visible {
+                if let Some(hit) = shell.network_popup.hit_test(x, y) {
+                    use crate::ui::net_bt::NetworkHit;
+                    match hit {
+                        NetworkHit::ToggleRadio => shell.network_popup.toggle_wifi(),
+                        NetworkHit::Connect(idx) => shell.network_popup.connect_selected(idx),
+                        NetworkHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.network_popup.hide();
+                    self.needs_render = true;
+                }
+            }
+            if shell.bt_popup.visible {
+                if let Some(hit) = shell.bt_popup.hit_test(x, y) {
+                    use crate::ui::net_bt::BtHit;
+                    match hit {
+                        BtHit::TogglePower => shell.bt_popup.toggle_power(),
+                        BtHit::ToggleDevice(idx) => shell.bt_popup.toggle_device(idx),
+                        BtHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.bt_popup.hide();
+                    self.needs_render = true;
+                }
+            }
             if shell.battery_popup.visible {
                 if let Some(hit) = shell.battery_popup.hit_test(x, y) {
                     use crate::ui::bar_popups::BatteryHit;
@@ -1529,6 +1652,49 @@ impl WaylandState {
                                     shell.brightness_popup.hide();
                                     shell.battery_popup.hide();
                                     shell.clock_popup.toggle(output_width, bh);
+                                }
+                                Some("twm:nightlight") => {
+                                    launch = None;
+                                    shell.volume_popup.hide();
+                                    shell.brightness_popup.hide();
+                                    shell.battery_popup.hide();
+                                    shell.clock_popup.hide();
+                                    shell.network_popup.hide();
+                                    shell.bt_popup.hide();
+                                    shell.night_light.toggle_popup(output_width, bh);
+                                }
+                                Some("twm:wifi") => {
+                                    launch = None;
+                                    shell.volume_popup.hide();
+                                    shell.brightness_popup.hide();
+                                    shell.battery_popup.hide();
+                                    shell.clock_popup.hide();
+                                    shell.bt_popup.hide();
+                                    shell.network_popup.toggle(output_width, bh);
+                                }
+                                Some("twm:bt") => {
+                                    launch = None;
+                                    shell.volume_popup.hide();
+                                    shell.brightness_popup.hide();
+                                    shell.battery_popup.hide();
+                                    shell.clock_popup.hide();
+                                    shell.network_popup.hide();
+                                    shell.bt_popup.toggle(output_width, bh);
+                                }
+                                Some(cmd) if cmd.starts_with("twm:tray:") => {
+                                    let target = cmd
+                                        .trim_start_matches("twm:tray:")
+                                        .split_once('|')
+                                        .map(|(s, p)| (s.to_string(), p.to_string()));
+                                    launch = None;
+                                    if let Some((svc, path)) = target {
+                                        tray_dbus::activate_tray_item_async(
+                                            svc,
+                                            path,
+                                            x as i32,
+                                            y as i32,
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2071,6 +2237,9 @@ impl WaylandServer {
         let fractional_scale_state = FractionalScaleManagerState::new::<WaylandState>(&dh);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<WaylandState>(&dh);
         let xdg_activation_state = XdgActivationState::new::<WaylandState>(&dh);
+        let xdg_foreign_state =
+            smithay::wayland::xdg_foreign::XdgForeignState::new::<WaylandState>(&dh);
+        output_mgmt::OutputManagerState::register_global(&dh);
         let content_type_state = ContentTypeState::new::<WaylandState>(&dh);
         let alpha_modifier_state = AlphaModifierState::new::<WaylandState>(&dh);
         let pointer_gestures_state = PointerGesturesState::new::<WaylandState>(&dh);
@@ -2272,6 +2441,10 @@ impl WaylandServer {
             fractional_scale_state,
             single_pixel_buffer_state,
             xdg_activation_state,
+            xdg_foreign_state,
+            dnd_icon: None,
+            pinch_scale: 1.0,
+            pinch_fingers: 0,
             content_type_state,
             alpha_modifier_state,
             pointer_gestures_state,
@@ -2708,6 +2881,8 @@ impl WaylandServer {
                 }
             });
             notifications_dbus::spawn_notification_daemon(Arc::clone(&shell_state));
+            tray_dbus::spawn_tray_watcher(Arc::clone(&shell_state));
+            portal_dbus::spawn_portal_backend(Arc::clone(&shell_state));
             polkit_dbus::spawn_polkit_agent(Arc::clone(&shell_state));
         }
 
@@ -2760,14 +2935,93 @@ impl WaylandServer {
     }
 
     fn process_pending_wm_actions(&mut self) {
-        let (pending_closes, needs_configure) = if let Ok(mut s) = self.state.shell_state.lock() {
-            let closes: Vec<u32> = std::mem::take(&mut s.pending_closes);
-            let conf = s.pending_configures;
-            s.pending_configures = false;
-            (closes, conf)
-        } else {
-            (Vec::new(), false)
-        };
+        let (pending_closes, needs_configure, pending_copy, pending_lock_pw, nl_gains) =
+            if let Ok(mut s) = self.state.shell_state.lock() {
+                let closes: Vec<u32> = std::mem::take(&mut s.pending_closes);
+                let conf = s.pending_configures;
+                s.pending_configures = false;
+                let copy = s.clipboard.pending_copy.take();
+                let lock_pw = s.lockscreen.pending_verify.take().map(|pw| (s.lockscreen.username.clone(), pw));
+                let nl = if s.night_light.dirty {
+                    s.night_light.dirty = false;
+                    Some(s.night_light.rgb_gains())
+                } else {
+                    None
+                };
+                (closes, conf, copy, lock_pw, nl)
+            } else {
+                (Vec::new(), false, None, None, None)
+            };
+
+        if let Some((username, pw)) = pending_lock_pw {
+            let shell_arc = Arc::clone(&self.state.shell_state);
+            std::thread::spawn(move || {
+                let ok = crate::ui::lockscreen::verify_password_pam(&username, &pw);
+                if let Ok(mut s) = shell_arc.lock() {
+                    s.lockscreen.finish_verify(ok);
+                    s.wake_compositor();
+                }
+            });
+        }
+
+        if let Some(gains) = nl_gains {
+            if let Some(drm) = self.state.physical.as_mut() {
+                drm.set_gamma_gains(gains);
+            }
+        }
+
+        if self.state.physical.is_some() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let actions = if let Ok(mut s) = self.state.shell_state.lock() {
+                let inhibited = !self.state.idle_inhibitors.is_empty()
+                    || s.power_mode == "game";
+                s.idle.inhibited = inhibited;
+                let act = s.idle.tick(now_ms);
+                if act.dim {
+                    s.brightness_popup.refresh_from_system();
+                    let cur = s.brightness_popup.brightness_pct;
+                    s.idle.saved_brightness = Some(cur);
+                    let dimmed = (cur / 4).max(5).min(cur);
+                    s.brightness_popup.set_brightness(dimmed);
+                }
+                if act.lock && !s.lockscreen.locked {
+                    s.lockscreen.lock();
+                    self.state.needs_render = true;
+                }
+                act
+            } else {
+                crate::power::idle::IdleActions::default()
+            };
+            if actions.dpms_off {
+                if let Some(drm) = self.state.physical.as_mut() {
+                    drm.set_dpms(false);
+                }
+            }
+            if actions.suspend {
+                let mut cmd = std::process::Command::new("systemctl");
+                cmd.arg("suspend");
+                crate::ui::spawn_command_bg(cmd);
+            }
+        }
+
+        if let Some(text) = pending_copy {
+            if let Ok(mut s) = self.state.shell_state.lock() {
+                s.clipboard.server_text = Some(text);
+            }
+            smithay::wayland::selection::data_device::set_data_device_selection(
+                &self.display.handle(),
+                &self.state.seat,
+                vec![
+                    "text/plain;charset=utf-8".to_string(),
+                    "text/plain".to_string(),
+                    "UTF8_STRING".to_string(),
+                ],
+                (),
+            );
+        }
 
         for close_id in pending_closes {
             if let Some(surf) = self.state.window_id_to_surface.get(&close_id) {

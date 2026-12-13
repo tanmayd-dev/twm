@@ -179,6 +179,11 @@ pub(super) fn refresh_status_widgets(
                 any_changed = true;
             }
         }
+        let nl_text = if shell.night_light.enabled {
+            format!("NL {}K", shell.night_light.kelvin)
+        } else {
+            "NL".to_string()
+        };
         let items = [
             if vol_changed {
                 volume.map(|v| ("twm-volume", v, Some("twm:volume")))
@@ -186,6 +191,9 @@ pub(super) fn refresh_status_widgets(
                 None
             },
             brt_changed.then_some(("twm-backlight", brightness, Some("twm:brightness"))),
+            Some(("twm-nightlight", nl_text, Some("twm:nightlight"))),
+            Some(("twm-wifi", "WIFI".to_string(), Some("twm:wifi"))),
+            Some(("twm-bt", "BT".to_string(), Some("twm:bt"))),
             bat_changed.then_some(("twm-battery", battery, Some("twm:battery"))),
             clk_changed.then_some(("twm-clock", clock, Some("twm:clock"))),
         ];

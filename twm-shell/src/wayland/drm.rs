@@ -227,6 +227,52 @@ impl PhysicalBackend {
         self.output_manager.device().device_fd().clone()
     }
 
+    pub fn set_dpms(&mut self, on: bool) {
+        if !self.output_manager.device().is_active() {
+            return;
+        }
+        let dev = self.output_manager.device();
+        let val = if on { 0u64 } else { 3u64 };
+        for out in &self.outputs {
+            if let Ok(props) = dev.get_properties(out.connector) {
+                for prop_handle in props.as_props_and_values().0 {
+                    if let Ok(info) = dev.get_property(*prop_handle) {
+                        if info.name().to_str() == Ok("DPMS") {
+                            let _ = dev.set_property(out.connector, *prop_handle, val);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_gamma_gains(&mut self, gains: [f32; 3]) {
+        if !self.output_manager.device().is_active() {
+            return;
+        }
+        let dev = self.output_manager.device();
+        for out in &self.outputs {
+            let Ok(crtc_info) = dev.get_crtc(out.crtc) else {
+                continue;
+            };
+            let len = crtc_info.gamma_length() as usize;
+            if len < 2 {
+                continue;
+            }
+            let denom = (len - 1) as f32;
+            let build = |gain: f32| -> Vec<u16> {
+                (0..len)
+                    .map(|i| ((i as f32 / denom) * gain * 65535.0).round().clamp(0.0, 65535.0) as u16)
+                    .collect()
+            };
+            let r = build(gains[0]);
+            let g = build(gains[1]);
+            let b = build(gains[2]);
+            let _ = dev.set_gamma(out.crtc, &r, &g, &b);
+        }
+    }
+
     /// Re-scan DRM connectors after udev hotplug events, adding newly connected
     /// monitors and removing disconnected ones. Returns `true` if the active
     /// output set changed.

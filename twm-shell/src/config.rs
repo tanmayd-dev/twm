@@ -130,7 +130,34 @@ pub struct WindowRule {
 }
 
 /// Compile-time window rules matched against `app_id` or `title` substrings.
-pub const WINDOW_RULES: &[WindowRule] = &[];
+/// Tags 1-5 are free workspaces; Tags 6-9 are dedicated auto-hide app tags:
+/// 6 = Chat/Messaging, 7 = Media/Video/Audio, 8 = Browser, 9 = Games.
+pub const WINDOW_RULES: &[WindowRule] = &[
+    // Tag 6: Chat / Messaging
+    WindowRule { matcher: "discord", floating: None, fullscreen: None, tag: Some(6), swallow: None },
+    WindowRule { matcher: "vesktop", floating: None, fullscreen: None, tag: Some(6), swallow: None },
+    WindowRule { matcher: "slack", floating: None, fullscreen: None, tag: Some(6), swallow: None },
+    WindowRule { matcher: "telegram", floating: None, fullscreen: None, tag: Some(6), swallow: None },
+    WindowRule { matcher: "element", floating: None, fullscreen: None, tag: Some(6), swallow: None },
+    WindowRule { matcher: "signal", floating: None, fullscreen: None, tag: Some(6), swallow: None },
+    // Tag 7: Media / Audio / Recording
+    WindowRule { matcher: "spotify", floating: None, fullscreen: None, tag: Some(7), swallow: None },
+    WindowRule { matcher: "vlc", floating: None, fullscreen: None, tag: Some(7), swallow: None },
+    WindowRule { matcher: "mpv", floating: None, fullscreen: None, tag: Some(7), swallow: None },
+    WindowRule { matcher: "obs", floating: None, fullscreen: None, tag: Some(7), swallow: None },
+    // Tag 8: Web Browsers
+    WindowRule { matcher: "firefox", floating: None, fullscreen: None, tag: Some(8), swallow: None },
+    WindowRule { matcher: "zen", floating: None, fullscreen: None, tag: Some(8), swallow: None },
+    WindowRule { matcher: "chromium", floating: None, fullscreen: None, tag: Some(8), swallow: None },
+    WindowRule { matcher: "google-chrome", floating: None, fullscreen: None, tag: Some(8), swallow: None },
+    WindowRule { matcher: "brave", floating: None, fullscreen: None, tag: Some(8), swallow: None },
+    // Tag 9: Games
+    WindowRule { matcher: "steam", floating: None, fullscreen: None, tag: Some(9), swallow: None },
+    WindowRule { matcher: "lutris", floating: None, fullscreen: None, tag: Some(9), swallow: None },
+    WindowRule { matcher: "heroic", floating: None, fullscreen: None, tag: Some(9), swallow: None },
+    WindowRule { matcher: "gamescope", floating: None, fullscreen: Some(true), tag: Some(9), swallow: None },
+    WindowRule { matcher: "pineconemc", floating: None, fullscreen: None, tag: Some(9), swallow: None },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustomBind {
@@ -152,9 +179,18 @@ pub const AUTOSTART_COMMANDS: &[&str] = &[];
 /// Number of tags (workspaces). Tags are numbered 1..=NUM_TAGS.
 pub const NUM_TAGS: usize = 9;
 
+/// Number of free (always-visible) tags (`1..=FREE_TAGS`). Tags `6..=9` are
+/// dedicated auto-hide tags only shown in the bar when occupied or active.
+pub const FREE_TAGS: u32 = 5;
+
 /// Human-readable tag names (index 0 → tag 1).
 pub const TAG_NAMES: [&str; NUM_TAGS] = [
-    "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "1", "2", "3", "4", "5", "6M", "7V", "8W", "9G",
+];
+
+/// Descriptive labels for the Tag Grid Switcher (index 0 → tag 1).
+pub const TAG_GRID_LABELS: [&str; NUM_TAGS] = [
+    "1", "2", "3", "4", "5", "6 Chat", "7 Media", "8 Web", "9 Games",
 ];
 
 // ---------------------------------------------------------------------------
@@ -172,3 +208,18 @@ pub const IPC_SOCKET_FALLBACK: &str = "/tmp/twm-ipc.sock";
 pub const BATTERY_ALERT_THRESHOLD: u32 = 15;
 /// Game-mode activation debounce period in seconds.
 pub const GAME_MODE_DEBOUNCE_SECS: u64 = 3;
+
+// ---------------------------------------------------------------------------
+// Idle Policy & Night Light
+// ---------------------------------------------------------------------------
+
+/// Seconds of inactivity before dimming backlight (`0` disables).
+pub const IDLE_DIM_SECS: u64 = 180;
+/// Seconds of inactivity before powering off display via DPMS (`0` disables).
+pub const IDLE_DPMS_SECS: u64 = 300;
+/// Seconds of inactivity before engaging the native lockscreen (`0` disables).
+pub const IDLE_LOCK_SECS: u64 = 300;
+/// Seconds of inactivity before suspending (`0` disables).
+pub const IDLE_SUSPEND_SECS: u64 = 900;
+/// Default Night Light color temperature in Kelvin (`2500..=6500`).
+pub const NIGHT_LIGHT_KELVIN: u32 = 4000;

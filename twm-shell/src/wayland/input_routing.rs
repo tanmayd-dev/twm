@@ -31,6 +31,7 @@ pub(super) fn process_keyboard_key(
     key_state: smithay::backend::input::KeyState,
     time: u32,
 ) -> bool {
+    state.record_user_activity();
     let Some(keyboard) = state.seat.get_keyboard() else {
         return false;
     };
@@ -75,7 +76,14 @@ pub(super) fn process_keyboard_key(
                 .shell_state
                 .lock()
                 .ok()
-                .is_some_and(|shell| shell.spotlight.visible || shell.sysmenu.visible);
+                .is_some_and(|shell| {
+                    shell.spotlight.visible
+                        || shell.sysmenu.visible
+                        || shell.clipboard.visible
+                        || shell.emoji.visible
+                        || shell.tag_grid.visible
+                        || shell.lockscreen.locked
+                });
             let name = match symbol.raw() {
                 keysyms::KEY_Return | keysyms::KEY_KP_Enter => "return".to_string(),
                 keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => "tab".to_string(),
@@ -584,6 +592,8 @@ pub(super) fn forward_gesture_pinch_begin<B: InputBackend>(
     state: &mut WaylandState,
     event: B::GesturePinchBeginEvent,
 ) {
+    state.pinch_scale = 1.0;
+    state.pinch_fingers = event.fingers();
     state.route_pointer_focus_only();
     if let Some(pointer) = state.seat.get_pointer() {
         pointer.gesture_pinch_begin(
@@ -601,6 +611,7 @@ pub(super) fn forward_gesture_pinch_update<B: InputBackend>(
     state: &mut WaylandState,
     event: B::GesturePinchUpdateEvent,
 ) {
+    state.pinch_scale = event.scale();
     if let Some(pointer) = state.seat.get_pointer() {
         pointer.gesture_pinch_update(
             state,
@@ -618,6 +629,16 @@ pub(super) fn forward_gesture_pinch_end<B: InputBackend>(
     state: &mut WaylandState,
     event: B::GesturePinchEndEvent,
 ) {
+    if !event.cancelled() && state.pinch_fingers >= 3 && state.pinch_scale < 0.78 {
+        if let Ok(mut s) = state.shell_state.lock() {
+            let [ow, oh] = s.output_size;
+            let active = s.active_tags;
+            s.tag_grid.toggle(active, ow, oh);
+            state.needs_render = true;
+        }
+    }
+    state.pinch_fingers = 0;
+    state.pinch_scale = 1.0;
     if let Some(pointer) = state.seat.get_pointer() {
         pointer.gesture_pinch_end(
             state,

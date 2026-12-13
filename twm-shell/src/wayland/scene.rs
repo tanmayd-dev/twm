@@ -151,9 +151,26 @@ pub(super) fn build_scene_elements_for_output(
             state.pointer_location.y - output_loc.1 as f64,
         )
             .into();
-        state
+        let mut cursor_elems = state
             .cursor_cache
-            .render_cursor(renderer, &mut state.cursor_status, local_cursor)
+            .render_cursor(renderer, &mut state.cursor_status, local_cursor);
+        if let Some(ref dnd_surface) = state.dnd_icon {
+            use smithay::utils::IsAlive;
+            if dnd_surface.alive() {
+                cursor_elems.extend(render_elements_from_surface_tree::<
+                    GlesRenderer,
+                    drm::SurfaceElement,
+                >(
+                    renderer,
+                    dnd_surface,
+                    (local_cursor.x.round() as i32 + 12, local_cursor.y.round() as i32 + 12),
+                    1.0,
+                    0.9,
+                    Kind::Unspecified,
+                ));
+            }
+        }
+        cursor_elems
     } else {
         Vec::new()
     };

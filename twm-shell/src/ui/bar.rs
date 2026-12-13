@@ -36,6 +36,8 @@ pub struct BarState {
     pub visible: bool,
     pub geometry: [i32; 4], // [x, y, w, h]
     pub widgets: Vec<BarWidget>,
+    #[serde(default)]
+    pub tray_items: Vec<crate::wayland::tray_dbus::TrayItem>,
     #[serde(default = "default_close_rect")]
     pub close_button_rect: [i32; 4],
 }
@@ -61,6 +63,7 @@ impl BarState {
             visible: true,
             geometry: [0, 0, width, bar_height],
             widgets: Vec::new(),
+            tray_items: Vec::new(),
             close_button_rect: Self::close_button_rect_for(width, bar_height),
         }
     }
@@ -97,6 +100,19 @@ impl BarState {
                     urgent: false,
                 }
             })
+            .collect()
+    }
+
+    /// Return tag indicators visible in the bar: free tags (1..=5) are always
+    /// shown; dedicated tags (6..=9) are auto-hidden unless occupied or active.
+    pub fn visible_tag_indicators(
+        &self,
+        active_tags: u32,
+        windows: &[crate::WindowEntry],
+    ) -> Vec<TagIndicator> {
+        self.tag_indicators(active_tags, windows)
+            .into_iter()
+            .filter(|t| t.tag <= crate::config::FREE_TAGS || t.active || t.occupied)
             .collect()
     }
 

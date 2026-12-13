@@ -32,6 +32,36 @@ pub struct DbusMessage {
 
 /// Connect to a D-Bus Unix socket, perform SASL EXTERNAL auth, send `Hello()`,
 /// and wait for the `Hello()` `MethodReturn` (skipping any `NameAcquired` signal).
+pub fn session_bus_path() -> Option<String> {
+    let addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok()?;
+    for part in addr.split(';') {
+        if let Some(rest) = part.strip_prefix("unix:") {
+            for kv in rest.split(',') {
+                if let Some(path) = kv.strip_prefix("path=") {
+                    let mut out = String::with_capacity(path.len());
+                    let bytes = path.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if bytes[i] == b'%' && i + 2 < bytes.len() {
+                            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                                    out.push(b as char);
+                                    i += 3;
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                    return Some(out);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn connect_and_hello(bus_path: &str) -> anyhow::Result<(UnixStream, u32)> {
     let mut stream = UnixStream::connect(bus_path)?;
 

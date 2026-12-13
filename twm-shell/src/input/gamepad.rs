@@ -293,9 +293,16 @@ pub fn process_gamepad_event(
             }
         }
 
-        // BTN_EAST (B / Circle): Enter (handled in WaylandState; also submits Spotlight)
+        // BTN_EAST (B / Circle): Enter (handled in WaylandState; also submits Spotlight or Tag Grid)
         "BTN_EAST" | "B" | "CIRCLE" | "BTN_B" => {
-            if is_press && state.spotlight.visible {
+            if is_press && state.tag_grid.visible {
+                let mask = state.tag_grid.selected_tag_mask();
+                state.tag_grid.hide();
+                state.active_tags = mask;
+                crate::wm::recompute_current_layout(state);
+                update_focus(state, observer, None);
+                state.pending_configures = true;
+            } else if is_press && state.spotlight.visible {
                 crate::input::process_key_event(
                     state,
                     observer,
@@ -402,7 +409,9 @@ fn handle_dpad_nav(
     d_row: i32,
     d_col: i32,
 ) {
-    if state.osk.visible {
+    if state.tag_grid.visible {
+        state.tag_grid.move_dir(d_col, d_row);
+    } else if state.osk.visible {
         state.osk.navigate(d_row, d_col);
     }
 }

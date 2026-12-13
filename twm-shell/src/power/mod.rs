@@ -1,3 +1,4 @@
+pub mod idle;
 pub mod scratchpad;
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};

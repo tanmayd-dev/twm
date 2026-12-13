@@ -17,6 +17,7 @@ use smithay::{
     delegate_foreign_toplevel_list, delegate_fractional_scale,
     delegate_keyboard_shortcuts_inhibit, delegate_pointer_gestures, delegate_presentation,
     delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_foreign,
     output::Output,
     reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     reexports::wayland_server::{protocol::wl_surface::WlSurface, Client, Resource},
@@ -35,6 +36,7 @@ use smithay::{
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
     },
 };
 use std::time::Duration;
@@ -113,6 +115,12 @@ impl DrmSyncobjHandler for WaylandState {
     }
 }
 
+impl XdgForeignHandler for WaylandState {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign_state
+    }
+}
+
 delegate_viewporter!(WaylandState);
 delegate_presentation!(WaylandState);
 delegate_fractional_scale!(WaylandState);
@@ -125,6 +133,7 @@ delegate_foreign_toplevel_list!(WaylandState);
 delegate_keyboard_shortcuts_inhibit!(WaylandState);
 delegate_fifo!(WaylandState);
 delegate_drm_syncobj!(WaylandState);
+delegate_xdg_foreign!(WaylandState);
 
 struct PresentationParams<'a> {
     output: &'a Output,

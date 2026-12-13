@@ -31,6 +31,10 @@ fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4],
             }
         }
         "twm-clock" => ([0x37, 0x34, 0x24, 0xff], [0xe6, 0xdb, 0x74, 0xff], fg),
+        "twm-nightlight" => ([0x3b, 0x2c, 0x1e, 0xff], [0xfd, 0x97, 0x1f, 0xff], [0xfd, 0x97, 0x1f, 0xff]),
+        "twm-wifi" => ([0x23, 0x35, 0x39, 0xff], [0x66, 0xd9, 0xef, 0xff], fg),
+        "twm-bt" => ([0x2d, 0x28, 0x3c, 0xff], [0xae, 0x81, 0xff, 0xff], fg),
+        id if id.starts_with("twm-tray-") => ([0x32, 0x31, 0x29, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
         "twm-gamepad" => {
             if widget.text.contains("WM") {
                 ([0x22, 0x3a, 0x2c, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg)
@@ -71,7 +75,7 @@ pub(super) fn rasterize_bar(
 
     for (index, tag) in state
         .bar
-        .tag_indicators(state.active_tags, &state.windows)
+        .visible_tag_indicators(state.active_tags, &state.windows)
         .iter()
         .enumerate()
     {
@@ -693,6 +697,405 @@ pub(super) fn rasterize_osk(
 }
 
 
+pub(super) fn rasterize_file_picker(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    fp: &crate::ui::file_picker::FilePickerState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = fp.geometry;
+    let panel = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel, 10.0, 24);
+
+    draw_text(buf, size, &fp.title, pad + 16, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
+    let dir_clipped: String = fp.current_dir.chars().rev().take(48).collect::<Vec<_>>().into_iter().rev().collect();
+    draw_text(buf, size, &dir_clipped, pad + 16, pad + 28, 1, [0x90, 0x8e, 0x7a, 0xff]);
+
+    fill_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 24], 6.0, [0x1c, 0x1d, 0x18, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 24], 6.0, 1.0, [0x42, 0x41, 0x37, 0xff]);
+    let box_text = if fp.save_mode {
+        format!("Save as: {}_", fp.filename)
+    } else if fp.query.is_empty() {
+        "Filter files (Backspace = up dir)...".to_string()
+    } else {
+        format!("{}_", fp.query)
+    };
+    draw_text(buf, size, &box_text, pad + 22, pad + 52, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+    let filtered = fp.filtered_entries();
+    let list_y = pad + 76;
+    let row_h = 30;
+    let max_rows = 10usize;
+    let start = if fp.selected_index >= max_rows {
+        fp.selected_index + 1 - max_rows
+    } else {
+        0
+    };
+    for (vis_idx, entry) in filtered.iter().skip(start).take(max_rows).enumerate() {
+        let idx = start + vis_idx;
+        let ry = list_y + (vis_idx as i32) * row_h;
+        let selected = idx == fp.selected_index;
+        if selected {
+            fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, row_h - 4], 5.0, [0x23, 0x35, 0x39, 0xff]);
+        }
+        let prefix = if entry.is_dir { "[DIR] " } else { "      " };
+        let fg = if entry.is_dir {
+            [0x66, 0xd9, 0xef, 0xff]
+        } else if selected {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        } else {
+            [0xcf, 0xcf, 0xc2, 0xff]
+        };
+        let line: String = format!("{prefix}{}", entry.name).chars().take(72).collect();
+        draw_text(buf, size, &line, pad + 20, ry + 11, 1, fg);
+    }
+}
+
+pub(super) fn rasterize_share_picker(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    sp: &crate::ui::share_picker::SharePickerState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = sp.geometry;
+    let panel = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel, 10.0, 24);
+
+    draw_text(buf, size, "SCREEN SHARE TARGET", pad + 16, pad + 14, 1, [0xfd, 0x97, 0x1f, 0xff]);
+    fill_rect(buf, size, [pad + 14, pad + 34, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
+
+    for (idx, tgt) in sp.targets.iter().take(8).enumerate() {
+        let ry = pad + 44 + (idx as i32) * 34;
+        let selected = idx == sp.selected_index;
+        if selected {
+            fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, 30], 5.0, [0x3b, 0x2c, 0x1e, 0xff]);
+            fill_rect(buf, size, [pad + 14, ry + 6, 3, 22], [0xfd, 0x97, 0x1f, 0xff]);
+        }
+        let fg = if selected { [0xf8, 0xf8, 0xf2, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
+        let clipped: String = tgt.label.chars().take(58).collect();
+        draw_text(buf, size, &clipped, pad + 24, ry + 13, 1, fg);
+    }
+}
+
+pub(super) fn rasterize_network_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    net: &crate::ui::net_bt::NetworkPopupState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = net.geometry;
+    let panel = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 58);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+
+    draw_text(buf, size, "WI-FI", pad + 14, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
+    let status = if net.wifi_enabled { "ON (click to toggle)" } else { "OFF (click to enable)" };
+    draw_text(buf, size, status, pad + 60, pad + 14, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+    fill_rect(buf, size, [pad + 12, pad + 34, w - 24, 1], [0x38, 0x37, 0x2e, 0xd0]);
+
+    if !net.wifi_enabled {
+        draw_text(buf, size, "Wi-Fi radio disabled", pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
+        return;
+    }
+    if net.networks.is_empty() {
+        draw_text(buf, size, "No networks found", pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
+        return;
+    }
+    for (idx, item) in net.networks.iter().take(7).enumerate() {
+        let ry = pad + 42 + (idx as i32) * 28;
+        if item.active {
+            fill_rounded_rect(buf, size, [pad + 10, ry + 2, w - 20, 24], 5.0, [0x23, 0x35, 0x39, 0xff]);
+        }
+        let prefix = if item.active { "* " } else { "  " };
+        let lock = if item.secured { " [SEC]" } else { "" };
+        let line = format!("{}{} ({}%){}", prefix, item.ssid, item.signal, lock);
+        let clipped: String = line.chars().take(40).collect();
+        let fg = if item.active { [0x66, 0xd9, 0xef, 0xff] } else { [0xf8, 0xf8, 0xf2, 0xff] };
+        draw_text(buf, size, &clipped, pad + 14, ry + 9, 1, fg);
+    }
+}
+
+pub(super) fn rasterize_bt_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    bt: &crate::ui::net_bt::BluetoothPopupState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = bt.geometry;
+    let panel = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 58);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+
+    draw_text(buf, size, "BLUETOOTH", pad + 14, pad + 14, 1, [0xae, 0x81, 0xff, 0xff]);
+    let status = if bt.powered { "ON (toggle)" } else { "OFF (toggle)" };
+    draw_text(buf, size, status, pad + 92, pad + 14, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+    fill_rect(buf, size, [pad + 12, pad + 34, w - 24, 1], [0x38, 0x37, 0x2e, 0xd0]);
+
+    if bt.devices.is_empty() {
+        draw_text(buf, size, "No paired devices", pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
+        return;
+    }
+    for (idx, dev) in bt.devices.iter().take(7).enumerate() {
+        let ry = pad + 42 + (idx as i32) * 28;
+        if dev.connected {
+            fill_rounded_rect(buf, size, [pad + 10, ry + 2, w - 20, 24], 5.0, [0x2f, 0x29, 0x40, 0xff]);
+        }
+        let prefix = if dev.connected { "* " } else { "  " };
+        let line = format!("{}{}", prefix, dev.name);
+        let clipped: String = line.chars().take(40).collect();
+        let fg = if dev.connected { [0xae, 0x81, 0xff, 0xff] } else { [0xf8, 0xf8, 0xf2, 0xff] };
+        draw_text(buf, size, &clipped, pad + 14, ry + 9, 1, fg);
+    }
+}
+
+pub(super) fn rasterize_tag_grid(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    state: &crate::ShellState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, w, h] = state.tag_grid.geometry;
+    let panel_rect = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel_rect, 10.0, 24);
+
+    draw_text(buf, size, "WORKSPACES (1-5 FREE / 6-9 DEDICATED)", pad + 18, pad + 14, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+
+    let indicators = state.bar.tag_indicators(state.active_tags, &state.windows);
+    for (idx, ind) in indicators.iter().enumerate() {
+        let [cx, cy, cw, ch] = state.tag_grid.cell_rect(idx);
+        let lx = pad + (cx - gx);
+        let ly = pad + (cy - gy);
+        let selected = idx == state.tag_grid.selected_index;
+        let bg = if selected {
+            [0x2b, 0x3b, 0x40, 0xff]
+        } else if ind.active {
+            [0x36, 0x3a, 0x28, 0xff]
+        } else {
+            [0x1c, 0x1d, 0x18, 0xff]
+        };
+        let border = if selected {
+            [0x66, 0xd9, 0xef, 0xff]
+        } else if ind.active {
+            [0xa6, 0xe2, 0x2e, 0xd0]
+        } else {
+            [0x42, 0x41, 0x37, 0xff]
+        };
+        fill_rounded_rect(buf, size, [lx, ly, cw, ch], 7.0, bg);
+        stroke_rounded_rect(buf, size, [lx, ly, cw, ch], 7.0, 1.5, border);
+
+        let label = crate::config::TAG_GRID_LABELS.get(idx).copied().unwrap_or("?");
+        draw_text(buf, size, label, lx + 10, ly + 12, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+        let win_count = state.windows.iter().filter(|win| (win.tag & (1u32 << idx)) != 0).count();
+        let count_str = if win_count == 0 {
+            "empty".to_string()
+        } else if win_count == 1 {
+            "1 win".to_string()
+        } else {
+            format!("{win_count} wins")
+        };
+        let sub_fg = if win_count > 0 { [0x66, 0xd9, 0xef, 0xff] } else { [0x75, 0x71, 0x5e, 0xff] };
+        draw_text(buf, size, &count_str, lx + 10, ly + 34, 1, sub_fg);
+    }
+
+    draw_text(buf, size, "Arrows / D-Pad: move   Enter / B: switch   Esc: close", pad + 18, pad + h - 18, 1, [0x75, 0x71, 0x5e, 0xff]);
+}
+
+pub(super) fn rasterize_emoji(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    state: &crate::ShellState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = state.emoji.geometry;
+    let panel_rect = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel_rect, 10.0, 24);
+
+    draw_text(buf, size, "EMOJI & SYMBOLS (COPIES TO CLIPBOARD)", pad + 16, pad + 14, 1, [0xae, 0x81, 0xff, 0xff]);
+
+    fill_rounded_rect(buf, size, [pad + 14, pad + 34, w - 28, 25], 6.0, [0x1c, 0x1d, 0x18, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 34, w - 28, 25], 6.0, 1.0, [0x42, 0x41, 0x37, 0xff]);
+    draw_text(buf, size, ">", pad + 22, pad + 43, 1, [0xae, 0x81, 0xff, 0xff]);
+    if state.emoji.query.is_empty() {
+        draw_text(buf, size, "Search emoji or symbol (e.g. fire, dash)...", pad + 36, pad + 43, 1, [0x75, 0x71, 0x5e, 0xff]);
+    } else {
+        let prompt = format!("{}_", state.emoji.query);
+        draw_text(buf, size, &prompt, pad + 36, pad + 43, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    }
+
+    let filtered = state.emoji.filtered();
+    let list_y = pad + 68;
+    let row_h = 30;
+    if filtered.is_empty() {
+        draw_text(buf, size, "No matching symbols", pad + 22, list_y + 10, 1, [0x75, 0x71, 0x5e, 0xff]);
+        return;
+    }
+
+    let max_rows = 9usize;
+    let start = if state.emoji.selected_index >= max_rows {
+        state.emoji.selected_index + 1 - max_rows
+    } else {
+        0
+    };
+    for (vis_idx, entry) in filtered.iter().skip(start).take(max_rows).enumerate() {
+        let idx = start + vis_idx;
+        let ry = list_y + (vis_idx as i32) * row_h;
+        let selected = idx == state.emoji.selected_index;
+        if selected {
+            fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, row_h - 4], 6.0, [0x2f, 0x29, 0x40, 0xff]);
+            fill_rect(buf, size, [pad + 14, ry + 5, 3, row_h - 10], [0xae, 0x81, 0xff, 0xff]);
+        }
+        let fg = if selected { [0xf8, 0xf8, 0xf2, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
+        let row_label = format!("{}  ({})", entry.code, entry.keywords);
+        let clipped: String = row_label.chars().take(58).collect();
+        draw_text(buf, size, &clipped, pad + 24, ry + 11, 1, fg);
+    }
+}
+
+pub(super) fn rasterize_lockscreen(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    state: &crate::ShellState,
+) {
+    let size = (bw as u32, bh as u32);
+    fill_rect(buf, size, [0, 0, bw, bh], [0x14, 0x15, 0x11, 0xff]);
+
+    let card_w = 380.min((bw - 40).max(260));
+    let card_h = 190;
+    let cx = (bw - card_w) / 2;
+    let cy = (bh - card_h) / 2;
+    let card = [cx, cy, card_w, card_h];
+    fill_rounded_rect(buf, size, card, 12.0, [0x24, 0x25, 0x1f, 0xff]);
+    stroke_rounded_rect(buf, size, card, 12.0, 1.5, [0x66, 0xd9, 0xef, 0xe0]);
+
+    draw_text(buf, size, "SESSION LOCKED", cx + 22, cy + 22, 2, [0x66, 0xd9, 0xef, 0xff]);
+    let user_line = format!("User: {}", state.lockscreen.username);
+    draw_text(buf, size, &user_line, cx + 22, cy + 54, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+
+    let box_rect = [cx + 22, cy + 78, card_w - 44, 30];
+    fill_rounded_rect(buf, size, box_rect, 6.0, [0x1a, 0x1b, 0x16, 0xff]);
+    stroke_rounded_rect(buf, size, box_rect, 6.0, 1.0, [0x4f, 0x4e, 0x42, 0xff]);
+    let dots: String = if state.lockscreen.password.is_empty() {
+        String::new()
+    } else {
+        "*".repeat(state.lockscreen.password.len().min(36))
+    };
+    let display = if dots.is_empty() {
+        "Enter password...".to_string()
+    } else {
+        format!("{dots}_")
+    };
+    let fg = if dots.is_empty() { [0x75, 0x71, 0x5e, 0xff] } else { [0xf8, 0xf8, 0xf2, 0xff] };
+    draw_text(buf, size, &display, cx + 32, cy + 89, 1, fg);
+
+    if state.lockscreen.verifying {
+        draw_text(buf, size, "Verifying...", cx + 22, cy + 124, 1, [0xe6, 0xdb, 0x74, 0xff]);
+    } else if let Some(ref err) = state.lockscreen.error {
+        draw_text(buf, size, err, cx + 22, cy + 124, 1, [0xf9, 0x26, 0x72, 0xff]);
+    } else {
+        draw_text(buf, size, "Press Enter to unlock", cx + 22, cy + 124, 1, [0x90, 0x8e, 0x7a, 0xff]);
+    }
+}
+
+pub(super) fn rasterize_clipboard(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    state: &crate::ShellState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, w, h] = state.clipboard.geometry;
+    let panel_rect = [pad, pad, w, h];
+    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 62);
+    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
+    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel_rect, 10.0, 24);
+
+    let (title, accent) = if state.clipboard.delete_mode {
+        ("DELETE CLIPBOARD", [0xf9, 0x26, 0x72, 0xff])
+    } else {
+        ("CLIPBOARD HISTORY", [0xa6, 0xe2, 0x2e, 0xff])
+    };
+    draw_text(buf, size, title, pad + 16, pad + 14, 1, accent);
+
+    let filtered = state.clipboard.filtered_entries();
+    let count_badge = format!("{} items", filtered.len());
+    let bw_badge = count_badge.chars().count() as i32 * 6 + 12;
+    let bx_badge = (pad + w - bw_badge - 14).max(pad + 160);
+    fill_rounded_rect(buf, size, [bx_badge, pad + 10, bw_badge, 17], 4.5, [0x23, 0x35, 0x39, 0xff]);
+    draw_text(buf, size, &count_badge, bx_badge + 6, pad + 15, 1, [0x66, 0xd9, 0xef, 0xff]);
+
+    fill_rounded_rect(buf, size, [pad + 14, pad + 34, w - 28, 25], 6.0, [0x1c, 0x1d, 0x18, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 34, w - 28, 25], 6.0, 1.0, [0x42, 0x41, 0x37, 0xff]);
+    draw_text(buf, size, ">", pad + 22, pad + 43, 1, accent);
+    if state.clipboard.query.is_empty() {
+        draw_text(buf, size, "Filter clipboard...", pad + 36, pad + 43, 1, [0x75, 0x71, 0x5e, 0xff]);
+    } else {
+        let prompt = format!("{}_", state.clipboard.query);
+        draw_text(buf, size, &prompt, pad + 36, pad + 43, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    }
+
+    let list_y = pad + 68;
+    let row_h = 34;
+    if filtered.is_empty() {
+        draw_text(buf, size, "Clipboard history is empty", pad + 22, list_y + 12, 1, [0x75, 0x71, 0x5e, 0xff]);
+        return;
+    }
+
+    let max_rows = 9usize;
+    let total = filtered.len();
+    let start = if state.clipboard.selected_index >= max_rows {
+        state.clipboard.selected_index + 1 - max_rows
+    } else {
+        0
+    };
+    for (vis_idx, entry) in filtered.iter().skip(start).take(max_rows).enumerate() {
+        let idx = start + vis_idx;
+        let ry = list_y + (vis_idx as i32) * row_h;
+        let selected = idx == state.clipboard.selected_index;
+        if selected {
+            let sel_bg = if state.clipboard.delete_mode {
+                [0x44, 0x20, 0x2a, 0xff]
+            } else {
+                [0x2b, 0x36, 0x3a, 0xff]
+            };
+            fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, row_h - 4], 6.0, sel_bg);
+            fill_rect(buf, size, [pad + 14, ry + 6, 3, row_h - 12], accent);
+        }
+        let fg = if selected { [0xf8, 0xf8, 0xf2, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
+        draw_text(buf, size, &entry.preview, pad + 24, ry + 13, 1, fg);
+    }
+    let _ = total;
+}
+
 pub(super) fn rasterize_sysmenu(
     buf: &mut [u8],
     bw: i32,
@@ -1145,6 +1548,83 @@ pub(super) fn rasterize_volume_popup(
                 [0xf8, 0xf8, 0xf2, 0xff],
             );
         }
+    }
+}
+
+pub(super) fn rasterize_night_light_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    nl: &crate::ui::night_light::NightLightState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, gw, gh] = nl.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
+    draw_top_specular(buf, size, panel, 10.0, 26);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, [0xfd, 0x97, 0x1f, 0xe8]);
+
+    draw_text(buf, size, "NIGHT LIGHT", pad + 14, pad + 14, 1, [0xfd, 0x97, 0x1f, 0xff]);
+    let k_str = format!("{}K", nl.kelvin);
+    draw_text(buf, size, &k_str, pad + 14, pad + 30, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+    let tbr = nl.toggle_btn_rect();
+    let tx = tbr[0] - gx + pad;
+    let ty = tbr[1] - gy + pad;
+    let (tbg, tborder, tfg, tlbl) = if nl.enabled {
+        ([0x3b, 0x2c, 0x1e, 0xff], [0xfd, 0x97, 0x1f, 0xe0], [0xfd, 0x97, 0x1f, 0xff], "ON")
+    } else {
+        ([0x34, 0x35, 0x2d, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xa6, 0xa6, 0x9a, 0xff], "OFF")
+    };
+    fill_rounded_rect(buf, size, [tx, ty, tbr[2], tbr[3]], 5.0, tbg);
+    stroke_rounded_rect(buf, size, [tx, ty, tbr[2], tbr[3]], 5.0, 1.0, tborder);
+    let t_tw = tlbl.chars().count() as i32 * 6;
+    draw_text(buf, size, tlbl, tx + (tbr[2] - t_tw) / 2, ty + (tbr[3] - 7) / 2, 1, tfg);
+
+    // Slider
+    let sr = nl.slider_rect();
+    let sx = sr[0] - gx + pad;
+    let sy = sr[1] - gy + pad;
+    let sw = sr[2];
+    let sh = sr[3];
+    let track_y = sy + (sh - 6) / 2;
+    fill_rounded_rect(buf, size, [sx, track_y, sw, 6], 3.0, [0x3b, 0x3a, 0x32, 0xff]);
+    let span = (crate::ui::night_light::MAX_KELVIN - crate::ui::night_light::MIN_KELVIN) as f32;
+    let fill_ratio = ((nl.kelvin.saturating_sub(crate::ui::night_light::MIN_KELVIN)) as f32 / span).clamp(0.0, 1.0);
+    let fill_w = ((sw as f32) * fill_ratio).round() as i32;
+    if fill_w > 0 {
+        fill_rounded_rect(buf, size, [sx, track_y, fill_w.max(6), 6], 3.0, [0xfd, 0x97, 0x1f, 0xff]);
+    }
+    let knob_cx = (sx + fill_w).clamp(sx + 5, sx + sw - 5) as f32;
+    let knob_cy = (sy + sh / 2) as f32;
+    fill_circle_aa(buf, size, knob_cx, knob_cy, 6.5, [0xf8, 0xf8, 0xf2, 0xff]);
+    stroke_circle_aa(buf, size, knob_cx, knob_cy, 6.5, 1.2, [0xfd, 0x97, 0x1f, 0xff]);
+
+    let draw_btn = |buf: &mut [u8], r: [i32; 4], label: &str, active: bool| {
+        let bx = r[0] - gx + pad;
+        let by = r[1] - gy + pad;
+        let bw_r = r[2];
+        let bh_r = r[3];
+        let (bg, border, fg) = if active {
+            ([0x3b, 0x2c, 0x1e, 0xff], [0xfd, 0x97, 0x1f, 0xe0], [0xfd, 0x97, 0x1f, 0xff])
+        } else {
+            ([0x34, 0x35, 0x2d, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xf8, 0xf8, 0xf2, 0xff])
+        };
+        fill_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, bg);
+        stroke_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, 1.0, border);
+        let tw = label.chars().count() as i32 * 6;
+        draw_text(buf, size, label, bx + (bw_r - tw) / 2, by + (bh_r - 7) / 2, 1, fg);
+    };
+
+    draw_btn(buf, nl.step_down_rect(), "-250", false);
+    draw_btn(buf, nl.step_up_rect(), "+250", false);
+    for (k, r) in nl.preset_rects() {
+        let lbl = format!("{k}K");
+        let active = nl.enabled && (nl.kelvin as i32 - k as i32).abs() <= 100;
+        draw_btn(buf, r, &lbl, active);
     }
 }
 

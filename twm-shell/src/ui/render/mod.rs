@@ -253,6 +253,175 @@ pub(crate) fn render_foreground_overlays(
             }
         }
 
+        if state.file_picker.visible {
+            let [fx, fy, fw, fh] = state.file_picker.geometry;
+            let bw = fw + SHADOW_PAD * 2;
+            let bh = fh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, fw);
+            key = hash_i32(key, fh);
+            key = hash_u32(key, state.file_picker.selected_index as u32);
+            key = hash_u32(key, state.file_picker.save_mode as u32);
+            key = hash_bytes(key, state.file_picker.current_dir.as_bytes());
+            key = hash_bytes(key, state.file_picker.query.as_bytes());
+            key = hash_bytes(key, state.file_picker.filename.as_bytes());
+            let surface = caches
+                .file_picker
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_file_picker(buf, w, h, SHADOW_PAD, &state.file_picker);
+            });
+            if let Some(el) = surface.element(renderer, fx - SHADOW_PAD, fy - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.share_picker.visible {
+            let [sx, sy, sw, sh] = state.share_picker.geometry;
+            let bw = sw + SHADOW_PAD * 2;
+            let bh = sh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, sw);
+            key = hash_i32(key, sh);
+            key = hash_u32(key, state.share_picker.selected_index as u32);
+            key = hash_u32(key, state.share_picker.targets.len() as u32);
+            let surface = caches
+                .share_picker
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_share_picker(buf, w, h, SHADOW_PAD, &state.share_picker);
+            });
+            if let Some(el) = surface.element(renderer, sx - SHADOW_PAD, sy - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.night_light.visible {
+            let [nx, ny, nw, nh] = state.night_light.geometry;
+            let bw = nw + SHADOW_PAD * 2;
+            let bh = nh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, nw);
+            key = hash_i32(key, nh);
+            key = hash_u32(key, state.night_light.enabled as u32);
+            key = hash_u32(key, state.night_light.kelvin);
+            let surface = caches
+                .night_light_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_night_light_popup(buf, w, h, SHADOW_PAD, &state.night_light);
+            });
+            if let Some(el) = surface.element(renderer, nx - SHADOW_PAD, ny - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.network_popup.visible {
+            let [nx, ny, nw, nh] = state.network_popup.geometry;
+            let bw = nw + SHADOW_PAD * 2;
+            let bh = nh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, nw);
+            key = hash_i32(key, nh);
+            key = hash_u32(key, state.network_popup.wifi_enabled as u32);
+            key = hash_u32(key, state.network_popup.networks.len() as u32);
+            let surface = caches
+                .network_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_network_popup(buf, w, h, SHADOW_PAD, &state.network_popup);
+            });
+            if let Some(el) = surface.element(renderer, nx - SHADOW_PAD, ny - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.bt_popup.visible {
+            let [bx, by, bw_p, bh_p] = state.bt_popup.geometry;
+            let bw = bw_p + SHADOW_PAD * 2;
+            let bh = bh_p + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, bw_p);
+            key = hash_i32(key, bh_p);
+            key = hash_u32(key, state.bt_popup.powered as u32);
+            key = hash_u32(key, state.bt_popup.devices.len() as u32);
+            let surface = caches
+                .bt_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_bt_popup(buf, w, h, SHADOW_PAD, &state.bt_popup);
+            });
+            if let Some(el) = surface.element(renderer, bx - SHADOW_PAD, by - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.tag_grid.visible {
+            let [tx, ty, tw, th] = state.tag_grid.geometry;
+            let bw = tw + SHADOW_PAD * 2;
+            let bh = th + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, tw);
+            key = hash_i32(key, th);
+            key = hash_u32(key, state.tag_grid.selected_index as u32);
+            key = hash_u32(key, state.active_tags);
+            key = hash_u32(key, state.windows.len() as u32);
+            let surface = caches
+                .tag_grid
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_tag_grid(buf, w, h, SHADOW_PAD, state);
+            });
+            if let Some(el) = surface.element(renderer, tx - SHADOW_PAD, ty - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.emoji.visible {
+            let [ex, ey, ew, eh] = state.emoji.geometry;
+            let bw = ew + SHADOW_PAD * 2;
+            let bh = eh + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, ew);
+            key = hash_i32(key, eh);
+            key = hash_u32(key, state.emoji.selected_index as u32);
+            key = hash_bytes(key, state.emoji.query.as_bytes());
+            let surface = caches
+                .emoji
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_emoji(buf, w, h, SHADOW_PAD, state);
+            });
+            if let Some(el) = surface.element(renderer, ex - SHADOW_PAD, ey - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.clipboard.visible {
+            let [cx, cy, cw, ch] = state.clipboard.geometry;
+            let bw = cw + SHADOW_PAD * 2;
+            let bh = ch + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, cw);
+            key = hash_i32(key, ch);
+            key = hash_u32(key, state.clipboard.delete_mode as u32);
+            key = hash_u32(key, state.clipboard.selected_index as u32);
+            key = hash_u32(key, state.clipboard.entries.len() as u32);
+            key = hash_bytes(key, state.clipboard.query.as_bytes());
+            if let Some(first) = state.clipboard.entries.first() {
+                key = hash_u64(key, first.id);
+            }
+            let surface = caches
+                .clipboard
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_clipboard(buf, w, h, SHADOW_PAD, state);
+            });
+            if let Some(el) = surface.element(renderer, cx - SHADOW_PAD, cy - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
         if state.volume_popup.visible {
             let [vx, vy, vw, vh] = state.volume_popup.geometry;
             let bw = vw + SHADOW_PAD * 2;
@@ -416,6 +585,26 @@ pub(crate) fn render_foreground_overlays(
                 rasterize_notifications(buf, w, h, SHADOW_PAD, min_y, visible_notifs);
             });
             if let Some(el) = surface.element(renderer, min_x - SHADOW_PAD, min_y - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+        if state.lockscreen.locked {
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, width);
+            key = hash_i32(key, height);
+            key = hash_u32(key, state.lockscreen.password.len() as u32);
+            key = hash_u32(key, state.lockscreen.verifying as u32);
+            key = hash_u32(key, state.lockscreen.failed_attempts);
+            if let Some(ref err) = state.lockscreen.error {
+                key = hash_bytes(key, err.as_bytes());
+            }
+            let surface = caches
+                .lockscreen
+                .get_or_insert_with(|| CachedSurface::new(width, height));
+            surface.update_if_dirty(key, width, height, |buf, w, h| {
+                rasterize_lockscreen(buf, w, h, state);
+            });
+            if let Some(el) = surface.element(renderer, 0, 0, 1.0) {
                 elements.push(el);
             }
         }
@@ -729,6 +918,24 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         });
     }
 
+    if state.tag_grid.visible {
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.tag_grid.geometry, |sub, bw, bh| {
+            rasterize_tag_grid(sub, bw, bh, SHADOW_PAD, state);
+        });
+    }
+
+    if state.emoji.visible {
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.emoji.geometry, |sub, bw, bh| {
+            rasterize_emoji(sub, bw, bh, SHADOW_PAD, state);
+        });
+    }
+
+    if state.clipboard.visible {
+        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.clipboard.geometry, |sub, bw, bh| {
+            rasterize_clipboard(sub, bw, bh, SHADOW_PAD, state);
+        });
+    }
+
     if state.battery.perimeter_border.active {
         let thickness = state.battery.perimeter_border.thickness_px as i32;
         let red = [0xf9, 0x26, 0x72, 0xff];
@@ -754,6 +961,10 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.osk.geometry, |sub, bw, bh| {
             rasterize_osk(sub, bw, bh, SHADOW_PAD, &state.osk);
         });
+    }
+
+    if state.lockscreen.locked {
+        rasterize_lockscreen(&mut buffer, width as i32, height as i32, state);
     }
 
     buffer

@@ -137,13 +137,14 @@ pub fn run_dynamic_list_command(
 impl SysMenuState {
     pub fn new(output_w: i32, output_h: i32) -> Self {
         let items = vec![
-            SysMenuItem::builtin("lock", "Lock Session", "swaylock / loginctl"),
+            SysMenuItem::builtin("lock", "Lock Session", "Native PAM lockscreen"),
             SysMenuItem::builtin("spotlight", "App Launcher", "Search apps, windows & calc"),
             SysMenuItem::builtin("screenshot-region", "Screenshot (Region)", "Area capture + copy"),
             SysMenuItem::builtin("screenshot-screen", "Screenshot (Screen)", "Full screen + copy"),
             SysMenuItem::builtin("toggle-bar", "Toggle Status Bar", "Show / hide top bar"),
+            SysMenuItem::builtin("toggle-night-light", "Toggle Night Light", "Warm 4000K display filter"),
             SysMenuItem::builtin("toggle-gamemode", "Toggle Game Mode", "Performance profile"),
-            SysMenuItem::builtin("clipmenu", "Clipboard History", "cliphist picker"),
+            SysMenuItem::builtin("clipmenu", "Clipboard History", "Native clipboard picker"),
             SysMenuItem::builtin("suspend", "Suspend (Sleep)", "Lock & suspend"),
             SysMenuItem::builtin("hibernate", "Hibernate", "Lock & hibernate"),
             SysMenuItem::builtin("reboot", "Reboot", "systemctl reboot"),

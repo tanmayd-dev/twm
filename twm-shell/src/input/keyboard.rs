@@ -44,6 +44,20 @@ pub fn process_key_event(
     modifiers: KeyModifiers,
 ) -> bool {
     let key = key.to_ascii_lowercase();
+    if state.lockscreen.locked {
+        if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT {
+            match key.as_str() {
+                "return" | "enter" => state.lockscreen.submit(),
+                "backspace" => state.lockscreen.backspace(),
+                _ => {
+                    if let Some(ch) = polkit_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
+                        state.lockscreen.input_char(ch);
+                    }
+                }
+            }
+        }
+        return true;
+    }
     // Always allow screenshot shortcuts even when Spotlight/SysMenu/overlays are open.
     match key.as_str() {
         "s" if modifiers == KeyModifiers::LOGO => {
@@ -178,6 +192,141 @@ pub fn process_key_event(
         }
         return true;
     }
+    if state.file_picker.visible {
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            state.file_picker.move_selection(step.into());
+            return true;
+        }
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => state.file_picker.cancel(),
+            "backspace" if modifiers == KeyModifiers::NONE => state.file_picker.backspace(),
+            "return" | "enter" if modifiers == KeyModifiers::NONE => state.file_picker.confirm(),
+            _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                if let Some(ch) = spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
+                    state.file_picker.input_char(ch);
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if state.share_picker.visible {
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            state.share_picker.move_selection(step.into());
+            return true;
+        }
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => state.share_picker.hide(),
+            "return" | "enter" if modifiers == KeyModifiers::NONE => {
+                let _ = state.share_picker.confirm();
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if state.tag_grid.visible {
+        match key.as_str() {
+            "escape" | "g" => state.tag_grid.hide(),
+            "left" | "h" => state.tag_grid.move_dir(-1, 0),
+            "right" | "l" => state.tag_grid.move_dir(1, 0),
+            "up" | "k" => state.tag_grid.move_dir(0, -1),
+            "down" | "j" => state.tag_grid.move_dir(0, 1),
+            "return" | "enter" => {
+                let mask = state.tag_grid.selected_tag_mask();
+                state.tag_grid.hide();
+                state.active_tags = mask;
+                crate::wm::recompute_current_layout(state);
+                crate::wm::update_focus(state, observer, None);
+                state.pending_configures = true;
+            }
+            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
+                let byte = d.as_bytes()[0];
+                if (b'1'..=b'9').contains(&byte) {
+                    let mask = 1u32 << (byte - b'1');
+                    state.tag_grid.hide();
+                    state.active_tags = mask;
+                    crate::wm::recompute_current_layout(state);
+                    crate::wm::update_focus(state, observer, None);
+                    state.pending_configures = true;
+                }
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if state.emoji.visible {
+        if modifiers != KeyModifiers::NONE
+            && modifiers != KeyModifiers::SHIFT
+            && modifiers != KeyModifiers::CTRL
+            && modifiers != KeyModifiers::LOGO
+        {
+            return true;
+        }
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            state.emoji.move_selection(step.into());
+            return true;
+        }
+        let [ow, oh] = state.output_size;
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => state.emoji.hide(),
+            "period" if modifiers == KeyModifiers::LOGO => state.emoji.hide(),
+            "backspace" if modifiers == KeyModifiers::NONE => {
+                if !state.emoji.backspace(ow, oh) && state.emoji.query.is_empty() {
+                    state.emoji.hide();
+                }
+            }
+            "return" | "enter" if modifiers == KeyModifiers::NONE => {
+                if let Some(glyph) = state.emoji.confirm() {
+                    state.clipboard.server_text = Some(glyph.to_string());
+                    state.clipboard.pending_copy = Some(glyph.to_string());
+                }
+            }
+            _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                if let Some(ch) = spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
+                    state.emoji.input_char(ch, ow, oh);
+                }
+            }
+            _ => return true,
+        }
+        return true;
+    }
+    if state.clipboard.visible {
+        if modifiers != KeyModifiers::NONE
+            && modifiers != KeyModifiers::SHIFT
+            && modifiers != KeyModifiers::CTRL
+            && modifiers != KeyModifiers::LOGO
+        {
+            return true;
+        }
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            state.clipboard.move_selection(step.into());
+            return true;
+        }
+        let [ow, oh] = state.output_size;
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => {
+                state.clipboard.hide();
+            }
+            "v" if modifiers == KeyModifiers::LOGO || modifiers == KeyModifiers::LOGO_SHIFT => {
+                state.clipboard.hide();
+            }
+            "backspace" if modifiers == KeyModifiers::NONE => {
+                if !state.clipboard.backspace(ow, oh) && state.clipboard.query.is_empty() {
+                    state.clipboard.hide();
+                }
+            }
+            "return" | "enter" if modifiers == KeyModifiers::NONE => {
+                state.clipboard.confirm(ow, oh);
+            }
+            _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
+                if let Some(ch) = spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
+                    state.clipboard.input_char(ch, ow, oh);
+                }
+            }
+            _ => return true,
+        }
+        return true;
+    }
     if state.sysmenu.visible {
         if modifiers != KeyModifiers::NONE
             && modifiers != KeyModifiers::SHIFT
@@ -300,17 +449,72 @@ pub fn process_key_event(
             run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
             needs_relayout = false;
         }
+        "l" if exact(KeyModifiers::LOGO_SHIFT) => {
+            state.lockscreen.lock();
+            needs_relayout = false;
+        }
+        "xf86audioplay" | "xf86audiopause" if exact(KeyModifiers::NONE) => {
+            crate::wayland::mpris::dispatch_mpris_async("PlayPause");
+            needs_relayout = false;
+        }
+        "xf86audionext" if exact(KeyModifiers::NONE) => {
+            crate::wayland::mpris::dispatch_mpris_async("Next");
+            needs_relayout = false;
+        }
+        "xf86audioprev" if exact(KeyModifiers::NONE) => {
+            crate::wayland::mpris::dispatch_mpris_async("Previous");
+            needs_relayout = false;
+        }
+        "xf86audiostop" if exact(KeyModifiers::NONE) => {
+            crate::wayland::mpris::dispatch_mpris_async("Stop");
+            needs_relayout = false;
+        }
+        "f9" if exact(KeyModifiers::LOGO) => {
+            state.night_light.toggle();
+            needs_relayout = false;
+        }
+        "g" if exact(KeyModifiers::LOGO) => {
+            let [ow, oh] = state.output_size;
+            state.tag_grid.toggle(state.active_tags, ow, oh);
+            needs_relayout = false;
+        }
+        "period" if exact(KeyModifiers::LOGO) => {
+            let [ow, oh] = state.output_size;
+            state.emoji.toggle(ow, oh);
+            needs_relayout = false;
+        }
+        "m" if exact(KeyModifiers::LOGO_SHIFT) => {
+            let [ow, oh] = state.output_size;
+            let out_name = state.output.clone();
+            let wins = state.windows.clone();
+            if state.share_picker.visible {
+                state.share_picker.hide();
+            } else {
+                state.share_picker.open(&out_name, &wins, ow, oh);
+            }
+            needs_relayout = false;
+        }
         "t" if exact(KeyModifiers::LOGO) => {
             state.tablet_confined = !state.tablet_confined;
             crate::telemetry::inc("feature.wm.tablet_confinement_toggle");
             needs_relayout = false;
         }
         "v" if exact(KeyModifiers::LOGO) => {
-            run_shell("\"$HOME/.local/bin/clipmenu\"");
+            let [ow, oh] = state.output_size;
+            if state.clipboard.visible && !state.clipboard.delete_mode {
+                state.clipboard.hide();
+            } else {
+                state.clipboard.open(false, ow, oh);
+            }
             needs_relayout = false;
         }
         "v" if exact(KeyModifiers::LOGO_SHIFT) => {
-            run_shell("\"$HOME/.local/bin/clipmenu\" delete");
+            let [ow, oh] = state.output_size;
+            if state.clipboard.visible && state.clipboard.delete_mode {
+                state.clipboard.hide();
+            } else {
+                state.clipboard.open(true, ow, oh);
+            }
             needs_relayout = false;
         }
         "w" if exact(KeyModifiers::LOGO) => {
@@ -786,7 +990,11 @@ pub fn execute_sysmenu_action(
 ) -> bool {
     match action_id {
         "lock" => {
-            run_shell("if command -v swaylock >/dev/null 2>&1; then exec swaylock; else exec loginctl lock-session; fi");
+            state.lockscreen.lock();
+            false
+        }
+        "toggle-night-light" => {
+            state.night_light.toggle();
             false
         }
         "spotlight" => {
@@ -839,15 +1047,18 @@ pub fn execute_sysmenu_action(
             false
         }
         "clipmenu" => {
-            run_shell("\"$HOME/.local/bin/clipmenu\"");
+            let [ow, oh] = state.output_size;
+            state.clipboard.open(false, ow, oh);
             false
         }
         "suspend" => {
-            run_shell("if command -v swaylock >/dev/null 2>&1; then swaylock -f; fi; exec systemctl suspend");
+            state.lockscreen.lock();
+            run_shell("exec systemctl suspend");
             false
         }
         "hibernate" => {
-            run_shell("if command -v swaylock >/dev/null 2>&1; then swaylock -f; fi; exec systemctl hibernate");
+            state.lockscreen.lock();
+            run_shell("exec systemctl hibernate");
             false
         }
         "reboot" => {
