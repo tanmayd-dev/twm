@@ -1687,8 +1687,8 @@ mod tests {
         assert!(process_key_event(&mut state, &observer, "k", KeyModifiers::CTRL));
         assert_eq!(state.sysmenu.selected_index, 0);
 
-        // Mod+0 selects 10th item (index 9: "reboot"), Mod+5 selects 5th item (index 4: "toggle-bar")
-        assert!(process_key_event(&mut state, &observer, "5", KeyModifiers::LOGO));
+        // Mod+2 selects 2nd item (index 1: "toggle-bar")
+        assert!(process_key_event(&mut state, &observer, "2", KeyModifiers::LOGO));
         assert!(!state.sysmenu.visible);
         assert!(!state.bar.visible); // toggle-bar was executed
 
@@ -1722,21 +1722,26 @@ mod tests {
     }
 
     #[test]
-    fn sysmenu_opens_spotlight_launcher_and_excludes_reload() {
+    fn sysmenu_excludes_removed_entries_but_keeps_their_actions() {
         let (mut state, observer) = state_with_windows();
         let [ow, oh] = state.output_size;
         state.sysmenu.open_system(ow, oh);
         assert!(!state.sysmenu.items.iter().any(|item| item.id == "reload"));
-        let spotlight_idx = state
-            .sysmenu
-            .items
-            .iter()
-            .position(|item| item.id == "spotlight")
-            .expect("sysmenu should include spotlight app launcher");
+        // Removed from the system menu only; the underlying actions and
+        // their keybinds (Super+Shift+p, Super+s, Super+v, ...) stay intact.
+        for removed in ["spotlight", "screenshot-region", "screenshot-screen", "clipmenu"] {
+            assert!(
+                !state.sysmenu.items.iter().any(|item| item.id == removed),
+                "sysmenu should not include {removed}"
+            );
+        }
 
-        activate_sysmenu_index(&mut state, &observer, spotlight_idx);
-        assert!(!state.sysmenu.visible);
+        // The spotlight / clipmenu actions still dispatch when invoked directly.
+        execute_sysmenu_action(&mut state, &observer, "spotlight");
         assert!(state.spotlight.visible);
         assert!(!state.spotlight.candidates.is_empty());
+
+        execute_sysmenu_action(&mut state, &observer, "clipmenu");
+        assert!(state.clipboard.visible);
     }
 }

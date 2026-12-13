@@ -138,13 +138,9 @@ impl SysMenuState {
     pub fn new(output_w: i32, output_h: i32) -> Self {
         let items = vec![
             SysMenuItem::builtin("lock", "Lock Session", "Native PAM lockscreen"),
-            SysMenuItem::builtin("spotlight", "App Launcher", "Search apps, windows & calc"),
-            SysMenuItem::builtin("screenshot-region", "Screenshot (Region)", "Area capture + copy"),
-            SysMenuItem::builtin("screenshot-screen", "Screenshot (Screen)", "Full screen + copy"),
             SysMenuItem::builtin("toggle-bar", "Toggle Status Bar", "Show / hide top bar"),
             SysMenuItem::builtin("toggle-night-light", "Toggle Night Light", "Warm 4000K display filter"),
             SysMenuItem::builtin("toggle-gamemode", "Toggle Game Mode", "Performance profile"),
-            SysMenuItem::builtin("clipmenu", "Clipboard History", "Native clipboard picker"),
             SysMenuItem::builtin("suspend", "Suspend (Sleep)", "Lock & suspend"),
             SysMenuItem::builtin("hibernate", "Hibernate", "Lock & hibernate"),
             SysMenuItem::builtin("reboot", "Reboot", "systemctl reboot"),
@@ -502,7 +498,7 @@ mod tests {
         assert!(menu.visible);
         assert_eq!(menu.selected_id(), Some("lock"));
         menu.select_next();
-        assert_eq!(menu.selected_id(), Some("spotlight"));
+        assert_eq!(menu.selected_id(), Some("toggle-bar"));
         menu.select_prev();
         assert_eq!(menu.selected_id(), Some("lock"));
         menu.select_prev();
@@ -554,15 +550,23 @@ mod tests {
         let mut menu = SysMenuState::new(1920, 1080);
         menu.open_system(1920, 1080);
         let initial_len = menu.items.len();
-        assert!(initial_len >= 10);
+        assert_eq!(initial_len, 9);
+        // App Launcher / Screenshots / Clipboard History are no longer
+        // system-menu entries (their actions/keybinds remain available).
+        for removed in ["spotlight", "screenshot-region", "screenshot-screen", "clipmenu"] {
+            assert!(
+                !menu.items.iter().any(|item| item.id == removed),
+                "sysmenu should not include {removed}"
+            );
+        }
 
-        // Fuzzy query "app" matches "App Launcher" (id: spotlight)
-        for ch in ['a', 'p', 'p'] {
+        // Fuzzy query "loc" matches "Lock Session" (id: lock)
+        for ch in ['l', 'o', 'c'] {
             menu.input_char(ch, 1920, 1080);
         }
-        assert_eq!(menu.query, "app");
+        assert_eq!(menu.query, "loc");
         assert!(!menu.items.is_empty());
-        assert_eq!(menu.items[0].id, "spotlight");
+        assert_eq!(menu.items[0].id, "lock");
 
         // Backspace clears query and restores all items
         assert!(menu.backspace_query(1920, 1080));
