@@ -51,7 +51,7 @@ struct Args {
     #[arg(long, short = 's')]
     startup: Option<String>,
 
-    /// Do not start the built-in clipboard watcher (wl-paste --watch cliphist store)
+    /// Do not run built-in session autostart helpers
     #[arg(long, default_value_t = false)]
     no_autostart: bool,
 
@@ -407,27 +407,7 @@ impl Supervisor {
         info!("Shell initialized. Entering event loop.");
 
         let mut startup_child: Option<std::process::Child> = None;
-        let mut clip_watch_child: Option<std::process::Child> = None;
         let startup_cmd = self.startup_cmd.clone();
-
-        if self.run_autostart {
-            match Command::new("/bin/sh")
-                .arg("-c")
-                .arg("command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1 && exec wl-paste --watch cliphist store")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => {
-                    info!("Started clipboard watcher (wl-paste --watch cliphist store)");
-                    clip_watch_child = Some(child);
-                }
-                Err(e) => {
-                    warn!("Failed to spawn clipboard watcher: {}", e);
-                }
-            }
-        }
 
         if let Some(ref cmd) = startup_cmd {
             info!("Running startup command: {}", cmd);
@@ -474,10 +454,6 @@ impl Supervisor {
         }
 
         if let Some(mut child) = startup_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(mut child) = clip_watch_child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
