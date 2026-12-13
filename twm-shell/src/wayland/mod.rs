@@ -1338,6 +1338,9 @@ impl WaylandState {
             .unwrap_or((1920, 1080));
         let mut launch = None;
         let mut handled = false;
+        let mut refresh_wifi = false;
+        let mut refresh_bt = false;
+        let bh = crate::config::BAR_HEIGHT as i32;
         let now = Instant::now();
         if let Ok(mut shell) = self.shell_state.lock() {
             shell.output_size = [output_width, output_height];
@@ -1625,61 +1628,63 @@ impl WaylandState {
                             match launch.as_deref() {
                                 Some("twm:volume") => {
                                     launch = None;
-                                    shell.brightness_popup.hide();
-                                    shell.battery_popup.hide();
-                                    shell.clock_popup.hide();
-                                    shell.volume_popup.toggle(output_width, bh);
+                                    let was = shell.volume_popup.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.volume_popup.toggle(output_width, bh);
+                                    }
                                 }
                                 Some("twm:brightness") => {
                                     launch = None;
-                                    shell.volume_popup.hide();
-                                    shell.battery_popup.hide();
-                                    shell.clock_popup.hide();
-                                    shell.brightness_popup.toggle(output_width, bh);
+                                    let was = shell.brightness_popup.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.brightness_popup.toggle(output_width, bh);
+                                    }
                                 }
                                 Some("twm:battery") => {
                                     launch = None;
-                                    shell.volume_popup.hide();
-                                    shell.brightness_popup.hide();
-                                    shell.clock_popup.hide();
-                                    let pct = shell.battery.percent;
-                                    let chg = shell.battery.state == crate::ui::battery::BatteryChargeState::Charging;
-                                    shell.battery_popup.toggle(output_width, bh, pct, chg);
+                                    let was = shell.battery_popup.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        let pct = shell.battery.percent;
+                                        let chg = shell.battery.state == crate::ui::battery::BatteryChargeState::Charging;
+                                        shell.battery_popup.toggle(output_width, bh, pct, chg);
+                                    }
                                 }
                                 Some("twm:clock") => {
                                     launch = None;
-                                    shell.volume_popup.hide();
-                                    shell.brightness_popup.hide();
-                                    shell.battery_popup.hide();
-                                    shell.clock_popup.toggle(output_width, bh);
+                                    let was = shell.clock_popup.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.clock_popup.toggle(output_width, bh);
+                                    }
                                 }
                                 Some("twm:nightlight") => {
                                     launch = None;
-                                    shell.volume_popup.hide();
-                                    shell.brightness_popup.hide();
-                                    shell.battery_popup.hide();
-                                    shell.clock_popup.hide();
-                                    shell.network_popup.hide();
-                                    shell.bt_popup.hide();
-                                    shell.night_light.toggle_popup(output_width, bh);
+                                    let was = shell.night_light.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.night_light.toggle_popup(output_width, bh);
+                                    }
                                 }
                                 Some("twm:wifi") => {
                                     launch = None;
-                                    shell.volume_popup.hide();
-                                    shell.brightness_popup.hide();
-                                    shell.battery_popup.hide();
-                                    shell.clock_popup.hide();
-                                    shell.bt_popup.hide();
-                                    shell.network_popup.toggle(output_width, bh);
+                                    let was = shell.network_popup.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.network_popup.toggle(output_width, bh);
+                                        refresh_wifi = shell.network_popup.visible;
+                                    }
                                 }
                                 Some("twm:bt") => {
                                     launch = None;
-                                    shell.volume_popup.hide();
-                                    shell.brightness_popup.hide();
-                                    shell.battery_popup.hide();
-                                    shell.clock_popup.hide();
-                                    shell.network_popup.hide();
-                                    shell.bt_popup.toggle(output_width, bh);
+                                    let was = shell.bt_popup.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.bt_popup.toggle(output_width, bh);
+                                        refresh_bt = shell.bt_popup.visible;
+                                    }
                                 }
                                 Some(cmd) if cmd.starts_with("twm:tray:") => {
                                     let target = cmd
@@ -1738,6 +1743,20 @@ impl WaylandState {
                     }
                 }
             }
+        }
+        if refresh_wifi {
+            crate::ui::net_bt::spawn_wifi_refresh(
+                std::sync::Arc::clone(&self.shell_state),
+                output_width,
+                bh,
+            );
+        }
+        if refresh_bt {
+            crate::ui::net_bt::spawn_bt_refresh(
+                std::sync::Arc::clone(&self.shell_state),
+                output_width,
+                bh,
+            );
         }
         if handled {
             self.needs_render = true;

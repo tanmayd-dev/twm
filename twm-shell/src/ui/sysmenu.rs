@@ -145,6 +145,7 @@ impl SysMenuState {
             SysMenuItem::builtin("toggle-night-light", "Toggle Night Light", "Warm 4000K display filter"),
             SysMenuItem::builtin("toggle-gamemode", "Toggle Game Mode", "Performance profile"),
             SysMenuItem::builtin("clipmenu", "Clipboard History", "Native clipboard picker"),
+            SysMenuItem::builtin("radial", "Radial Menu", "Quick 8-slice actions"),
             SysMenuItem::builtin("suspend", "Suspend (Sleep)", "Lock & suspend"),
             SysMenuItem::builtin("hibernate", "Hibernate", "Lock & hibernate"),
             SysMenuItem::builtin("reboot", "Reboot", "systemctl reboot"),

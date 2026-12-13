@@ -223,6 +223,15 @@ pub(super) fn build_scene_elements_for_output(
                     || shell.brightness_popup.visible
                     || shell.battery_popup.visible
                     || shell.clock_popup.visible
+                    || shell.night_light.visible
+                    || shell.network_popup.visible
+                    || shell.bt_popup.visible
+                    || shell.file_picker.visible
+                    || shell.share_picker.visible
+                    || shell.tag_grid.visible
+                    || shell.clipboard.visible
+                    || shell.emoji.visible
+                    || shell.lockscreen.locked
                     || shell.polkit_prompt.visible
                     || !shell.notifications.visible_items().is_empty();
                 let overlays = if is_primary && has_overlay {

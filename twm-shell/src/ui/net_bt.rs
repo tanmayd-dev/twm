@@ -2,6 +2,19 @@
 
 use serde::{Deserialize, Serialize};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+struct ResetFlag(&'static AtomicBool);
+
+impl Drop for ResetFlag {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+static WIFI_REFRESHING: AtomicBool = AtomicBool::new(false);
+static BT_REFRESHING: AtomicBool = AtomicBool::new(false);
 
 const POPUP_WIDTH: i32 = 300;
 const ROW_HEIGHT: i32 = 28;
@@ -21,6 +34,8 @@ pub struct NetworkPopupState {
     pub networks: Vec<WifiNetwork>,
     pub selected_index: usize,
     pub geometry: [i32; 4],
+    #[serde(default)]
+    pub refreshing: bool,
 }
 
 impl Default for NetworkPopupState {
@@ -31,6 +46,7 @@ impl Default for NetworkPopupState {
             networks: Vec::new(),
             selected_index: 0,
             geometry: [1280, 28, POPUP_WIDTH, 180],
+            refreshing: false,
         }
     }
 }
@@ -39,7 +55,7 @@ impl NetworkPopupState {
     pub fn toggle(&mut self, output_w: i32, bar_h: i32) {
         self.visible = !self.visible;
         if self.visible {
-            self.refresh();
+            self.refreshing = true;
             self.reposition(output_w, bar_h);
         }
     }
@@ -57,37 +73,10 @@ impl NetworkPopupState {
     }
 
     pub fn refresh(&mut self) {
-        if let Ok(out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            self.wifi_enabled = s.trim() == "enabled";
-        }
-        if !self.wifi_enabled {
-            self.networks.clear();
-            return;
-        }
-        if let Ok(out) = Command::new("nmcli")
-            .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut list = Vec::new();
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() >= 4 {
-                    let ssid = parts[1].trim();
-                    if ssid.is_empty() || list.iter().any(|n: &WifiNetwork| n.ssid == ssid) {
-                        continue;
-                    }
-                    list.push(WifiNetwork {
-                        active: parts[0].trim() == "*",
-                        ssid: ssid.to_string(),
-                        signal: parts[2].trim().parse().unwrap_or(0),
-                        secured: !parts[3].trim().is_empty(),
-                    });
-                }
-            }
-            self.networks = list;
-        }
+        let (enabled, list) = query_wifi_state();
+        self.wifi_enabled = enabled;
+        self.networks = list;
+        self.refreshing = false;
     }
 
     pub fn toggle_wifi(&mut self) {
@@ -148,6 +137,8 @@ pub struct BluetoothPopupState {
     pub powered: bool,
     pub devices: Vec<BtDevice>,
     pub geometry: [i32; 4],
+    #[serde(default)]
+    pub refreshing: bool,
 }
 
 impl Default for BluetoothPopupState {
@@ -157,6 +148,7 @@ impl Default for BluetoothPopupState {
             powered: false,
             devices: Vec::new(),
             geometry: [1340, 28, POPUP_WIDTH, 160],
+            refreshing: false,
         }
     }
 }
@@ -165,7 +157,7 @@ impl BluetoothPopupState {
     pub fn toggle(&mut self, output_w: i32, bar_h: i32) {
         self.visible = !self.visible;
         if self.visible {
-            self.refresh();
+            self.refreshing = true;
             self.reposition(output_w, bar_h);
         }
     }
@@ -183,36 +175,10 @@ impl BluetoothPopupState {
     }
 
     pub fn refresh(&mut self) {
-        if let Ok(out) = Command::new("bluetoothctl").arg("show").output() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            self.powered = s.lines().any(|l| l.trim() == "Powered: yes");
-        }
-        let mut devs = Vec::new();
-        if let Ok(out) = Command::new("bluetoothctl").args(["devices", "Paired"]).output() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            for line in s.lines() {
-                let mut parts = line.splitn(3, ' ');
-                if parts.next() == Some("Device") {
-                    if let (Some(mac), Some(name)) = (parts.next(), parts.next()) {
-                        let connected = Command::new("bluetoothctl")
-                            .args(["info", mac])
-                            .output()
-                            .map(|o| {
-                                String::from_utf8_lossy(&o.stdout)
-                                    .lines()
-                                    .any(|l| l.trim() == "Connected: yes")
-                            })
-                            .unwrap_or(false);
-                        devs.push(BtDevice {
-                            mac: mac.to_string(),
-                            name: name.to_string(),
-                            connected,
-                        });
-                    }
-                }
-            }
-        }
+        let (powered, devs) = query_bt_state();
+        self.powered = powered;
         self.devices = devs;
+        self.refreshing = false;
     }
 
     pub fn toggle_power(&mut self) {
@@ -258,6 +224,124 @@ pub enum BtHit {
     TogglePower,
     ToggleDevice(usize),
     Panel,
+}
+
+fn query_wifi_state() -> (bool, Vec<WifiNetwork>) {
+    let mut enabled = true;
+    if let Ok(out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        enabled = s.trim() == "enabled";
+    }
+    if !enabled {
+        return (false, Vec::new());
+    }
+    let mut list = Vec::new();
+    if let Ok(out) = Command::new("nmcli")
+        .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() >= 4 {
+                let ssid = parts[1].trim();
+                if ssid.is_empty() || list.iter().any(|n: &WifiNetwork| n.ssid == ssid) {
+                    continue;
+                }
+                list.push(WifiNetwork {
+                    active: parts[0].trim() == "*",
+                    ssid: ssid.to_string(),
+                    signal: parts[2].trim().parse().unwrap_or(0),
+                    secured: !parts[3].trim().is_empty(),
+                });
+            }
+        }
+    }
+    (true, list)
+}
+
+fn query_bt_state() -> (bool, Vec<BtDevice>) {
+    let mut powered = false;
+    if let Ok(out) = Command::new("bluetoothctl").arg("show").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        powered = s.lines().any(|l| l.trim() == "Powered: yes");
+    }
+    let mut devs = Vec::new();
+    if let Ok(out) = Command::new("bluetoothctl").args(["devices", "Paired"]).output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        for line in s.lines() {
+            let mut parts = line.splitn(3, ' ');
+            if parts.next() == Some("Device") {
+                if let (Some(mac), Some(name)) = (parts.next(), parts.next()) {
+                    let connected = Command::new("bluetoothctl")
+                        .args(["info", mac])
+                        .output()
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .any(|l| l.trim() == "Connected: yes")
+                        })
+                        .unwrap_or(false);
+                    devs.push(BtDevice {
+                        mac: mac.to_string(),
+                        name: name.to_string(),
+                        connected,
+                    });
+                }
+            }
+        }
+    }
+    (powered, devs)
+}
+
+/// Spawn a non-blocking background Wi-Fi scan and wake the compositor on completion.
+pub fn spawn_wifi_refresh(
+    shell_state: Arc<Mutex<crate::ShellState>>,
+    output_w: i32,
+    bar_h: i32,
+) {
+    if WIFI_REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _guard = ResetFlag(&WIFI_REFRESHING);
+        let (enabled, list) = query_wifi_state();
+        if let Ok(mut shell) = shell_state.lock() {
+            shell.network_popup.wifi_enabled = enabled;
+            shell.network_popup.networks = list;
+            shell.network_popup.refreshing = false;
+            shell.network_popup.reposition(output_w, bar_h);
+            shell.wake_compositor();
+        }
+    });
+}
+
+/// Spawn a non-blocking background Bluetooth query and wake the compositor on completion.
+pub fn spawn_bt_refresh(
+    shell_state: Arc<Mutex<crate::ShellState>>,
+    output_w: i32,
+    bar_h: i32,
+) {
+    if BT_REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _guard = ResetFlag(&BT_REFRESHING);
+        let (powered, devs) = query_bt_state();
+        if let Ok(mut shell) = shell_state.lock() {
+            shell.bt_popup.powered = powered;
+            shell.bt_popup.devices = devs;
+            shell.bt_popup.refreshing = false;
+            shell.bt_popup.reposition(output_w, bar_h);
+            shell.wake_compositor();
+        }
+    });
 }
 
 #[cfg(test)]

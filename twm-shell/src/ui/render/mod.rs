@@ -324,7 +324,14 @@ pub(crate) fn render_foreground_overlays(
             key = hash_i32(key, nw);
             key = hash_i32(key, nh);
             key = hash_u32(key, state.network_popup.wifi_enabled as u32);
+            key = hash_u32(key, state.network_popup.refreshing as u32);
             key = hash_u32(key, state.network_popup.networks.len() as u32);
+            for n in state.network_popup.networks.iter().take(7) {
+                key = hash_bytes(key, n.ssid.as_bytes());
+                key = hash_u32(key, n.active as u32);
+                key = hash_u32(key, n.signal);
+                key = hash_u32(key, n.secured as u32);
+            }
             let surface = caches
                 .network_popup
                 .get_or_insert_with(|| CachedSurface::new(bw, bh));
@@ -344,7 +351,13 @@ pub(crate) fn render_foreground_overlays(
             key = hash_i32(key, bw_p);
             key = hash_i32(key, bh_p);
             key = hash_u32(key, state.bt_popup.powered as u32);
+            key = hash_u32(key, state.bt_popup.refreshing as u32);
             key = hash_u32(key, state.bt_popup.devices.len() as u32);
+            for d in state.bt_popup.devices.iter().take(7) {
+                key = hash_bytes(key, d.mac.as_bytes());
+                key = hash_bytes(key, d.name.as_bytes());
+                key = hash_u32(key, d.connected as u32);
+            }
             let surface = caches
                 .bt_popup
                 .get_or_insert_with(|| CachedSurface::new(bw, bh));

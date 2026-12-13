@@ -712,8 +712,11 @@ pub(super) fn rasterize_file_picker(
     stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
     draw_top_specular(buf, size, panel, 10.0, 24);
 
-    draw_text(buf, size, &fp.title, pad + 16, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
-    let dir_clipped: String = fp.current_dir.chars().rev().take(48).collect::<Vec<_>>().into_iter().rev().collect();
+    let mode_badge = if fp.directory_mode { " [DIR MODE]" } else { "" };
+    let hidden_badge = if fp.show_hidden { " [H:ON]" } else { " [H:OFF]" };
+    let hdr = format!("{}{}{}", fp.title, mode_badge, hidden_badge);
+    draw_text(buf, size, &hdr, pad + 16, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
+    let dir_clipped: String = fp.current_dir.chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
     draw_text(buf, size, &dir_clipped, pad + 16, pad + 28, 1, [0x90, 0x8e, 0x7a, 0xff]);
 
     fill_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 24], 6.0, [0x1c, 0x1d, 0x18, 0xff]);
@@ -721,14 +724,14 @@ pub(super) fn rasterize_file_picker(
     let box_text = if fp.save_mode {
         format!("Save as: {}_", fp.filename)
     } else if fp.query.is_empty() {
-        "Filter files (Backspace = up dir)...".to_string()
+        "Filter files (Backspace=up, /=root, ~=home)...".to_string()
     } else {
         format!("{}_", fp.query)
     };
     draw_text(buf, size, &box_text, pad + 22, pad + 52, 1, [0xf8, 0xf8, 0xf2, 0xff]);
 
     let filtered = fp.filtered_entries();
-    let list_y = pad + 76;
+    let list_y = pad + 80;
     let row_h = 30;
     let max_rows = 10usize;
     let start = if fp.selected_index >= max_rows {
@@ -751,9 +754,18 @@ pub(super) fn rasterize_file_picker(
         } else {
             [0xcf, 0xcf, 0xc2, 0xff]
         };
-        let line: String = format!("{prefix}{}", entry.name).chars().take(72).collect();
+        let line: String = format!("{prefix}{}", entry.name).chars().take(74).collect();
         draw_text(buf, size, &line, pad + 20, ry + 11, 1, fg);
     }
+    draw_text(
+        buf,
+        size,
+        "Enter: open/pick   Ctrl+Enter: pick dir   Ctrl+H: hidden",
+        pad + 16,
+        pad + h - 18,
+        1,
+        [0x75, 0x71, 0x5e, 0xff],
+    );
 }
 
 pub(super) fn rasterize_share_picker(
@@ -811,7 +823,8 @@ pub(super) fn rasterize_network_popup(
         return;
     }
     if net.networks.is_empty() {
-        draw_text(buf, size, "No networks found", pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
+        let msg = if net.refreshing { "Scanning..." } else { "No networks found" };
+        draw_text(buf, size, msg, pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
         return;
     }
     for (idx, item) in net.networks.iter().take(7).enumerate() {
@@ -848,7 +861,8 @@ pub(super) fn rasterize_bt_popup(
     fill_rect(buf, size, [pad + 12, pad + 34, w - 24, 1], [0x38, 0x37, 0x2e, 0xd0]);
 
     if bt.devices.is_empty() {
-        draw_text(buf, size, "No paired devices", pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
+        let msg = if bt.refreshing { "Scanning..." } else { "No paired devices" };
+        draw_text(buf, size, msg, pad + 14, pad + 48, 1, [0x75, 0x71, 0x5e, 0xff]);
         return;
     }
     for (idx, dev) in bt.devices.iter().take(7).enumerate() {

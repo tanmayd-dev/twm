@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const PANEL_WIDTH: i32 = 580;
-const HEADER_HEIGHT: i32 = 76;
+const PANEL_WIDTH: i32 = 620;
+const HEADER_HEIGHT: i32 = 82;
 const ROW_HEIGHT: i32 = 30;
 const MAX_VISIBLE_ROWS: usize = 10;
 
@@ -19,6 +19,8 @@ pub struct FileEntry {
 pub struct FilePickerState {
     pub visible: bool,
     pub save_mode: bool,
+    pub directory_mode: bool,
+    pub show_hidden: bool,
     pub title: String,
     pub current_dir: String,
     pub filename: String,
@@ -42,6 +44,8 @@ impl FilePickerState {
         let mut s = Self {
             visible: false,
             save_mode: false,
+            directory_mode: false,
+            show_hidden: true,
             title: "Select File".to_string(),
             current_dir: home,
             filename: String::new(),
@@ -55,11 +59,27 @@ impl FilePickerState {
         s
     }
 
-    pub fn open(&mut self, title: &str, save_mode: bool, initial_dir: Option<&str>, initial_name: Option<&str>, output_w: i32, output_h: i32) {
+    pub fn open(
+        &mut self,
+        title: &str,
+        save_mode: bool,
+        directory_mode: bool,
+        initial_dir: Option<&str>,
+        initial_name: Option<&str>,
+        output_w: i32,
+        output_h: i32,
+    ) {
         self.visible = true;
         self.save_mode = save_mode;
+        self.directory_mode = directory_mode;
         self.title = if title.is_empty() {
-            if save_mode { "Save File".into() } else { "Open File".into() }
+            if save_mode {
+                "Save File".into()
+            } else if directory_mode {
+                "Select Directory".into()
+            } else {
+                "Open File".into()
+            }
         } else {
             title.to_string()
         };
@@ -81,13 +101,30 @@ impl FilePickerState {
         self.pending_result = Some(Err(()));
     }
 
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.reload_dir();
+    }
+
+    pub fn jump_root(&mut self) {
+        self.current_dir = "/".to_string();
+        self.query.clear();
+        self.reload_dir();
+    }
+
+    pub fn jump_home(&mut self) {
+        self.current_dir = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
+        self.query.clear();
+        self.reload_dir();
+    }
+
     pub fn reload_dir(&mut self) {
         let mut dirs = Vec::new();
         let mut files = Vec::new();
         if let Ok(read) = std::fs::read_dir(&self.current_dir) {
             for entry in read.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
+                if !self.show_hidden && name.starts_with('.') {
                     continue;
                 }
                 let path = entry.path();
@@ -99,7 +136,7 @@ impl FilePickerState {
                 };
                 if is_dir {
                     dirs.push(item);
-                } else {
+                } else if !self.directory_mode {
                     files.push(item);
                 }
             }
@@ -152,6 +189,10 @@ impl FilePickerState {
     pub fn input_char(&mut self, c: char) {
         if self.save_mode && c != '/' {
             self.filename.push(c);
+        } else if !self.save_mode && self.query.is_empty() && c == '/' {
+            self.jump_root();
+        } else if !self.save_mode && self.query.is_empty() && c == '~' {
+            self.jump_home();
         } else {
             self.query.push(c);
             self.selected_index = 0;
@@ -168,6 +209,19 @@ impl FilePickerState {
         } else {
             self.selected_index = 0;
         }
+    }
+
+    /// Explicitly select the highlighted directory (or `current_dir` if a file/nothing is selected).
+    pub fn select_directory(&mut self) {
+        let chosen = self
+            .filtered_entries()
+            .get(self.selected_index)
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.clone())
+            .unwrap_or_else(|| self.current_dir.clone());
+        let uri = format!("file://{chosen}");
+        self.visible = false;
+        self.pending_result = Some(Ok(vec![uri]));
     }
 
     pub fn confirm(&mut self) {
@@ -189,6 +243,8 @@ impl FilePickerState {
                 self.visible = false;
                 self.pending_result = Some(Ok(vec![uri]));
             }
+        } else if self.directory_mode {
+            self.select_directory();
         }
     }
 }
@@ -198,12 +254,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_picker_save_mode_builds_file_uri() {
+    fn file_picker_save_mode_and_directory_selection() {
         let mut fp = FilePickerState::new(1920, 1080);
-        fp.open("Save As", true, Some("/tmp"), Some("out.txt"), 1920, 1080);
+        fp.open("Save As", true, false, Some("/tmp"), Some("out.txt"), 1920, 1080);
         assert!(fp.visible);
         fp.confirm();
         assert!(!fp.visible);
         assert_eq!(fp.pending_result, Some(Ok(vec!["file:///tmp/out.txt".to_string()])));
+
+        fp.open("Pick Dir", false, true, Some("/tmp"), None, 1920, 1080);
+        fp.jump_root();
+        assert_eq!(fp.current_dir, "/");
+        fp.select_directory();
+        assert!(!fp.visible);
+        assert!(fp.pending_result.as_ref().unwrap().as_ref().unwrap()[0].starts_with("file:///"));
     }
 }

@@ -79,10 +79,15 @@ fn handle_portal_call(
             let _app_id = cur.read_string();
             let _parent_window = cur.read_string();
             let title = cur.read_string().unwrap_or_default();
+            let directory_mode = msg
+                .body
+                .windows(10)
+                .any(|w| w == b"directory\0");
 
             if let Ok(mut s) = shell_state.lock() {
                 let [ow, oh] = s.output_size;
-                s.file_picker.open(&title, save_mode, None, None, ow, oh);
+                s.file_picker
+                    .open(&title, save_mode, directory_mode, None, None, ow, oh);
                 s.wake_compositor();
             }
 

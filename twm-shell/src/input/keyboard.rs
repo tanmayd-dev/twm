@@ -200,6 +200,12 @@ pub fn process_key_event(
         match key.as_str() {
             "escape" if modifiers == KeyModifiers::NONE => state.file_picker.cancel(),
             "backspace" if modifiers == KeyModifiers::NONE => state.file_picker.backspace(),
+            "h" if modifiers == KeyModifiers::CTRL => state.file_picker.toggle_hidden(),
+            "return" | "enter"
+                if modifiers == KeyModifiers::CTRL || modifiers == KeyModifiers::SHIFT =>
+            {
+                state.file_picker.select_directory();
+            }
             "return" | "enter" if modifiers == KeyModifiers::NONE => state.file_picker.confirm(),
             _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
                 if let Some(ch) = spotlight_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
@@ -481,6 +487,15 @@ pub fn process_key_event(
         "period" if exact(KeyModifiers::LOGO) => {
             let [ow, oh] = state.output_size;
             state.emoji.toggle(ow, oh);
+            needs_relayout = false;
+        }
+        "r" if exact(KeyModifiers::LOGO) => {
+            let [ow, oh] = state.output_size;
+            if state.radial_menu.visible {
+                state.radial_menu.hide();
+            } else {
+                state.radial_menu.show([ow / 2, oh / 2]);
+            }
             needs_relayout = false;
         }
         "m" if exact(KeyModifiers::LOGO_SHIFT) => {
@@ -1001,6 +1016,11 @@ pub fn execute_sysmenu_action(
             state.spotlight.show();
             let _ = state.spotlight.query("", &state.windows);
             crate::telemetry::inc("feature.overlay.spotlight.open");
+            false
+        }
+        "radial" => {
+            let [ow, oh] = state.output_size;
+            state.radial_menu.show([ow / 2, oh / 2]);
             false
         }
         "screenshot-region" => {

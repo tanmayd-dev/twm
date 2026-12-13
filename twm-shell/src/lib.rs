@@ -353,6 +353,17 @@ impl ShellState {
         }
     }
 
+    /// Hide all bar-triggered status popups.
+    pub fn hide_bar_popups(&mut self) {
+        self.volume_popup.hide();
+        self.brightness_popup.hide();
+        self.battery_popup.hide();
+        self.clock_popup.hide();
+        self.night_light.hide_popup();
+        self.network_popup.hide();
+        self.bt_popup.hide();
+    }
+
     pub fn output_geometry(&self) -> [i32; 4] {
         if let Some(out) = self.outputs.iter().find(|o| o.name == self.output) {
             return out.rect;
