@@ -123,6 +123,15 @@ pub struct ShellState {
     /// Built-in volume control popup
     #[serde(default)]
     pub volume_popup: crate::ui::volume::VolumePopupState,
+    /// Built-in brightness control popup
+    #[serde(default)]
+    pub brightness_popup: crate::ui::bar_popups::BrightnessPopupState,
+    /// Built-in battery & power-profile popup
+    #[serde(default)]
+    pub battery_popup: crate::ui::bar_popups::BatteryPopupState,
+    /// Built-in clock & calendar popup
+    #[serde(default)]
+    pub clock_popup: crate::ui::bar_popups::ClockPopupState,
     /// Gamepad state
     #[serde(default)]
     pub gamepad: crate::input::gamepad::GamepadState,
@@ -259,6 +268,9 @@ impl ShellState {
             spotlight: crate::ui::spotlight::SpotlightState::new(1920, 1080),
             notifications: Default::default(),
             volume_popup: Default::default(),
+            brightness_popup: Default::default(),
+            battery_popup: Default::default(),
+            clock_popup: Default::default(),
             battery: crate::ui::battery::BatteryState::new(),
             gamepad_mode: default_gamepad_mode(),
             tablet_confined: false,

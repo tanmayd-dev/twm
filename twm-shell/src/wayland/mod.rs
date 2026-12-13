@@ -875,8 +875,13 @@ impl WaylandState {
             }
         } else if button_state == ButtonState::Released {
             if let Ok(mut shell) = self.shell_state.lock() {
-                if shell.volume_popup.dragging_slider {
+                if shell.volume_popup.dragging_slider || shell.volume_popup.dragging_app_id.is_some() {
                     shell.volume_popup.dragging_slider = false;
+                    shell.volume_popup.dragging_app_id = None;
+                    crate::signal_status_refresh(&shell.status_refresh);
+                }
+                if shell.brightness_popup.dragging_slider {
+                    shell.brightness_popup.dragging_slider = false;
                     crate::signal_status_refresh(&shell.status_refresh);
                 }
             }
@@ -1099,6 +1104,22 @@ impl WaylandState {
                     self.needs_render = true;
                 }
             }
+            if shell.volume_popup.visible {
+                if let Some(app_id) = shell.volume_popup.dragging_app_id {
+                    if let Some(pct) = shell.volume_popup.app_slider_pct_at_x(app_id, x) {
+                        shell.volume_popup.set_app_volume(app_id, pct);
+                        self.needs_render = true;
+                    }
+                }
+            }
+            if shell.brightness_popup.visible && shell.brightness_popup.dragging_slider {
+                let pct = shell.brightness_popup.slider_pct_at_x(x);
+                if pct != shell.brightness_popup.brightness_pct {
+                    shell.brightness_popup.set_brightness(pct);
+                    crate::signal_status_refresh(&shell.status_refresh);
+                    self.needs_render = true;
+                }
+            }
             let now = Instant::now();
             let scale = shell.anim_scale();
             let next = if shell.sysmenu.visible {
@@ -1289,12 +1310,89 @@ impl WaylandState {
                         VolumeHit::MicMuteToggle => {
                             shell.volume_popup.toggle_mic_mute();
                         }
+                        VolumeHit::SelectSink(idx) => {
+                            shell.volume_popup.select_sink(idx);
+                            let ow = shell.output_size[0];
+                            shell.volume_popup.reposition(ow, crate::config::BAR_HEIGHT as i32);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        VolumeHit::AppSlider(id, pct) => {
+                            shell.volume_popup.dragging_app_id = Some(id);
+                            shell.volume_popup.set_app_volume(id, pct);
+                        }
+                        VolumeHit::AppMute(id) => {
+                            shell.volume_popup.toggle_app_mute(id);
+                        }
                         VolumeHit::Panel => {}
                     }
                     self.needs_render = true;
                     return true;
                 } else {
                     shell.volume_popup.hide();
+                    self.needs_render = true;
+                }
+            }
+            if shell.brightness_popup.visible {
+                if let Some(hit) = shell.brightness_popup.hit_test(x, y) {
+                    use crate::ui::bar_popups::BrightnessHit;
+                    match hit {
+                        BrightnessHit::Slider(pct) => {
+                            shell.brightness_popup.dragging_slider = true;
+                            shell.brightness_popup.set_brightness(pct);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        BrightnessHit::Preset(pct) => {
+                            shell.brightness_popup.set_brightness(pct);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        BrightnessHit::StepDown => {
+                            shell.brightness_popup.step_brightness(-5);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        BrightnessHit::StepUp => {
+                            shell.brightness_popup.step_brightness(5);
+                            crate::signal_status_refresh(&shell.status_refresh);
+                        }
+                        BrightnessHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.brightness_popup.hide();
+                    self.needs_render = true;
+                }
+            }
+            if shell.battery_popup.visible {
+                if let Some(hit) = shell.battery_popup.hit_test(x, y) {
+                    use crate::ui::bar_popups::BatteryHit;
+                    match hit {
+                        BatteryHit::Profile(idx) => {
+                            if let Some(mode) = shell.battery_popup.select_profile(idx) {
+                                shell.power_mode = mode;
+                            }
+                        }
+                        BatteryHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.battery_popup.hide();
+                    self.needs_render = true;
+                }
+            }
+            if shell.clock_popup.visible {
+                if let Some(hit) = shell.clock_popup.hit_test(x, y) {
+                    use crate::ui::bar_popups::ClockHit;
+                    match hit {
+                        ClockHit::PrevMonth => shell.clock_popup.step_month(-1),
+                        ClockHit::NextMonth => shell.clock_popup.step_month(1),
+                        ClockHit::Today => shell.clock_popup.reset_today(),
+                        ClockHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.clock_popup.hide();
                     self.needs_render = true;
                 }
             }
@@ -1399,9 +1497,38 @@ impl WaylandState {
                                 .ui_anim
                                 .trigger_press(crate::ui::HoverTarget::BarWidget(idx), now, scale);
                             launch = shell.bar.widgets[idx].click.clone();
-                            if launch.as_deref() == Some("twm:volume") {
-                                launch = None;
-                                shell.volume_popup.toggle(output_width, bh);
+                            match launch.as_deref() {
+                                Some("twm:volume") => {
+                                    launch = None;
+                                    shell.brightness_popup.hide();
+                                    shell.battery_popup.hide();
+                                    shell.clock_popup.hide();
+                                    shell.volume_popup.toggle(output_width, bh);
+                                }
+                                Some("twm:brightness") => {
+                                    launch = None;
+                                    shell.volume_popup.hide();
+                                    shell.battery_popup.hide();
+                                    shell.clock_popup.hide();
+                                    shell.brightness_popup.toggle(output_width, bh);
+                                }
+                                Some("twm:battery") => {
+                                    launch = None;
+                                    shell.volume_popup.hide();
+                                    shell.brightness_popup.hide();
+                                    shell.clock_popup.hide();
+                                    let pct = shell.battery.percent;
+                                    let chg = shell.battery.state == crate::ui::battery::BatteryChargeState::Charging;
+                                    shell.battery_popup.toggle(output_width, bh, pct, chg);
+                                }
+                                Some("twm:clock") => {
+                                    launch = None;
+                                    shell.volume_popup.hide();
+                                    shell.brightness_popup.hide();
+                                    shell.battery_popup.hide();
+                                    shell.clock_popup.toggle(output_width, bh);
+                                }
+                                _ => {}
                             }
                             handled = true;
                             break;

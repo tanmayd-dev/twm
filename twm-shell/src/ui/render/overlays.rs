@@ -1028,6 +1028,334 @@ pub(super) fn rasterize_volume_popup(
         },
         [0xf8, 0xf8, 0xf2, 0xff],
     );
+
+    // Output devices (sinks)
+    if !vol.sinks.is_empty() {
+        let sec_y = vol.sinks_section_y() - gy + pad;
+        fill_rect(buf, size, [pad + 14, sec_y + 2, gw - 28, 1], [0x49, 0x48, 0x3e, 0xc0]);
+        draw_text(buf, size, "OUTPUT DEVICE", pad + 14, sec_y + 8, 1, [0xa6, 0xa6, 0x9a, 0xff]);
+        for (idx, sink) in vol
+            .sinks
+            .iter()
+            .take(crate::ui::volume::MAX_VISIBLE_SINKS)
+            .enumerate()
+        {
+            let r = vol.sink_rect(idx);
+            let rx = r[0] - gx + pad;
+            let ry = r[1] - gy + pad;
+            let rw = r[2];
+            let rh = r[3];
+            let (bg, border, fg) = if sink.is_default {
+                ([0x24, 0x36, 0x3b, 0xff], [0x66, 0xd9, 0xef, 0xe0], [0x66, 0xd9, 0xef, 0xff])
+            } else {
+                ([0x2e, 0x2f, 0x28, 0xff], [0x49, 0x48, 0x3e, 0xc0], [0xc8, 0xc8, 0xbe, 0xff])
+            };
+            fill_rounded_rect(buf, size, [rx, ry, rw, rh], 5.0, bg);
+            stroke_rounded_rect(buf, size, [rx, ry, rw, rh], 5.0, 1.0, border);
+            let prefix = if sink.is_default { "> " } else { "  " };
+            let max_chars = ((rw - 16) / 6).max(6) as usize;
+            let full = format!("{prefix}{}", sink.description);
+            let label: String = if full.chars().count() > max_chars {
+                let mut s: String = full.chars().take(max_chars.saturating_sub(1)).collect();
+                s.push('~');
+                s
+            } else {
+                full
+            };
+            draw_text(buf, size, &label, rx + 8, ry + 6, 1, fg);
+        }
+    }
+
+    // App audio streams
+    if !vol.apps.is_empty() {
+        let sec_y = vol.apps_section_y() - gy + pad;
+        fill_rect(buf, size, [pad + 14, sec_y + 2, gw - 28, 1], [0x49, 0x48, 0x3e, 0xc0]);
+        draw_text(buf, size, "APPS", pad + 14, sec_y + 8, 1, [0xa6, 0xa6, 0x9a, 0xff]);
+        for (idx, app) in vol
+            .apps
+            .iter()
+            .take(crate::ui::volume::MAX_VISIBLE_APPS)
+            .enumerate()
+        {
+            let row_y = vol.app_row_y(idx) - gy + pad;
+            let max_chars = ((gw - 74) / 6).max(8) as usize;
+            let name: String = if app.name.chars().count() > max_chars {
+                let mut s: String = app.name.chars().take(max_chars.saturating_sub(1)).collect();
+                s.push('~');
+                s
+            } else {
+                app.name.clone()
+            };
+            draw_text(buf, size, &name, pad + 14, row_y + 3, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+            let pct_lbl = if app.muted {
+                "MUTE".to_string()
+            } else {
+                format!("{:>3}%", app.volume_pct)
+            };
+            draw_text(
+                buf,
+                size,
+                &pct_lbl,
+                pad + gw - 52,
+                row_y + 3,
+                1,
+                if app.muted {
+                    [0xf9, 0x26, 0x72, 0xff]
+                } else {
+                    [0xa6, 0xe2, 0x2e, 0xff]
+                },
+            );
+
+            let asr = vol.app_slider_rect(idx);
+            let ax = asr[0] - gx + pad;
+            let ay = asr[1] - gy + pad;
+            let aw = asr[2];
+            let ah = asr[3];
+            let track_y = ay + (ah - 4) / 2;
+            fill_rounded_rect(buf, size, [ax, track_y, aw, 4], 2.0, [0x3b, 0x3a, 0x32, 0xff]);
+            let ratio = (app.volume_pct.min(100) as f32) / 100.0;
+            let fw = ((aw as f32) * ratio).round() as i32;
+            let col = if app.muted {
+                [0xf9, 0x26, 0x72, 0xd0]
+            } else {
+                [0xa6, 0xe2, 0x2e, 0xff]
+            };
+            if fw > 0 {
+                fill_rounded_rect(buf, size, [ax, track_y, fw.max(4), 4], 2.0, col);
+            }
+            let kcx = (ax + fw).clamp(ax + 4, ax + aw - 4) as f32;
+            let kcy = (ay + ah / 2) as f32;
+            fill_circle_aa(buf, size, kcx, kcy, 4.5, [0xf8, 0xf8, 0xf2, 0xff]);
+
+            let mr = vol.app_mute_rect(idx);
+            draw_btn(
+                buf,
+                mr,
+                if app.muted { "UNM" } else { "MUTE" },
+                if app.muted {
+                    [0x46, 0x22, 0x2f, 0xff]
+                } else {
+                    [0x34, 0x35, 0x2d, 0xff]
+                },
+                if app.muted {
+                    [0xf9, 0x26, 0x72, 0xe0]
+                } else {
+                    [0x50, 0x4f, 0x45, 0xff]
+                },
+                [0xf8, 0xf8, 0xf2, 0xff],
+            );
+        }
+    }
+}
+
+pub(super) fn rasterize_brightness_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    brt: &crate::ui::bar_popups::BrightnessPopupState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, gw, gh] = brt.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
+    draw_top_specular(buf, size, panel, 10.0, 26);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, [0xe6, 0xdb, 0x74, 0xe8]);
+
+    draw_text(buf, size, "\u{2600} BRIGHTNESS", pad + 14, pad + 13, 1, [0xe6, 0xdb, 0x74, 0xff]);
+    let pct_str = format!("{:>3}%", brt.brightness_pct);
+    let pct_x = pad + gw - 14 - (pct_str.chars().count() as i32 * 6);
+    draw_text(buf, size, &pct_str, pct_x, pad + 13, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+    draw_text(buf, size, &brt.device_name, pad + 14, pad + 30, 1, [0xa6, 0xa6, 0x9a, 0xff]);
+
+    // Slider
+    let sr = brt.slider_rect();
+    let sx = sr[0] - gx + pad;
+    let sy = sr[1] - gy + pad;
+    let sw = sr[2];
+    let sh = sr[3];
+    let track_y = sy + (sh - 6) / 2;
+    fill_rounded_rect(buf, size, [sx, track_y, sw, 6], 3.0, [0x3b, 0x3a, 0x32, 0xff]);
+    let fill_ratio = (brt.brightness_pct.min(100) as f32) / 100.0;
+    let fill_w = ((sw as f32) * fill_ratio).round() as i32;
+    if fill_w > 0 {
+        fill_rounded_rect(buf, size, [sx, track_y, fill_w.max(6), 6], 3.0, [0xe6, 0xdb, 0x74, 0xff]);
+    }
+    let knob_cx = (sx + fill_w).clamp(sx + 5, sx + sw - 5) as f32;
+    let knob_cy = (sy + sh / 2) as f32;
+    fill_circle_aa(buf, size, knob_cx, knob_cy, 6.5, [0xf8, 0xf8, 0xf2, 0xff]);
+    stroke_circle_aa(buf, size, knob_cx, knob_cy, 6.5, 1.2, [0xe6, 0xdb, 0x74, 0xff]);
+
+    let draw_btn = |buf: &mut [u8], r: [i32; 4], label: &str, active: bool| {
+        let bx = r[0] - gx + pad;
+        let by = r[1] - gy + pad;
+        let bw_r = r[2];
+        let bh_r = r[3];
+        let (bg, border, fg) = if active {
+            ([0x3b, 0x38, 0x22, 0xff], [0xe6, 0xdb, 0x74, 0xe0], [0xe6, 0xdb, 0x74, 0xff])
+        } else {
+            ([0x34, 0x35, 0x2d, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xf8, 0xf8, 0xf2, 0xff])
+        };
+        fill_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, bg);
+        stroke_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, 1.0, border);
+        let tw = label.chars().count() as i32 * 6;
+        draw_text(buf, size, label, bx + (bw_r - tw) / 2, by + (bh_r - 7) / 2, 1, fg);
+    };
+
+    draw_btn(buf, brt.step_down_rect(), "-5", false);
+    draw_btn(buf, brt.step_up_rect(), "+5", false);
+    for (pct, r) in brt.preset_rects() {
+        let lbl = format!("{pct}%");
+        let active = (brt.brightness_pct as i32 - pct as i32).abs() <= 2;
+        draw_btn(buf, r, &lbl, active);
+    }
+}
+
+pub(super) fn rasterize_battery_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    bat: &crate::ui::bar_popups::BatteryPopupState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, gw, gh] = bat.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
+    draw_top_specular(buf, size, panel, 10.0, 26);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, [0xa6, 0xe2, 0x2e, 0xe8]);
+
+    let title = if bat.charging { "\u{26a1} POWER" } else { "\u{25ae} POWER" };
+    draw_text(buf, size, title, pad + 14, pad + 13, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+    let pct_str = format!("{}%", bat.percent);
+    let pct_x = pad + gw - 14 - (pct_str.chars().count() as i32 * 6);
+    draw_text(buf, size, &pct_str, pct_x, pad + 13, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    draw_text(
+        buf,
+        size,
+        if bat.charging { "Charging - Select profile" } else { "Discharging - Select profile" },
+        pad + 14,
+        pad + 30,
+        1,
+        [0xa6, 0xa6, 0x9a, 0xff],
+    );
+
+    for (idx, (id, label, desc)) in crate::ui::bar_popups::POWER_PROFILES.iter().enumerate() {
+        let r = bat.profile_rect(idx);
+        let rx = r[0] - gx + pad;
+        let ry = r[1] - gy + pad;
+        let rw = r[2];
+        let rh = r[3];
+        let active = bat.active_profile == *id;
+        let accent = match *id {
+            "power-saver" => [0xa6, 0xe2, 0x2e, 0xff],
+            "balanced" => [0x66, 0xd9, 0xef, 0xff],
+            _ => [0xf9, 0x26, 0x72, 0xff],
+        };
+        let bg = if active { [0x32, 0x33, 0x2c, 0xff] } else { [0x2c, 0x2d, 0x26, 0xff] };
+        let border = if active { accent } else { [0x49, 0x48, 0x3e, 0xd0] };
+        fill_rounded_rect(buf, size, [rx, ry, rw, rh], 6.0, bg);
+        stroke_rounded_rect(buf, size, [rx, ry, rw, rh], 6.0, if active { 1.5 } else { 1.0 }, border);
+        if active {
+            fill_rounded_rect(buf, size, [rx + 4, ry + 6, 3, rh - 12], 1.5, accent);
+        }
+        draw_text(buf, size, label, rx + 14, ry + 6, 1, if active { accent } else { [0xf8, 0xf8, 0xf2, 0xff] });
+        draw_text(buf, size, desc, rx + 14, ry + 18, 1, [0xa6, 0xa6, 0x9a, 0xff]);
+    }
+}
+
+pub(super) fn rasterize_clock_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    clk: &crate::ui::bar_popups::ClockPopupState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, gw, gh] = clk.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
+    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
+    draw_top_specular(buf, size, panel, 10.0, 26);
+    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, [0x66, 0xd9, 0xef, 0xe8]);
+
+    // Big time display (scale 2)
+    let time_str = format!("{:02}:{:02}:{:02}", clk.hour, clk.min, clk.sec);
+    let tw = time_str.chars().count() as i32 * 12;
+    draw_text(buf, size, &time_str, pad + (gw - tw) / 2, pad + 14, 2, [0x66, 0xd9, 0xef, 0xff]);
+
+    const WDAYS: [&str; 7] = ["SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"];
+    const MONTHS: [&str; 12] = [
+        "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+        "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
+    ];
+    let wday_s = WDAYS.get(clk.wday as usize).copied().unwrap_or("");
+    let mon_s = MONTHS.get((clk.month.saturating_sub(1)) as usize).copied().unwrap_or("");
+    let date_str = format!("{wday_s}, {:02} {mon_s} {}", clk.day, clk.year);
+    let dw = date_str.chars().count() as i32 * 6;
+    draw_text(buf, size, &date_str, pad + (gw - dw) / 2, pad + 42, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+    fill_rect(buf, size, [pad + 14, pad + 62, gw - 28, 1], [0x49, 0x48, 0x3e, 0xd0]);
+
+    // Month header with < and >
+    let draw_small_btn = |buf: &mut [u8], r: [i32; 4], lbl: &str| {
+        let bx = r[0] - gx + pad;
+        let by = r[1] - gy + pad;
+        fill_rounded_rect(buf, size, [bx, by, r[2], r[3]], 4.0, [0x34, 0x35, 0x2d, 0xff]);
+        stroke_rounded_rect(buf, size, [bx, by, r[2], r[3]], 4.0, 1.0, [0x50, 0x4f, 0x45, 0xff]);
+        let lw = lbl.chars().count() as i32 * 6;
+        draw_text(buf, size, lbl, bx + (r[2] - lw) / 2, by + (r[3] - 7) / 2, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    };
+    draw_small_btn(buf, clk.prev_month_rect(), "<");
+    draw_small_btn(buf, clk.next_month_rect(), ">");
+
+    let view_mon = MONTHS.get((clk.view_month.saturating_sub(1)) as usize).copied().unwrap_or("");
+    let hdr = format!("{view_mon} {}", clk.view_year);
+    let hw = hdr.chars().count() as i32 * 6;
+    draw_text(buf, size, &hdr, pad + (gw - hw) / 2, pad + 78, 1, [0xe6, 0xdb, 0x74, 0xff]);
+
+    // Weekday headers
+    const HDR_DAYS: [&str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"];
+    let cell_w = (gw - 28) / 7;
+    let start_x = pad + 14;
+    let hdr_y = pad + 100;
+    for (i, d) in HDR_DAYS.iter().enumerate() {
+        let cx = start_x + i as i32 * cell_w + (cell_w - 12) / 2;
+        draw_text(buf, size, d, cx, hdr_y, 1, [0x75, 0x71, 0x5e, 0xff]);
+    }
+
+    // Calendar days
+    let first_col = crate::ui::bar_popups::first_weekday_monday(clk.view_year, clk.view_month) as i32;
+    let total_days = crate::ui::bar_popups::days_in_month(clk.view_year, clk.view_month);
+    let is_current_month = clk.view_year == clk.year && clk.view_month == clk.month;
+    for d in 1..=total_days {
+        let slot = first_col + (d as i32 - 1);
+        let col = slot % 7;
+        let row = slot / 7;
+        let cx = start_x + col * cell_w;
+        let cy = pad + 116 + row * 19;
+        let is_today = is_current_month && d == clk.day;
+        if is_today {
+            fill_rounded_rect(buf, size, [cx + 3, cy - 2, cell_w - 6, 15], 4.0, [0x66, 0xd9, 0xef, 0xff]);
+        }
+        let lbl = format!("{:>2}", d);
+        let fg = if is_today {
+            [0x22, 0x23, 0x1e, 0xff]
+        } else if col >= 5 {
+            [0xa6, 0xa6, 0x9a, 0xff]
+        } else {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        };
+        draw_text(buf, size, &lbl, cx + (cell_w - 12) / 2, cy + 2, 1, fg);
+    }
+
+    draw_small_btn(buf, clk.today_rect(), "TODAY");
 }
 
 pub(super) fn rasterize_notifications(

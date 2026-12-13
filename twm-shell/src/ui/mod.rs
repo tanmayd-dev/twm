@@ -11,6 +11,7 @@
 
 pub mod anim;
 pub mod bar;
+pub mod bar_popups;
 pub mod battery;
 pub mod dock;
 pub mod notifications;
@@ -23,6 +24,7 @@ pub mod volume;
 
 pub use anim::{HoverTarget, UiAnimations};
 pub use bar::BarState;
+pub use bar_popups::{BatteryPopupState, BrightnessPopupState, ClockPopupState};
 pub use battery::BatteryState;
 pub use dock::DockState;
 pub use notifications::NotificationState;

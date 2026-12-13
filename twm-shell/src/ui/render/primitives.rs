@@ -89,6 +89,7 @@ impl CachedSurface {
 }
 
 pub(super) struct UiCaches {
+    pub(super) wallpaper: Option<CachedSurface>,
     pub(super) bar: Option<CachedSurface>,
     pub(super) dock: Option<CachedSurface>,
     pub(super) spotlight: Option<CachedSurface>,
@@ -96,6 +97,9 @@ pub(super) struct UiCaches {
     pub(super) osk: Option<CachedSurface>,
     pub(super) sysmenu: Option<CachedSurface>,
     pub(super) volume_popup: Option<CachedSurface>,
+    pub(super) brightness_popup: Option<CachedSurface>,
+    pub(super) battery_popup: Option<CachedSurface>,
+    pub(super) clock_popup: Option<CachedSurface>,
     pub(super) notifications: Option<CachedSurface>,
     pub(super) battery_edges: [SolidColorBuffer; 4],
     pub(super) window_borders: HashMap<u32, [SolidColorBuffer; 4]>,
@@ -104,6 +108,7 @@ pub(super) struct UiCaches {
 impl Default for UiCaches {
     fn default() -> Self {
         Self {
+            wallpaper: None,
             bar: None,
             dock: None,
             spotlight: None,
@@ -111,6 +116,9 @@ impl Default for UiCaches {
             osk: None,
             sysmenu: None,
             volume_popup: None,
+            brightness_popup: None,
+            battery_popup: None,
+            clock_popup: None,
             notifications: None,
             battery_edges: std::array::from_fn(|_| SolidColorBuffer::default()),
             window_borders: HashMap::new(),

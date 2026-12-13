@@ -185,9 +185,9 @@ pub(super) fn refresh_status_widgets(
             } else {
                 None
             },
-            brt_changed.then_some(("twm-backlight", brightness, None)),
-            bat_changed.then_some(("twm-battery", battery, None)),
-            clk_changed.then_some(("twm-clock", clock, None)),
+            brt_changed.then_some(("twm-backlight", brightness, Some("twm:brightness"))),
+            bat_changed.then_some(("twm-battery", battery, Some("twm:battery"))),
+            clk_changed.then_some(("twm-clock", clock, Some("twm:clock"))),
         ];
         for (id, text, click) in items.into_iter().flatten() {
             let changed = shell

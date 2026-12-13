@@ -201,7 +201,12 @@ pub(super) fn build_scene_elements_for_output(
                 }
                 shell.sync_ui_animations(frame_now);
                 let scale = shell.anim_scale();
-                let has_overlay = shell.ui_anim.has_any_visible_overlay(frame_now, scale);
+                let has_overlay = shell.ui_anim.has_any_visible_overlay(frame_now, scale)
+                    || shell.volume_popup.visible
+                    || shell.brightness_popup.visible
+                    || shell.battery_popup.visible
+                    || shell.clock_popup.visible
+                    || !shell.notifications.visible_items().is_empty();
                 let overlays = if is_primary && has_overlay {
                     crate::ui::render::render_foreground_overlays(
                         renderer, &shell, width, height, frame_now,
@@ -348,6 +353,10 @@ pub(super) fn build_scene_elements_for_output(
         let bottom_layers =
             collect_layer_surfaces(target_output, &[WlrLayer::Bottom, WlrLayer::Background]);
         append_layer_elements(renderer, &mut elements, &bottom_layers);
+    }
+
+    if let Some(bg) = crate::ui::render::render_wallpaper(renderer, width, height) {
+        elements.push(bg);
     }
 
     windows_buf.clear();

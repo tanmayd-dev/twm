@@ -264,6 +264,15 @@ pub(crate) fn render_foreground_overlays(
             key = hash_u32(key, state.volume_popup.muted as u32);
             key = hash_u32(key, state.volume_popup.mic_muted as u32);
             key = hash_bytes(key, state.volume_popup.sink_name.as_bytes());
+            for s in &state.volume_popup.sinks {
+                key = hash_bytes(key, s.name.as_bytes());
+                key = hash_u32(key, s.is_default as u32);
+            }
+            for a in &state.volume_popup.apps {
+                key = hash_u32(key, a.id);
+                key = hash_u32(key, a.volume_pct);
+                key = hash_u32(key, a.muted as u32);
+            }
             let surface = caches
                 .volume_popup
                 .get_or_insert_with(|| CachedSurface::new(bw, bh));
@@ -271,6 +280,73 @@ pub(crate) fn render_foreground_overlays(
                 rasterize_volume_popup(buf, w, h, SHADOW_PAD, &state.volume_popup);
             });
             if let Some(el) = surface.element(renderer, vx - SHADOW_PAD, vy - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.brightness_popup.visible {
+            let [bx, by, bpw, bph] = state.brightness_popup.geometry;
+            let bw = bpw + SHADOW_PAD * 2;
+            let bh = bph + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, bpw);
+            key = hash_i32(key, bph);
+            key = hash_u32(key, state.brightness_popup.brightness_pct);
+            key = hash_bytes(key, state.brightness_popup.device_name.as_bytes());
+            let surface = caches
+                .brightness_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_brightness_popup(buf, w, h, SHADOW_PAD, &state.brightness_popup);
+            });
+            if let Some(el) = surface.element(renderer, bx - SHADOW_PAD, by - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.battery_popup.visible {
+            let [bx, by, bpw, bph] = state.battery_popup.geometry;
+            let bw = bpw + SHADOW_PAD * 2;
+            let bh = bph + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, bpw);
+            key = hash_i32(key, bph);
+            key = hash_u32(key, state.battery_popup.percent);
+            key = hash_u32(key, state.battery_popup.charging as u32);
+            key = hash_bytes(key, state.battery_popup.active_profile.as_bytes());
+            let surface = caches
+                .battery_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_battery_popup(buf, w, h, SHADOW_PAD, &state.battery_popup);
+            });
+            if let Some(el) = surface.element(renderer, bx - SHADOW_PAD, by - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
+        if state.clock_popup.visible {
+            let [cx, cy, cw, ch] = state.clock_popup.geometry;
+            let bw = cw + SHADOW_PAD * 2;
+            let bh = ch + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, cw);
+            key = hash_i32(key, ch);
+            key = hash_i32(key, state.clock_popup.year);
+            key = hash_u32(key, state.clock_popup.month);
+            key = hash_u32(key, state.clock_popup.day);
+            key = hash_u32(key, state.clock_popup.hour);
+            key = hash_u32(key, state.clock_popup.min);
+            key = hash_u32(key, state.clock_popup.sec);
+            key = hash_i32(key, state.clock_popup.view_year);
+            key = hash_u32(key, state.clock_popup.view_month);
+            let surface = caches
+                .clock_popup
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_clock_popup(buf, w, h, SHADOW_PAD, &state.clock_popup);
+            });
+            if let Some(el) = surface.element(renderer, cx - SHADOW_PAD, cy - SHADOW_PAD, 1.0) {
                 elements.push(el);
             }
         }
@@ -320,6 +396,107 @@ pub(crate) fn render_foreground_overlays(
         }
     });
     elements
+}
+
+static COMPILED_WALLPAPER_PPM: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/wallpaper.ppm"));
+
+/// Render the cached desktop wallpaper compiled directly into the `twm` binary.
+pub(crate) fn render_wallpaper(
+    renderer: &mut GlesRenderer,
+    width: i32,
+    height: i32,
+) -> Option<SurfaceElement> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    UI_CACHES.with(|caches| {
+        let mut caches = caches.borrow_mut();
+        let mut key = 0xcbf29ce484222325u64;
+        key = hash_i32(key, width);
+        key = hash_i32(key, height);
+        let surface = caches
+            .wallpaper
+            .get_or_insert_with(|| CachedSurface::new(width, height));
+        surface.update_if_dirty(key, width, height, |buf, w, h| {
+            draw_ppm_wallpaper(buf, w, h, COMPILED_WALLPAPER_PPM);
+        });
+        surface.element(renderer, 0, 0, 1.0)
+    })
+}
+
+fn draw_ppm_wallpaper(buf: &mut [u8], dst_w: i32, dst_h: i32, bytes: &[u8]) {
+    let Some((src_w, src_h, rgb)) = parse_p6_ppm(bytes) else {
+        return;
+    };
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if src_w == dw && src_h == dh {
+        for (i, chunk) in rgb.chunks_exact(3).enumerate() {
+            let off = i * 4;
+            if off + 3 < buf.len() {
+                buf[off] = chunk[0];
+                buf[off + 1] = chunk[1];
+                buf[off + 2] = chunk[2];
+                buf[off + 3] = 0xff;
+            }
+        }
+    } else {
+        for y in 0..dh {
+            let sy = (y * src_h) / dh.max(1);
+            for x in 0..dw {
+                let sx = (x * src_w) / dw.max(1);
+                let si = (sy * src_w + sx) * 3;
+                let di = (y * dw + x) * 4;
+                if si + 2 < rgb.len() && di + 3 < buf.len() {
+                    buf[di] = rgb[si];
+                    buf[di + 1] = rgb[si + 1];
+                    buf[di + 2] = rgb[si + 2];
+                    buf[di + 3] = 0xff;
+                }
+            }
+        }
+    }
+}
+
+fn parse_p6_ppm(data: &[u8]) -> Option<(usize, usize, &[u8])> {
+    let mut i = 0;
+    let mut tokens = [0usize; 4]; // magic("P6"), w, h, maxval
+    let mut t_idx = 0;
+    let mut dims = [0usize; 3];
+    while t_idx < 4 && i < data.len() {
+        while i < data.len() && data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < data.len() && data[i] == b'#' {
+            while i < data.len() && data[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < data.len() && !data[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = std::str::from_utf8(&data[start..i]).ok()?;
+        if t_idx == 0 {
+            if tok != "P6" {
+                return None;
+            }
+        } else {
+            dims[t_idx - 1] = tok.parse().ok()?;
+        }
+        tokens[t_idx] = i;
+        t_idx += 1;
+    }
+    if t_idx < 4 || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
+        return None;
+    }
+    // Exactly one whitespace byte separates maxval from binary RGB payload
+    let payload_start = tokens[3] + 1;
+    let needed = dims[0].checked_mul(dims[1])?.checked_mul(3)?;
+    let payload = data.get(payload_start..payload_start.checked_add(needed)?)?;
+    Some((dims[0], dims[1], payload))
 }
 
 /// Build the integrated status bar and empty-workspace dock in front-to-back order.
