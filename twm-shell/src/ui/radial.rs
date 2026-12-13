@@ -1,31 +1,32 @@
 //! Radial Pie Menu Overlay (`twm-shell/src/ui/radial.rs`)
 //!
-//! An 8-slice circular pie menu centered on the focused window:
-//! - Slice 0: Close (closes focused window)
-//! - Slice 1: Float (toggle floating state)
-//! - Slice 2: Fullscreen (toggle fullscreen state)
-//! - Slice 3: Move Next (move focused window to next workspace tag)
-//! - Slice 4: Move Prev (move focused window to previous workspace tag)
-//! - Slice 5: Tag Next (switch to next workspace tag)
-//! - Slice 6: Tag Prev (switch to previous workspace tag)
-//! - Slice 7: Spotlight (toggle spotlight HUD)
+//! A circular pie menu supporting an arbitrary number of slices (`slices.len()`).
+//! Default 6-slice symmetric layout (starting at Bottom = +PI/2, clockwise):
+//! - Slice 0 (Bottom):       Close (closes focused window)
+//! - Slice 1 (Bottom-Left):  Focus Prev (focus previous window in workspace stack)
+//! - Slice 2 (Top-Left):     Move Prev (move focused window to previous workspace tag)
+//! - Slice 3 (Top):          Fullscreen (toggle fullscreen state)
+//! - Slice 4 (Top-Right):    Move Next (move focused window to next workspace tag)
+//! - Slice 5 (Bottom-Right): Focus Next (focus next window in workspace stack)
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
-use crate::wm::{recompute_current_layout, tag_to_mask, update_focus};
+use crate::wm::{focus_step, recompute_current_layout, tag_to_mask, update_focus};
 use crate::ShellState;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const RADIAL_SLICES: [&str; 8] = [
+pub const RADIAL_SLICES: [&str; 6] = [
     "Close",
-    "Float",
+    "Focus Prev",
+    "Move Prev",
     "Fullscreen",
     "Move Next",
-    "Move Prev",
-    "Tag Next",
-    "Tag Prev",
-    "Spotlight",
+    "Focus Next",
 ];
+
+fn default_start_angle() -> f64 {
+    std::f64::consts::FRAC_PI_2
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RadialMenuState {
@@ -34,6 +35,9 @@ pub struct RadialMenuState {
     pub radius: f32,
     pub selected_slice: Option<u32>,
     pub slices: Vec<String>,
+    /// Center angle (in radians) of slice 0. Default: +PI/2 (Bottom).
+    #[serde(default = "default_start_angle")]
+    pub start_angle: f64,
 }
 
 impl Default for RadialMenuState {
@@ -50,6 +54,7 @@ impl RadialMenuState {
             radius: 150.0,
             selected_slice: None,
             slices: RADIAL_SLICES.iter().map(|&s| s.to_string()).collect(),
+            start_angle: default_start_angle(),
         }
     }
 
@@ -69,25 +74,19 @@ impl RadialMenuState {
     /// Update slice hover selection based on analog stick input (x, y in -1.0..=1.0).
     pub fn update_from_stick(&mut self, stick_x: f64, stick_y: f64) {
         let mag = (stick_x * stick_x + stick_y * stick_y).sqrt();
-        if mag < 0.4 {
+        if mag < 0.4 || self.slices.is_empty() {
             self.selected_slice = None;
             return;
         }
 
+        let n = self.slices.len();
+        let slice_arc = (2.0 * std::f64::consts::PI) / (n as f64);
         // Angle in radians (-PI to PI). 0 is right, PI/2 is down (screen coordinates)
         let angle = stick_y.atan2(stick_x);
-        // Normalize angle to [0, 2*PI)
-        let mut norm_angle = angle;
-        if norm_angle < 0.0 {
-            norm_angle += 2.0 * std::f64::consts::PI;
-        }
-
-        // 8 slices: each covers 2*PI / 8 = PI / 4 radians (45 degrees)
-        // Offset by half a slice (PI / 8) so slice 0 is centered around angle 0 (East)
-        let slice_arc = std::f64::consts::PI / 4.0;
-        let shifted = (norm_angle + slice_arc / 2.0) % (2.0 * std::f64::consts::PI);
-        let slice_idx = ((shifted / slice_arc).floor() as u32) % 8;
-        self.selected_slice = Some(slice_idx);
+        let rel = (angle - self.start_angle + slice_arc * 0.5)
+            .rem_euclid(2.0 * std::f64::consts::PI);
+        let slice_idx = ((rel / slice_arc).floor() as usize) % n;
+        self.selected_slice = Some(slice_idx as u32);
     }
 }
 
@@ -143,57 +142,59 @@ pub fn execute_radial_slice(
     slice: u32,
     observer: &Arc<ObserverHub>,
 ) -> Result<String, String> {
-    if slice >= 8 {
-        return Err(format!("Slice index out of bounds: {slice} (must be 0..=7)"));
+    let count = state.radial_menu.slices.len();
+    if (slice as usize) >= count {
+        return Err(format!(
+            "Slice index out of bounds: {slice} (must be 0..{})",
+            count
+        ));
     }
 
     state.radial_menu.selected_slice = Some(slice);
     let slice_name = state.radial_menu.slices[slice as usize].clone();
 
-    match slice {
-        0 => {
-            // Close
+    match slice_name.as_str() {
+        "Close" => {
             if state.focused_id != 0 {
                 let id = state.focused_id;
                 state.pending_closes.push(id);
                 state.pending_configures = true;
             }
         }
-        1 => {
-            // Float
-            if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
-                w.floating = !w.floating;
-            }
-            recompute_current_layout(state);
-        }
-        2 => {
-            // Fullscreen
+        "Fullscreen" => {
             if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
                 w.fullscreen = !w.fullscreen;
             }
             recompute_current_layout(state);
         }
-        3 => {
-            // Move Next (one workspace after)
+        "Focus Next" => {
+            focus_step(state, observer, 1);
+        }
+        "Focus Prev" => {
+            focus_step(state, observer, -1);
+        }
+        "Move Next" => {
             move_focused_window_by_tag_step(state, observer, 1);
         }
-        4 => {
-            // Move Prev (one workspace before)
+        "Move Prev" => {
             move_focused_window_by_tag_step(state, observer, -1);
         }
-        5 => {
-            // Tag Next
+        "Float" => {
+            if let Some(w) = state.windows.iter_mut().find(|w| w.id == state.focused_id) {
+                w.floating = !w.floating;
+            }
+            recompute_current_layout(state);
+        }
+        "Tag Next" => {
             switch_active_tag_by_step(state, observer, 1);
         }
-        6 => {
-            // Tag Prev
+        "Tag Prev" => {
             switch_active_tag_by_step(state, observer, -1);
         }
-        7 => {
-            // Spotlight
+        "Spotlight" => {
             state.spotlight.toggle();
         }
-        _ => unreachable!(),
+        _ => {}
     }
 
     state.radial_menu.hide();
@@ -208,7 +209,39 @@ mod tests {
     fn test_radial_menu_slices_and_visibility() {
         let mut menu = RadialMenuState::new();
         assert!(!menu.visible);
-        assert_eq!(menu.slices.len(), 8);
+        assert_eq!(menu.slices.len(), 6);
+        assert_eq!(
+            menu.slices,
+            vec![
+                "Close",
+                "Focus Prev",
+                "Move Prev",
+                "Fullscreen",
+                "Move Next",
+                "Focus Next",
+            ]
+        );
+
+        // Symmetric stick directions: Down -> Close (0), Up -> Fullscreen (3),
+        // Bottom-Right -> Focus Next (5), Bottom-Left -> Focus Prev (1),
+        // Top-Right -> Move Next (4), Top-Left -> Move Prev (2)
+        menu.update_from_stick(0.0, 1.0);
+        assert_eq!(menu.selected_slice, Some(0));
+        menu.update_from_stick(0.0, -1.0);
+        assert_eq!(menu.selected_slice, Some(3));
+        menu.update_from_stick(0.866, 0.5);
+        assert_eq!(menu.selected_slice, Some(5));
+        menu.update_from_stick(-0.866, 0.5);
+        assert_eq!(menu.selected_slice, Some(1));
+        menu.update_from_stick(0.866, -0.5);
+        assert_eq!(menu.selected_slice, Some(4));
+        menu.update_from_stick(-0.866, -0.5);
+        assert_eq!(menu.selected_slice, Some(2));
+
+        // Arbitrary number of entries works too (e.g. 3 entries)
+        menu.slices = vec!["A".into(), "B".into(), "C".into()];
+        menu.update_from_stick(0.0, 1.0);
+        assert_eq!(menu.selected_slice, Some(0));
 
         menu.show([500, 400]);
         assert!(menu.visible);
@@ -238,19 +271,31 @@ mod tests {
         });
         state.focused_id = 1;
 
-        assert!(!RADIAL_SLICES.contains(&"Master"));
-        assert!(!RADIAL_SLICES.contains(&"Tile"));
-        assert_eq!(RADIAL_SLICES[3], "Move Next");
-        assert_eq!(RADIAL_SLICES[4], "Move Prev");
+        assert_eq!(RADIAL_SLICES[0], "Close");
+        assert_eq!(RADIAL_SLICES[1], "Focus Prev");
+        assert_eq!(RADIAL_SLICES[2], "Move Prev");
+        assert_eq!(RADIAL_SLICES[3], "Fullscreen");
+        assert_eq!(RADIAL_SLICES[4], "Move Next");
+        assert_eq!(RADIAL_SLICES[5], "Focus Next");
+
+        // Focus Next -> focuses w2, Focus Prev -> focuses w1
+        assert_eq!(execute_radial_slice(&mut state, 5, &observer).unwrap(), "Focus Next");
+        assert_eq!(state.focused_id, 2);
+        assert_eq!(execute_radial_slice(&mut state, 1, &observer).unwrap(), "Focus Prev");
+        assert_eq!(state.focused_id, 1);
+
+        // Fullscreen toggles fullscreen on w1
+        assert_eq!(execute_radial_slice(&mut state, 3, &observer).unwrap(), "Fullscreen");
+        assert!(state.windows[0].fullscreen);
 
         // Move focused window (id=1) to next workspace (tag 2)
-        let label = execute_radial_slice(&mut state, 3, &observer).unwrap();
+        let label = execute_radial_slice(&mut state, 4, &observer).unwrap();
         assert_eq!(label, "Move Next");
         assert_eq!(state.windows[0].tag, tag_to_mask(2));
         assert_eq!(state.focused_id, 2);
 
         // Move newly focused window (id=2) to previous workspace (tag 1 wraps to tag 9)
-        let label = execute_radial_slice(&mut state, 4, &observer).unwrap();
+        let label = execute_radial_slice(&mut state, 2, &observer).unwrap();
         assert_eq!(label, "Move Prev");
         assert_eq!(state.windows[1].tag, tag_to_mask(9));
         assert_eq!(state.focused_id, 0);

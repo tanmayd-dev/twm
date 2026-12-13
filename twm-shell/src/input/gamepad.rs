@@ -42,6 +42,10 @@ pub struct GamepadState {
     pub last_button: Option<String>,
     #[serde(default)]
     pub connected_controllers: usize,
+    #[serde(skip)]
+    pub hat_x_key: Option<u32>,
+    #[serde(skip)]
+    pub hat_y_key: Option<u32>,
 }
 
 impl Default for GamepadState {
@@ -62,6 +66,8 @@ impl GamepadState {
             right_stick: [0.0, 0.0],
             last_button: None,
             connected_controllers: 0,
+            hat_x_key: None,
+            hat_y_key: None,
         }
     }
 }
@@ -392,36 +398,12 @@ fn cycle_workspace(state: &mut ShellState, observer: &Arc<ObserverHub>, delta: i
 
 fn handle_dpad_nav(
     state: &mut ShellState,
-    observer: &Arc<ObserverHub>,
+    _observer: &Arc<ObserverHub>,
     d_row: i32,
     d_col: i32,
 ) {
     if state.osk.visible {
         state.osk.navigate(d_row, d_col);
-    } else if d_row != 0 {
-        // D-Pad Up / Down moves up / down on the current workspace window stack
-        let visible: Vec<u32> = state
-            .windows
-            .iter()
-            .filter(|w| is_window_visible(w.tag, state.active_tags))
-            .map(|w| w.id)
-            .collect();
-        if visible.is_empty() {
-            return;
-        }
-
-        let curr_idx = visible
-            .iter()
-            .position(|&id| id == state.focused_id)
-            .unwrap_or(0);
-
-        if d_row > 0 {
-            let next_id = visible[(curr_idx + 1) % visible.len()];
-            update_focus(state, observer, Some(next_id));
-        } else {
-            let prev_id = visible[(curr_idx + visible.len() - 1) % visible.len()];
-            update_focus(state, observer, Some(prev_id));
-        }
     }
 }
 
@@ -480,9 +462,9 @@ mod tests {
             ..WindowEntry::default()
         });
 
-        // D-Pad Down moves down on stack
+        // D-Pad acts as normal arrow keys when OSK is closed (no WM focus hijacking)
         process_gamepad_event(&mut state, &obs, "BTN_DPAD_DOWN", 1.0).unwrap();
-        assert_eq!(state.focused_id, 2);
+        assert_eq!(state.focused_id, 1);
 
         // L1 / R1 cycle workspaces
         process_gamepad_event(&mut state, &obs, "BTN_TR", 1.0).unwrap();
