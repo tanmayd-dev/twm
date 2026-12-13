@@ -293,7 +293,7 @@ pub fn process_key_event(
             needs_relayout = false;
         }
         "w" if exact(KeyModifiers::LOGO) => {
-            run_shell("zen-browser");
+            run_shell("firefox");
             needs_relayout = false;
         }
         "grave" if exact(KeyModifiers::LOGO) => {

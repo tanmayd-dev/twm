@@ -96,7 +96,7 @@ See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for the full reference of
 | `Super+BackSpace` | Toggle System Menu |
 | `Super+n` | Open nested `nvim` editor menu (`empty` → `nvim`, `project` → `~/.local/src` → `nvim .`, `find` → `nvim -c "FzfLua files"`, `today`, `index`) |
 | `Super+o` / `Super+Shift+o` | Launch `antigravity` in `~/.local/src` / `oc-select` |
-| `Super+e` / `Super+i` / `Super+m` / `Super+w` | Emacs, `nmtui`, `mathypad`, `zen-browser` |
+| `Super+e` / `Super+i` / `Super+m` / `Super+w` | Emacs, `nmtui`, `mathypad`, `firefox` |
 | `Super+s` / `Super+Shift+s` / `Super+Ctrl+Shift+s` | Screenshot (region / window / screen) |
 | `Super+v` / `Super+Shift+v` | Clipboard history / delete entry |
 | `Super+j` / `Super+k` | Focus next / previous visible window |
