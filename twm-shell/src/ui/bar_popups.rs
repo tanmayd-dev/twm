@@ -149,9 +149,9 @@ impl BrightnessPopupState {
     pub fn set_brightness(&mut self, pct: u32) {
         let clamped = pct.clamp(1, 100);
         self.brightness_pct = clamped;
-        let _ = Command::new("brightnessctl")
-            .args(["set", &format!("{clamped}%")])
-            .status();
+        let mut cmd = Command::new("brightnessctl");
+        cmd.args(["set", &format!("{clamped}%")]);
+        super::spawn_command_bg(cmd);
     }
 
     pub fn step_brightness(&mut self, delta: i32) {
@@ -231,19 +231,14 @@ impl BatteryPopupState {
     }
 
     pub fn refresh_from_system(&mut self) {
-        if let Ok(out) = Command::new("powerprofilesctl").arg("list").output() {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                self.has_native_performance = text.contains("performance:");
-            }
-        }
-        if let Ok(out) = Command::new("powerprofilesctl").arg("get").output() {
-            if out.status.success() {
-                let current = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !current.is_empty() && self.active_profile != "performance" {
-                    self.active_profile = current;
-                }
-            }
+        if let Ok(gov) =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor")
+        {
+            self.active_profile = match gov.trim() {
+                "powersave" => "power-saver".to_string(),
+                "performance" => "performance".to_string(),
+                _ => "balanced".to_string(),
+            };
         }
         if self.active_profile.is_empty() {
             self.active_profile = "balanced".to_string();
@@ -254,31 +249,36 @@ impl BatteryPopupState {
         let (id, _, _) = POWER_PROFILES.get(idx)?;
         self.active_profile = (*id).to_string();
 
-        // Allow a user-provided hook (`~/.local/bin/twm-power-profile` or `~/.config/twm/scripts/twm-power-profile`)
-        // to completely replace how power profiles are applied.
-        if let Some(home) = std::env::var_os("HOME") {
-            let home_p = std::path::PathBuf::from(home);
-            for candidate in [
-                home_p.join(".config/twm/scripts/twm-power-profile"),
-                home_p.join(".local/bin/twm-power-profile"),
-            ] {
-                if candidate.is_file() {
-                    let _ = Command::new(candidate).arg(id).status();
-                    return Some(self.active_profile.clone());
+        let (gov, boost, dpm) = match *id {
+            "power-saver" => ("powersave", "0", "low"),
+            "performance" => ("performance", "1", "high"),
+            _ => ("schedutil", "1", "auto"),
+        };
+
+        std::thread::spawn(move || {
+            if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name.to_string_lossy().starts_with("policy") {
+                        let path = entry.path().join("scaling_governor");
+                        let _ = std::fs::write(path, gov);
+                    }
                 }
             }
-        }
-
-        if *id == "performance" && !self.has_native_performance {
-            let _ = Command::new("powerprofilesctl")
-                .args(["set", "balanced"])
-                .status();
-            let _ = Command::new("cpupower")
-                .args(["frequency-set", "-g", "performance"])
-                .status();
-        } else {
-            let _ = Command::new("powerprofilesctl").args(["set", id]).status();
-        }
+            let _ = std::fs::write("/sys/devices/system/cpu/cpufreq/boost", boost);
+            if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with("card") && !s.contains('-') {
+                        let path = entry.path().join("device/power_dpm_force_performance_level");
+                        if path.exists() {
+                            let _ = std::fs::write(path, dpm);
+                        }
+                    }
+                }
+            }
+        });
         Some(self.active_profile.clone())
     }
 }

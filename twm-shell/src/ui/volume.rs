@@ -243,9 +243,9 @@ impl VolumePopupState {
     pub fn set_volume(&mut self, pct: u32) {
         let clamped = pct.min(100);
         self.volume_pct = clamped;
-        let _ = Command::new("wpctl")
-            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{clamped}%")])
-            .status();
+        let mut cmd = Command::new("wpctl");
+        cmd.args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{clamped}%")]);
+        super::spawn_command_bg(cmd);
     }
 
     pub fn step_volume(&mut self, delta: i32) {
@@ -255,26 +255,28 @@ impl VolumePopupState {
 
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        let _ = Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-            .status();
+        let mut cmd = Command::new("wpctl");
+        cmd.args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
+        super::spawn_command_bg(cmd);
     }
 
     pub fn toggle_mic_mute(&mut self) {
         self.mic_muted = !self.mic_muted;
-        let _ = Command::new("wpctl")
-            .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
-            .status();
+        let mut cmd = Command::new("wpctl");
+        cmd.args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]);
+        super::spawn_command_bg(cmd);
     }
 
     pub fn select_sink(&mut self, idx: usize) {
         let Some(sink) = self.sinks.get(idx).cloned() else {
             return;
         };
-        let _ = Command::new("pactl")
-            .args(["set-default-sink", &sink.name])
-            .status();
-        self.refresh_from_system();
+        for (i, s) in self.sinks.iter_mut().enumerate() {
+            s.is_default = i == idx;
+        }
+        let mut cmd = Command::new("pactl");
+        cmd.args(["set-default-sink", &sink.name]);
+        super::spawn_command_bg(cmd);
     }
 
     pub fn set_app_volume(&mut self, id: u32, pct: u32) {
@@ -282,18 +284,18 @@ impl VolumePopupState {
         if let Some(app) = self.apps.iter_mut().find(|a| a.id == id) {
             app.volume_pct = clamped;
         }
-        let _ = Command::new("pactl")
-            .args(["set-sink-input-volume", &id.to_string(), &format!("{clamped}%")])
-            .status();
+        let mut cmd = Command::new("pactl");
+        cmd.args(["set-sink-input-volume", &id.to_string(), &format!("{clamped}%")]);
+        super::spawn_command_bg(cmd);
     }
 
     pub fn toggle_app_mute(&mut self, id: u32) {
         if let Some(app) = self.apps.iter_mut().find(|a| a.id == id) {
             app.muted = !app.muted;
         }
-        let _ = Command::new("pactl")
-            .args(["set-sink-input-mute", &id.to_string(), "toggle"])
-            .status();
+        let mut cmd = Command::new("pactl");
+        cmd.args(["set-sink-input-mute", &id.to_string(), "toggle"]);
+        super::spawn_command_bg(cmd);
     }
 }
 
