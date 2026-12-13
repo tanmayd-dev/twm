@@ -24,6 +24,14 @@ for mod_script in scripts/modules/*; do
 done
 sed "s|@STARTTWM@|$bindir/starttwm|g" assets/twm.desktop > "$sessionsdir/twm.desktop"
 chmod 0644 "$sessionsdir/twm.desktop"
+fontsdir="$prefix/share/fonts"
+if compgen -G "assets/fonts/*.ttf" >/dev/null; then
+    install -d "$fontsdir"
+    install -m 0644 assets/fonts/*.ttf "$fontsdir/"
+    if command -v fc-cache >/dev/null 2>&1; then
+        fc-cache -f "$fontsdir" || true
+    fi
+fi
 
 printf 'Installed twm to %s\n' "$prefix"
 printf 'Session command: %s/starttwm\n' "$bindir"
