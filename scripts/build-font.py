@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate TwmPixel-Regular.ttf and TwmPixel-Bold.ttf from twm's 5x7 bitmap font."""
+"""Generate TwmPixel (proportional UI) and TwmPixelMono (fixed-pitch) TTF fonts."""
 
 import os
 from fontTools.fontBuilder import FontBuilder
@@ -133,15 +133,27 @@ DESCENDERS = {"g", "j", "p", "q", "y"}
 
 PX_W = 100
 PX_H = 100
-ADV_W = 600
+MONO_ADV = 600
 
 
-def draw_bitmap_glyph(rows, y_offset_px=0, bold=False):
+def glyph_bounds(rows, bold=False):
+    min_c, max_c = 5, -1
+    for bits in rows:
+        if bold:
+            bits = bits | ((bits >> 1) & 0x1f)
+        for col in range(5):
+            if bits & (1 << (4 - col)):
+                min_c = min(min_c, col)
+                max_c = max(max_c, col)
+    if max_c < min_c:
+        return None
+    return min_c, max_c
+
+
+def draw_bitmap_glyph(rows, y_offset_px=0, x_shift_px=0, bold=False):
     pen = TTGlyphPen(None)
-    # Merge horizontal runs per row for clean outlines
     for row_idx, bits in enumerate(rows):
         if bold:
-            # Subtle horizontal thicken without exceeding 6px cell
             bits = bits | ((bits >> 1) & 0x1f)
         y_top = (7 - row_idx - y_offset_px) * PX_H
         y_bot = y_top - PX_H
@@ -151,8 +163,8 @@ def draw_bitmap_glyph(rows, y_offset_px=0, bold=False):
                 start = col
                 while col < 5 and (bits & (1 << (4 - col))):
                     col += 1
-                x0 = start * PX_W
-                x1 = col * PX_W
+                x0 = (start - x_shift_px) * PX_W
+                x1 = (col - x_shift_px) * PX_W
                 pen.moveTo((x0, y_bot))
                 pen.lineTo((x1, y_bot))
                 pen.lineTo((x1, y_top))
@@ -163,16 +175,15 @@ def draw_bitmap_glyph(rows, y_offset_px=0, bold=False):
     return pen.glyph()
 
 
-def build_font(out_path, bold=False):
+def build_font(out_path, family="TwmPixel", bold=False, monospace=False):
     glyph_order = [".notdef"]
     cmap = {}
     glyf_map = {}
     metrics = {}
 
-    # .notdef box
     notdef_rows = [31, 17, 17, 17, 17, 17, 31]
-    glyf_map[".notdef"] = draw_bitmap_glyph(notdef_rows, 0, bold)
-    metrics[".notdef"] = (ADV_W, 0)
+    glyf_map[".notdef"] = draw_bitmap_glyph(notdef_rows, 0, 0, bold)
+    metrics[".notdef"] = (MONO_ADV, 0)
 
     for ch, rows in GLYPHS_5X7.items():
         code = ord(ch)
@@ -180,8 +191,25 @@ def build_font(out_path, bold=False):
         glyph_order.append(gname)
         cmap[code] = gname
         y_off = 2 if ch in DESCENDERS else 0
-        glyf_map[gname] = draw_bitmap_glyph(rows, y_off, bold)
-        metrics[gname] = (ADV_W, 0)
+        if monospace or ch == " ":
+            x_shift = 0
+            adv = MONO_ADV if monospace else 350
+            lsb = 0
+        else:
+            bounds = glyph_bounds(rows, bold)
+            if bounds is None:
+                x_shift = 0
+                adv = 350
+                lsb = 0
+            else:
+                min_c, max_c = bounds
+                width_cols = (max_c - min_c + 1)
+                # Shift glyph so its left edge starts at +50 units (half-pixel breathing room)
+                x_shift = min_c
+                adv = (width_cols * PX_W) + 120
+                lsb = 0
+        glyf_map[gname] = draw_bitmap_glyph(rows, y_off, x_shift, bold)
+        metrics[gname] = (adv, lsb)
 
     style = "Bold" if bold else "Regular"
     fb = FontBuilder(1000, isTTF=True)
@@ -191,17 +219,17 @@ def build_font(out_path, bold=False):
     fb.setupHorizontalMetrics(metrics)
     fb.setupHorizontalHeader(ascent=800, descent=-200)
     fb.setupNameTable({
-        "familyName": "TwmPixel",
+        "familyName": family,
         "styleName": style,
-        "uniqueFontIdentifier": f"TwmPixel-{style}",
-        "fullName": f"TwmPixel {style}",
-        "psName": f"TwmPixel-{style}",
-        "version": "Version 1.0",
+        "uniqueFontIdentifier": f"{family}-{style}",
+        "fullName": f"{family} {style}",
+        "psName": f"{family}-{style}",
+        "version": "Version 1.1",
     })
     fb.setupOS2(
         sTypoAscender=800,
         sTypoDescender=-200,
-        sTypoLineGap=100,
+        sTypoLineGap=150,
         usWinAscent=800,
         usWinDescent=200,
         sxHeight=500,
@@ -209,8 +237,8 @@ def build_font(out_path, bold=False):
         usWeightClass=700 if bold else 400,
         fsSelection=(1 << 5) if bold else (1 << 6),
     )
-    fb.setupPost(isFixedPitch=True)
-    fb.setupHead(unitsPerEm=1000)
+    fb.setupPost(isFixedPitch=monospace)
+    fb.setupHead(unitsPerEm=1000, macStyle=(1 if bold else 0))
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     fb.save(out_path)
     print(f"Wrote {out_path}")
@@ -218,5 +246,8 @@ def build_font(out_path, bold=False):
 
 if __name__ == "__main__":
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    build_font(os.path.join(root, "assets/fonts/TwmPixel-Regular.ttf"), bold=False)
-    build_font(os.path.join(root, "assets/fonts/TwmPixel-Bold.ttf"), bold=True)
+    fonts_dir = os.path.join(root, "assets/fonts")
+    build_font(os.path.join(fonts_dir, "TwmPixel-Regular.ttf"), family="TwmPixel", bold=False, monospace=False)
+    build_font(os.path.join(fonts_dir, "TwmPixel-Bold.ttf"), family="TwmPixel", bold=True, monospace=False)
+    build_font(os.path.join(fonts_dir, "TwmPixelMono-Regular.ttf"), family="TwmPixelMono", bold=False, monospace=True)
+    build_font(os.path.join(fonts_dir, "TwmPixelMono-Bold.ttf"), family="TwmPixelMono", bold=True, monospace=True)
