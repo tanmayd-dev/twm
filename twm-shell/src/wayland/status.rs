@@ -194,6 +194,7 @@ pub(super) fn refresh_status_widgets(
             Some(("twm-nightlight", nl_text, Some("twm:nightlight"))),
             Some(("twm-wifi", "WIFI".to_string(), Some("twm:wifi"))),
             Some(("twm-bt", "BT".to_string(), Some("twm:bt"))),
+            Some(("twm-tray-toggle", "TRAY".to_string(), Some("twm:tray-toggle"))),
             bat_changed.then_some(("twm-battery", battery, Some("twm:battery"))),
             clk_changed.then_some(("twm-clock", clock, Some("twm:clock"))),
         ];

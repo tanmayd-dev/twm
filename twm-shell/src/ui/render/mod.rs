@@ -804,9 +804,10 @@ pub(crate) fn render_bar_and_dock(
                 key = hash_i32(key, dh);
                 key = hash_u32(key, state.sysmenu.visible as u32);
                 key = hash_u64(key, anim.interactive_cache_token(now, scale));
-                for item in &state.dock.items {
-                    key = hash_bytes(key, item.name.as_bytes());
-                    key = hash_bytes(key, item.exec.as_bytes());
+                key = hash_u32(key, state.bar.tray_items.len() as u32);
+                for item in &state.bar.tray_items {
+                    key = hash_bytes(key, item.label.as_bytes());
+                    key = hash_bytes(key, item.service.as_bytes());
                 }
                 let surface = caches.dock.get_or_insert_with(|| CachedSurface::new(bw, bh));
                 surface.update_if_dirty(key, bw, bh, |buf, w, h| {

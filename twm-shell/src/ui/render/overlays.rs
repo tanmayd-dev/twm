@@ -34,6 +34,7 @@ fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4],
         "twm-nightlight" => ([0x3b, 0x2c, 0x1e, 0xff], [0xfd, 0x97, 0x1f, 0xff], [0xfd, 0x97, 0x1f, 0xff]),
         "twm-wifi" => ([0x23, 0x35, 0x39, 0xff], [0x66, 0xd9, 0xef, 0xff], fg),
         "twm-bt" => ([0x2d, 0x28, 0x3c, 0xff], [0xae, 0x81, 0xff, 0xff], fg),
+        "twm-tray-toggle" => ([0x32, 0x31, 0x29, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
         id if id.starts_with("twm-tray-") => ([0x32, 0x31, 0x29, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
         "twm-gamepad" => {
             if widget.text.contains("WM") {
@@ -256,46 +257,6 @@ pub(super) fn rasterize_bar(
     );
 }
 
-fn draw_dock_menu_glyph(buf: &mut [u8], size: (u32, u32), cx: i32, cy: i32, active: bool, hov: f32) {
-    let accent = if active {
-        [0x66, 0xd9, 0xef, 0xff]
-    } else {
-        lerp_rgba([0xa6, 0xe2, 0x2e, 0xff], [0x66, 0xd9, 0xef, 0xff], hov)
-    };
-    let line_col = lerp_rgba([0xd8, 0xd8, 0xd0, 0xff], [0xf8, 0xf8, 0xf2, 0xff], hov);
-    fill_rounded_rect(buf, size, [cx - 7, cy - 5, 14, 2], 1.0, accent);
-    fill_rounded_rect(buf, size, [cx - 7, cy - 1, 14, 2], 1.0, line_col);
-    fill_rounded_rect(buf, size, [cx - 7, cy + 3, 10, 2], 1.0, line_col);
-}
-
-fn draw_dock_app_glyph(buf: &mut [u8], size: (u32, u32), exec: &str, cx: i32, cy: i32, hov: f32) {
-    let lower = exec.to_ascii_lowercase();
-    if lower.contains("foot") || lower.contains("term") || lower.contains("kitty") || lower.contains("alacritty") {
-        // Crisp terminal badge
-        fill_rounded_rect(buf, size, [cx - 9, cy - 7, 18, 14], 3.0, [0x1c, 0x1d, 0x18, 0xff]);
-        stroke_rounded_rect(
-            buf,
-            size,
-            [cx - 9, cy - 7, 18, 14],
-            3.0,
-            1.0,
-            lerp_rgba([0x5c, 0x5b, 0x4e, 0xff], [0xa6, 0xe2, 0x2e, 0xff], hov * 0.7),
-        );
-        draw_text(buf, size, ">", cx - 6, cy - 3, 1, [0xa6, 0xe2, 0x2e, 0xff]);
-        fill_rect(buf, size, [cx + 1, cy + 2, 5, 2], [0x66, 0xd9, 0xef, 0xff]);
-    } else if lower.contains("zen") || lower.contains("firefox") || lower.contains("browser") {
-        // Crisp concentric Zen rings
-        let outer = lerp_rgba([0x66, 0xd9, 0xef, 0xff], [0x8c, 0xe6, 0xf8, 0xff], hov);
-        stroke_circle_aa(buf, size, cx as f32, cy as f32, 6.5, 1.8, outer);
-        stroke_circle_aa(buf, size, cx as f32, cy as f32, 3.3, 1.2, [0xfd, 0x97, 0x1f, 0xe8]);
-        fill_circle_aa(buf, size, cx as f32, cy as f32, 1.3, [0xf8, 0xf8, 0xf2, 0xff]);
-    } else {
-        // Minimalist app diamond/squircle
-        fill_rounded_rect(buf, size, [cx - 7, cy - 7, 14, 14], 4.0, [0xae, 0x81, 0xff, 0xd0]);
-        fill_circle_aa(buf, size, cx as f32, cy as f32, 2.5, [0xf8, 0xf8, 0xf2, 0xff]);
-    }
-}
-
 pub(super) fn rasterize_dock(
     buf: &mut [u8],
     bw: i32,
@@ -316,114 +277,34 @@ pub(super) fn rasterize_dock(
     stroke_rounded_rect(buf, size, panel_rect, 12.0, 1.0, [0x4c, 0x4b, 0x40, 0xee]);
     draw_top_specular(buf, size, panel_rect, 12.0, 22);
 
-    // Left-side Menu button
-    let [mx, my, mw, mh] = dock.menu_button_rect();
-    let mrx = pad + (mx - dx);
-    let mry = pad + (my - dy);
-    let menu_hov = anim.hover_amount(HoverTarget::DockMenu, now, scale);
-    let menu_prs = anim.press_amount(HoverTarget::DockMenu, now, scale);
-    let menu_active = state.sysmenu.visible;
-    let lift_y = if menu_prs > 0.05 {
-        1
-    } else {
-        -(menu_hov * 1.5).round() as i32
-    };
-    let mut menu_bg = if menu_active {
-        [0x2b, 0x3c, 0x40, 0xff]
-    } else {
-        lerp_rgba([0x31, 0x32, 0x2a, 0xff], [0x3d, 0x3f, 0x35, 0xff], menu_hov)
-    };
-    if menu_prs > 0.01 {
-        menu_bg = darken_rgba(menu_bg, menu_prs * 0.2);
-    }
-    let menu_border = if menu_active {
-        [0x66, 0xd9, 0xef, 0xd0]
-    } else {
-        lerp_rgba([0x46, 0x45, 0x3b, 0xc0], [0xa6, 0xe2, 0x2e, 0xd0], menu_hov)
-    };
-    fill_rounded_rect(buf, size, [mrx, mry + lift_y, mw, mh], 8.0, menu_bg);
-    stroke_rounded_rect(buf, size, [mrx, mry + lift_y, mw, mh], 8.0, 1.0, menu_border);
-    draw_dock_menu_glyph(
-        buf,
-        size,
-        mrx + mw / 2,
-        mry + lift_y + 17,
-        menu_active,
-        menu_hov,
-    );
-    let menu_label = "Menu";
-    let label_w = menu_label.len() as i32 * 6;
-    draw_text(
-        buf,
-        size,
-        menu_label,
-        mrx + (mw - label_w) / 2,
-        mry + lift_y + 32,
-        1,
-        if menu_active {
-            [0x66, 0xd9, 0xef, 0xff]
-        } else {
-            lerp_rgba([0xd8, 0xd8, 0xd0, 0xff], [0xf8, 0xf8, 0xf2, 0xff], menu_hov)
-        },
-    );
-    if menu_active || menu_hov > 0.05 {
-        let ind_a = if menu_active { 230 } else { (menu_hov * 170.0) as u8 };
-        let ind_col = if menu_active {
-            [0x66, 0xd9, 0xef, ind_a]
-        } else {
-            [0xa6, 0xe2, 0x2e, ind_a]
-        };
-        fill_rounded_rect(
+    let tray_count = state.bar.tray_items.len();
+    if tray_count == 0 {
+        let msg = "No tray apps";
+        let tw = msg.len() as i32 * 6;
+        draw_text(
             buf,
             size,
-            [mrx + (mw - 16) / 2, mry + lift_y + mh - 4, 16, 2],
-            1.0,
-            ind_col,
+            msg,
+            pad + (dw - tw) / 2,
+            pad + (dh - 7) / 2,
+            1,
+            [0x75, 0x71, 0x5e, 0xff],
         );
+        return;
     }
 
-    // Subtle hairline separator
-    if let Some(div_x) = dock.divider_x() {
-        let rx = pad + (div_x - dx);
-        for py in (pad + 15)..(pad + dh - 15) {
-            let t = ((py - (pad + 15)) as f32 / ((dh - 30).max(1) as f32)) * std::f32::consts::PI;
-            blend_pixel_premul(
-                buf,
-                bw as usize,
-                bh as usize,
-                rx,
-                py,
-                [0x68, 0x67, 0x58, 0xb0],
-                t.sin().powf(0.4),
-            );
-        }
-    }
-
-    // Pinned app cards
-    for (index, item) in dock.items.iter().enumerate() {
-        if let Some([ix, iy, iw, ih]) = dock.item_rect(index) {
+    for (index, item) in state.bar.tray_items.iter().enumerate() {
+        if let Some([ix, iy, iw, ih]) = dock.tray_slot_rect(index, tray_count) {
             let rx = pad + (ix - dx);
             let ry = pad + (iy - dy);
             let hov = anim.hover_amount(HoverTarget::DockItem(index), now, scale);
-            let prs = anim.press_amount(HoverTarget::DockItem(index), now, scale);
-            let lift = if prs > 0.05 {
-                1
-            } else {
-                -(hov * 1.5).round() as i32
-            };
+            let card_bg = lerp_rgba([0x31, 0x32, 0x2a, 0xff], [0x3d, 0x3f, 0x35, 0xff], hov);
+            let card_border = lerp_rgba([0x46, 0x45, 0x3b, 0xc0], [0xa6, 0xe2, 0x2e, 0xd8], hov);
 
-            let mut card_bg = lerp_rgba([0x31, 0x32, 0x2a, 0xff], [0x3d, 0x3f, 0x35, 0xff], hov);
-            if prs > 0.01 {
-                card_bg = lerp_rgba(card_bg, [0x66, 0xd9, 0xef, 0xff], prs * 0.22);
-            }
-            let card_border = lerp_rgba([0x46, 0x45, 0x3b, 0xc0], [0x66, 0xd9, 0xef, 0xd8], hov);
+            fill_rounded_rect(buf, size, [rx, ry, iw, ih], 8.0, card_bg);
+            stroke_rounded_rect(buf, size, [rx, ry, iw, ih], 8.0, 1.0, card_border);
 
-            fill_rounded_rect(buf, size, [rx, ry + lift, iw, ih], 8.0, card_bg);
-            stroke_rounded_rect(buf, size, [rx, ry + lift, iw, ih], 8.0, 1.0, card_border);
-
-            draw_dock_app_glyph(buf, size, &item.exec, rx + iw / 2, ry + lift + 17, hov);
-
-            let label: String = item.name.chars().take(18).collect();
+            let label: String = item.label.chars().take(14).collect();
             let text_w = label.chars().count() as i32 * 6;
             let text_x = rx + ((iw - text_w) / 2).max(6);
             draw_text(
@@ -431,21 +312,10 @@ pub(super) fn rasterize_dock(
                 size,
                 &label,
                 text_x,
-                ry + lift + 32,
+                ry + (ih - 7) / 2,
                 1,
-                lerp_rgba([0xe6, 0xe6, 0xde, 0xff], [0xff, 0xff, 0xf8, 0xff], hov),
+                lerp_rgba([0xe6, 0xe6, 0xde, 0xff], [0xa6, 0xe2, 0x2e, 0xff], hov),
             );
-
-            if hov > 0.05 || prs > 0.05 {
-                let ind_a = ((hov.max(prs)) * 190.0).clamp(0.0, 255.0) as u8;
-                fill_rounded_rect(
-                    buf,
-                    size,
-                    [rx + (iw - 20) / 2, ry + lift + ih - 4, 20, 2],
-                    1.0,
-                    [0x66, 0xd9, 0xef, ind_a],
-                );
-            }
         }
     }
 }

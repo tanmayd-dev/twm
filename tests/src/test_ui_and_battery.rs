@@ -39,11 +39,15 @@ fn test_ui_components_dock_spotlight_and_battery_perimeter() -> Result<()> {
     );
     assert_eq!(scene["bar"]["visible"], true);
 
-    // Dock automatically visible when 0 windows mapped
+    // Dock is hidden by default (acts as on-demand tray)
     assert_eq!(
-        scene["overlays"]["dock"]["visible"], true,
-        "Dock must be automatically visible on empty workspace (0 windows mapped)"
+        scene["overlays"]["dock"]["visible"], false,
+        "Dock must be hidden by default"
     );
+    let _ = host.twmctl(&["dock", "show"])?;
+    let scene_shown = host.twmctl(&["inspect-scene"])?;
+    assert_eq!(scene_shown["overlays"]["dock"]["visible"], true);
+    let _ = host.twmctl(&["dock", "hide"])?;
 
     // Battery perimeter border inactive initially (100% capacity)
     assert_eq!(

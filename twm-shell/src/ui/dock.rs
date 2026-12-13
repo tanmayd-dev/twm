@@ -43,26 +43,48 @@ impl Default for DockState {
 
 impl DockState {
     pub fn new(screen_w: i32, screen_h: i32) -> Self {
-        let default_items = vec![
-            DockItem {
-                name: "Foot Terminal".to_string(),
-                icon: "💻".to_string(),
-                exec: "foot".to_string(),
-            },
-            DockItem {
-                name: "Zen Browser".to_string(),
-                icon: "🌐".to_string(),
-                exec: "zen-browser".to_string(),
-            },
-        ];
-
         let mut dock = DockState {
-            manual_override: None,
-            geometry: [0, 0, 420, DOCK_HEIGHT],
-            items: default_items,
+            manual_override: Some(false),
+            geometry: [0, 0, 240, DOCK_HEIGHT],
+            items: Vec::new(),
         };
         dock.reposition(screen_w, screen_h);
         dock
+    }
+
+    /// Recompute centered dock geometry for `tray_count` tray items.
+    pub fn reposition_for_tray(&mut self, tray_count: usize, screen_w: i32, screen_h: i32) {
+        let slots = tray_count.max(1) as i32;
+        let ideal_width = DOCK_PAD_X * 2 + slots * 124;
+        let width = ideal_width.clamp(160, screen_w.max(1));
+        let height = 54.min(screen_h.max(1));
+        let x = ((screen_w - width) / 2).max(0);
+        let y = (screen_h - height - DOCK_BOTTOM_MARGIN).max(0);
+        self.geometry = [x, y, width, height];
+    }
+
+    pub fn tray_slot_rect(&self, index: usize, tray_count: usize) -> Option<[i32; 4]> {
+        if index >= tray_count {
+            return None;
+        }
+        let [x, y, width, height] = self.geometry;
+        let avail_w = (width - DOCK_PAD_X * 2).max(1);
+        let slot_w = (avail_w / tray_count.max(1) as i32).max(1);
+        Some([
+            x + DOCK_PAD_X + index as i32 * slot_w + 4,
+            y + 8,
+            (slot_w - 8).max(1),
+            (height - 16).max(1),
+        ])
+    }
+
+    pub fn hit_test_tray(&self, x: f64, y: f64, tray_count: usize) -> Option<usize> {
+        (0..tray_count).find(|&idx| {
+            let Some([rx, ry, rw, rh]) = self.tray_slot_rect(idx, tray_count) else {
+                return false;
+            };
+            x >= rx as f64 && x < (rx + rw) as f64 && y >= ry as f64 && y < (ry + rh) as f64
+        })
     }
 
     /// Recompute centered dock geometry for the given output size.
@@ -189,25 +211,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dock_has_menu_left_and_no_files_pinned() {
-        let dock = DockState::new(1920, 1080);
-        assert_eq!(dock.items.len(), 2);
-        assert_eq!(dock.items[0].exec, "foot");
-        assert_eq!(dock.items[1].exec, "zen-browser");
-        assert!(!dock.items.iter().any(|i| i.name == "Files" || i.exec == "nautilus"));
-
-        let menu = dock.menu_button_rect();
-        let first = dock.item_rect(0).unwrap();
-        let second = dock.item_rect(1).unwrap();
-        assert!(menu[0] + menu[2] < first[0], "menu button must sit cleanly to the left of pinned items");
-        assert!(first[0] + first[2] < second[0]);
-
-        assert!(dock.is_menu_button_hit((menu[0] + 10) as f64, (menu[1] + 10) as f64));
-        assert!(!dock.is_menu_button_hit((first[0] + 10) as f64, (first[1] + 10) as f64));
-        assert_eq!(
-            dock.item_at((first[0] + 10) as f64, (first[1] + 10) as f64)
-                .map(|i| i.exec.as_str()),
-            Some("foot")
-        );
+    fn dock_hidden_by_default_and_layouts_tray_slots() {
+        let mut dock = DockState::new(1920, 1080);
+        assert!(dock.items.is_empty());
+        assert!(!dock.is_visible(0));
+        dock.show();
+        assert!(dock.is_visible(0));
+        dock.reposition_for_tray(2, 1920, 1080);
+        let r0 = dock.tray_slot_rect(0, 2).unwrap();
+        let r1 = dock.tray_slot_rect(1, 2).unwrap();
+        assert!(r0[0] + r0[2] < r1[0]);
+        assert_eq!(dock.hit_test_tray((r0[0] + 5) as f64, (r0[1] + 5) as f64, 2), Some(0));
+        assert_eq!(dock.hit_test_tray((r1[0] + 5) as f64, (r1[1] + 5) as f64, 2), Some(1));
     }
 }

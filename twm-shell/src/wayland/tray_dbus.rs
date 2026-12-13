@@ -3,7 +3,7 @@
 use super::dbus_wire::{
     align_buf, build_error, build_method_call, build_method_return, connect_and_hello,
     read_message, read_method_reply, session_bus_path, write_array, write_string, Cursor,
-    DbusMessage, DBUS_TYPE_METHOD_CALL,
+    DbusMessage, DBUS_TYPE_METHOD_CALL, DBUS_TYPE_METHOD_RETURN,
 };
 use crate::ShellState;
 use log::{info, warn};
@@ -31,27 +31,174 @@ pub(super) fn spawn_tray_watcher(shell_state: Arc<Mutex<ShellState>>) {
         .ok();
 }
 
+/// Activate a tray item on click: tries `Activate(x, y)`, and falls back to `ContextMenu(x, y)` /
+/// `SecondaryActivate(x, y)` if the item is menu-only or rejects `Activate`.
 pub fn activate_tray_item_async(service: String, path: String, x: i32, y: i32) {
     std::thread::spawn(move || {
         let Some(addr) = session_bus_path() else {
             return;
         };
-        let Ok((mut stream, serial)) = connect_and_hello(&addr) else {
+        let Ok((mut stream, mut serial)) = connect_and_hello(&addr) else {
             return;
         };
-        let mut body = Vec::new();
-        body.extend_from_slice(&x.to_le_bytes());
-        body.extend_from_slice(&y.to_le_bytes());
-        let msg = build_method_call(
-            serial,
-            &service,
-            &path,
-            "org.kde.StatusNotifierItem",
-            "Activate",
-            "ii",
-            &body,
-        );
-        let _ = stream.write_all(&msg);
+
+        let is_menu = query_sni_bool_prop(&mut stream, &mut serial, &service, &path, "ItemIsMenu")
+            .unwrap_or(false);
+        let primary = if is_menu { "ContextMenu" } else { "Activate" };
+
+        if call_sni_xy(&mut stream, &mut serial, &service, &path, primary, x, y).is_err() {
+            let fallback = if is_menu { "Activate" } else { "ContextMenu" };
+            if call_sni_xy(&mut stream, &mut serial, &service, &path, fallback, x, y).is_err() {
+                let _ = call_sni_xy(
+                    &mut stream,
+                    &mut serial,
+                    &service,
+                    &path,
+                    "SecondaryActivate",
+                    x,
+                    y,
+                );
+            }
+        }
+    });
+}
+
+fn call_sni_xy(
+    stream: &mut std::os::unix::net::UnixStream,
+    serial: &mut u32,
+    service: &str,
+    path: &str,
+    method: &str,
+    x: i32,
+    y: i32,
+) -> anyhow::Result<()> {
+    let call_serial = *serial;
+    *serial += 1;
+    let mut body = Vec::new();
+    body.extend_from_slice(&x.to_le_bytes());
+    body.extend_from_slice(&y.to_le_bytes());
+    let msg = build_method_call(
+        call_serial,
+        service,
+        path,
+        "org.kde.StatusNotifierItem",
+        method,
+        "ii",
+        &body,
+    );
+    stream.write_all(&msg)?;
+    let reply = read_method_reply(stream, call_serial)?;
+    if reply.msg_type == DBUS_TYPE_METHOD_RETURN {
+        Ok(())
+    } else {
+        anyhow::bail!("SNI {method} returned error")
+    }
+}
+
+fn query_sni_string_prop(
+    stream: &mut std::os::unix::net::UnixStream,
+    serial: &mut u32,
+    service: &str,
+    path: &str,
+    prop: &str,
+) -> Option<String> {
+    let call_serial = *serial;
+    *serial += 1;
+    let mut body = Vec::new();
+    write_string(&mut body, "org.kde.StatusNotifierItem");
+    write_string(&mut body, prop);
+    let msg = build_method_call(
+        call_serial,
+        service,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        "ss",
+        &body,
+    );
+    stream.write_all(&msg).ok()?;
+    let reply = read_method_reply(stream, call_serial).ok()?;
+    if reply.msg_type != DBUS_TYPE_METHOD_RETURN || reply.body.len() < 4 {
+        return None;
+    }
+    let sig_len = reply.body[0] as usize;
+    let val_start = 1 + sig_len + 1;
+    if val_start >= reply.body.len() {
+        return None;
+    }
+    let mut cur = Cursor::new(&reply.body[val_start..], reply.le);
+    cur.read_string().filter(|s| !s.trim().is_empty())
+}
+
+fn query_sni_bool_prop(
+    stream: &mut std::os::unix::net::UnixStream,
+    serial: &mut u32,
+    service: &str,
+    path: &str,
+    prop: &str,
+) -> Option<bool> {
+    let call_serial = *serial;
+    *serial += 1;
+    let mut body = Vec::new();
+    write_string(&mut body, "org.kde.StatusNotifierItem");
+    write_string(&mut body, prop);
+    let msg = build_method_call(
+        call_serial,
+        service,
+        path,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        "ss",
+        &body,
+    );
+    stream.write_all(&msg).ok()?;
+    let reply = read_method_reply(stream, call_serial).ok()?;
+    if reply.msg_type != DBUS_TYPE_METHOD_RETURN || reply.body.len() < 8 {
+        return None;
+    }
+    let sig_len = reply.body[0] as usize;
+    let val_start = align_up_local(1 + sig_len + 1, 4);
+    if val_start + 4 > reply.body.len() {
+        return None;
+    }
+    let mut cur = Cursor::new(&reply.body[val_start..], reply.le);
+    cur.read_u32().map(|v| v != 0)
+}
+
+fn align_up_local(pos: usize, align: usize) -> usize {
+    (pos + align - 1) & !(align - 1)
+}
+
+fn resolve_tray_label_async(
+    service: String,
+    path: String,
+    shell_state: Arc<Mutex<ShellState>>,
+) {
+    std::thread::spawn(move || {
+        let Some(addr) = session_bus_path() else {
+            return;
+        };
+        let Ok((mut stream, mut serial)) = connect_and_hello(&addr) else {
+            return;
+        };
+        let resolved = query_sni_string_prop(&mut stream, &mut serial, &service, &path, "Title")
+            .or_else(|| query_sni_string_prop(&mut stream, &mut serial, &service, &path, "Id"));
+        if let Some(raw_label) = resolved {
+            let clean: String = raw_label.trim().chars().take(12).collect();
+            if !clean.is_empty() {
+                if let Ok(mut s) = shell_state.lock() {
+                    if let Some(item) = s
+                        .bar
+                        .tray_items
+                        .iter_mut()
+                        .find(|t| t.service == service && t.path == path)
+                    {
+                        item.label = clean;
+                        s.wake_compositor();
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -111,29 +258,32 @@ fn handle_call(
                 (arg, "/StatusNotifierItem".to_string())
             };
             if !service.is_empty() {
-                let label = service
+                let fallback_label = service
                     .rsplit('.')
                     .next()
                     .unwrap_or(&service)
                     .chars()
-                    .take(6)
+                    .take(10)
                     .collect::<String>();
+                let mut added = false;
                 if let Ok(mut s) = shell_state.lock() {
-                    if !s.bar.tray_items.iter().any(|t| t.service == service && t.path == path) {
-                        let idx = s.bar.tray_items.len();
+                    if !s
+                        .bar
+                        .tray_items
+                        .iter()
+                        .any(|t| t.service == service && t.path == path)
+                    {
                         s.bar.tray_items.push(TrayItem {
                             service: service.clone(),
                             path: path.clone(),
-                            label: label.clone(),
-                        });
-                        s.bar.push_widget(crate::ui::bar::BarWidget {
-                            id: format!("twm-tray-{idx}"),
-                            icon: None,
-                            text: format!("[{label}]"),
-                            click: Some(format!("twm:tray:{service}|{path}")),
+                            label: fallback_label,
                         });
                         s.wake_compositor();
+                        added = true;
                     }
+                }
+                if added {
+                    resolve_tray_label_async(service, path, Arc::clone(shell_state));
                 }
             }
             build_method_return(reply_serial, msg.serial, Some(sender), "", &[])

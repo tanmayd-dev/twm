@@ -1246,9 +1246,7 @@ impl WaylandState {
                     && y >= dy as f64
                     && y < (dy + dh) as f64
                 {
-                    if shell.dock.is_menu_button_hit(x, y) {
-                        crate::ui::HoverTarget::DockMenu
-                    } else if let Some(idx) = shell.dock.item_index_at(x, y) {
+                    if let Some(idx) = shell.dock.hit_test_tray(x, y, shell.bar.tray_items.len()) {
                         crate::ui::HoverTarget::DockItem(idx)
                     } else {
                         crate::ui::HoverTarget::None
@@ -1686,6 +1684,18 @@ impl WaylandState {
                                         refresh_bt = shell.bt_popup.visible;
                                     }
                                 }
+                                Some("twm:tray-toggle") => {
+                                    launch = None;
+                                    shell.hide_bar_popups();
+                                    let vis_cnt = shell
+                                        .windows
+                                        .iter()
+                                        .filter(|w| crate::wm::is_entry_visible(w, shell.active_tags))
+                                        .count();
+                                    let tray_cnt = shell.bar.tray_items.len();
+                                    shell.dock.reposition_for_tray(tray_cnt, output_width, output_height);
+                                    shell.dock.toggle(vis_cnt);
+                                }
                                 Some(cmd) if cmd.starts_with("twm:tray:") => {
                                     let target = cmd
                                         .trim_start_matches("twm:tray:")
@@ -1721,24 +1731,16 @@ impl WaylandState {
                     && y >= dy as f64
                     && y < (dy + dh) as f64
                 {
-                    if shell.dock.is_menu_button_hit(x, y) {
-                        shell
-                            .ui_anim
-                            .trigger_press(crate::ui::HoverTarget::DockMenu, now, scale);
-                        if shell.spotlight.visible {
-                            shell.spotlight.hide();
+                    if let Some(idx) = shell.dock.hit_test_tray(x, y, shell.bar.tray_items.len()) {
+                        if let Some(item) = shell.bar.tray_items.get(idx).cloned() {
+                            tray_dbus::activate_tray_item_async(
+                                item.service,
+                                item.path,
+                                x as i32,
+                                y as i32,
+                            );
                         }
-                        shell.sysmenu.reposition(output_width, output_height);
-                        shell.sysmenu.toggle();
-                        handled = true;
-                    } else if let Some(idx) = shell.dock.item_index_at(x, y) {
-                        shell
-                            .ui_anim
-                            .trigger_press(crate::ui::HoverTarget::DockItem(idx), now, scale);
-                        if let Some(item) = shell.dock.items.get(idx) {
-                            info!("Dock click: launching {} ({})", item.name, item.exec);
-                            launch = Some(item.exec.clone());
-                        }
+                        shell.dock.hide();
                         handled = true;
                     }
                 }
