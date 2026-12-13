@@ -16,6 +16,7 @@ pub mod battery;
 pub mod dock;
 pub mod notifications;
 pub mod osk;
+pub mod polkit;
 pub mod radial;
 pub mod render;
 pub mod spotlight;
@@ -29,7 +30,18 @@ pub use battery::BatteryState;
 pub use dock::DockState;
 pub use notifications::NotificationState;
 pub use osk::OskState;
+pub use polkit::PolkitPromptState;
 pub use radial::RadialMenuState;
 pub use spotlight::SpotlightState;
 pub use sysmenu::SysMenuState;
 pub use volume::VolumePopupState;
+
+/// Run a command asynchronously on a background thread so it never blocks the compositor loop.
+pub(crate) fn spawn_command_bg(mut cmd: std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
+}

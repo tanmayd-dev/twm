@@ -1421,4 +1421,93 @@ pub(super) fn rasterize_notifications(
     }
 }
 
+pub(super) fn rasterize_polkit_prompt(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    pk: &crate::ui::polkit::PolkitPromptState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [_, _, gw, gh] = pk.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_soft_shadow(buf, size, panel, 12.0, pad, 80);
+    fill_rounded_rect(buf, size, panel, 12.0, [0x26, 0x27, 0x21, 0xf6]);
+    draw_top_specular(buf, size, panel, 12.0, 28);
+    stroke_rounded_rect(buf, size, panel, 12.0, 1.5, [0xf9, 0x26, 0x72, 0xe8]);
+
+    draw_text(
+        buf,
+        size,
+        "AUTHENTICATION REQUIRED",
+        pad + 18,
+        pad + 16,
+        1,
+        [0xf9, 0x26, 0x72, 0xff],
+    );
+
+    let sub = format!("User: {}  |  {}", pk.identity, pk.action_id);
+    let sub_trunc: String = sub.chars().take(64).collect();
+    draw_text(buf, size, &sub_trunc, pad + 18, pad + 34, 1, [0xa6, 0xa6, 0x9a, 0xff]);
+
+    let msg_lines = crate::ui::notifications::wrap_lines(&pk.message, 66, 2);
+    let mut my = pad + 56;
+    for line in msg_lines {
+        draw_text(buf, size, &line, pad + 18, my, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        my += 14;
+    }
+
+    // Password input box
+    let box_rect = [pad + 18, pad + 104, gw - 36, 36];
+    fill_rounded_rect(buf, size, box_rect, 8.0, [0x1b, 0x1c, 0x17, 0xff]);
+    stroke_rounded_rect(
+        buf,
+        size,
+        box_rect,
+        8.0,
+        1.5,
+        if pk.error.is_some() {
+            [0xf9, 0x26, 0x72, 0xff]
+        } else {
+            [0x66, 0xd9, 0xef, 0xd8]
+        },
+    );
+
+    let display_pw = if pk.submitting {
+        "Verifying...".to_string()
+    } else {
+        let masked: String = "*".repeat(pk.password.chars().count().min(48));
+        format!("{masked}_")
+    };
+    draw_text(
+        buf,
+        size,
+        &display_pw,
+        box_rect[0] + 12,
+        box_rect[1] + 12,
+        1,
+        if pk.submitting {
+            [0xa6, 0xa6, 0x9a, 0xff]
+        } else {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        },
+    );
+
+    if let Some(err) = &pk.error {
+        let err_trunc: String = err.chars().take(64).collect();
+        draw_text(buf, size, &err_trunc, pad + 18, pad + 152, 1, [0xf9, 0x26, 0x72, 0xff]);
+    }
+
+    draw_text(
+        buf,
+        size,
+        "Enter: Authenticate    Esc: Cancel",
+        pad + 18,
+        pad + gh - 24,
+        1,
+        [0x75, 0x71, 0x5e, 0xff],
+    );
+}
+
 

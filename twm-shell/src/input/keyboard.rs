@@ -64,6 +64,27 @@ pub fn process_key_event(
         }
         _ => {}
     }
+    if state.polkit_prompt.visible {
+        if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT {
+            match key.as_str() {
+                "escape" if modifiers == KeyModifiers::NONE => {
+                    state.polkit_prompt.cancel();
+                }
+                "return" | "enter" => {
+                    state.polkit_prompt.submit();
+                }
+                "backspace" => {
+                    state.polkit_prompt.pop_char();
+                }
+                _ => {
+                    if let Some(ch) = polkit_char_for_key(&key, modifiers == KeyModifiers::SHIFT) {
+                        state.polkit_prompt.push_char(ch);
+                    }
+                }
+            }
+        }
+        return true;
+    }
     if state.volume_popup.visible && modifiers == KeyModifiers::NONE {
         match key.as_str() {
             "escape" => {
@@ -249,7 +270,7 @@ pub fn process_key_event(
             needs_relayout = false;
         }
         "o" if exact(KeyModifiers::LOGO) => {
-            run_script("twm-opencode", "antigravity", "--working-directory \"$HOME/.local/src\" antigravity", true);
+            run_script("twm-opencode", "antigravity", "antigravity \"$HOME/.local/src\"", false);
             needs_relayout = false;
         }
         "o" if exact(KeyModifiers::LOGO_SHIFT) => {
@@ -911,6 +932,52 @@ fn overlay_nav_step(key: &str, modifiers: KeyModifiers) -> Option<i8> {
         "k" if modifiers == KeyModifiers::CTRL => Some(-1),
         "down" | "tab" if modifiers == KeyModifiers::NONE => Some(1),
         "j" if modifiers == KeyModifiers::CTRL => Some(1),
+        _ => None,
+    }
+}
+
+fn polkit_char_for_key(key: &str, shift: bool) -> Option<char> {
+    if let Some(c) = spotlight_char_for_key(key, shift) {
+        return Some(if shift && c.is_ascii_alphabetic() {
+            c.to_ascii_uppercase()
+        } else if shift {
+            match c {
+                '1' => '!',
+                '2' => '@',
+                '3' => '#',
+                '4' => '$',
+                '5' => '%',
+                '6' => '^',
+                '7' => '&',
+                '8' => '*',
+                '9' => '(',
+                '0' => ')',
+                _ => c,
+            }
+        } else {
+            c
+        });
+    }
+    match key {
+        "bracketleft" => Some(if shift { '{' } else { '[' }),
+        "bracketright" => Some(if shift { '}' } else { ']' }),
+        "backslash" => Some(if shift { '|' } else { '\\' }),
+        "semicolon" => Some(if shift { ':' } else { ';' }),
+        "apostrophe" => Some(if shift { '"' } else { '\'' }),
+        "grave" => Some(if shift { '~' } else { '`' }),
+        "exclam" => Some('!'),
+        "at" => Some('@'),
+        "numbersign" => Some('#'),
+        "dollar" => Some('$'),
+        "asciicircum" => Some('^'),
+        "ampersand" => Some('&'),
+        "question" => Some('?'),
+        "colon" => Some(':'),
+        "quotedbl" => Some('"'),
+        "braceleft" => Some('{'),
+        "braceright" => Some('}'),
+        "bar" => Some('|'),
+        "asciitilde" => Some('~'),
         _ => None,
     }
 }

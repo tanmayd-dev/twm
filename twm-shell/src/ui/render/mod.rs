@@ -325,6 +325,31 @@ pub(crate) fn render_foreground_overlays(
             }
         }
 
+        if state.polkit_prompt.visible {
+            let [px, py, pw, ph] = state.polkit_prompt.geometry;
+            let bw = pw + SHADOW_PAD * 2;
+            let bh = ph + SHADOW_PAD * 2;
+            let mut key = 0xcbf29ce484222325u64;
+            key = hash_i32(key, pw);
+            key = hash_i32(key, ph);
+            key = hash_bytes(key, state.polkit_prompt.cookie.as_bytes());
+            key = hash_bytes(key, state.polkit_prompt.message.as_bytes());
+            key = hash_u32(key, state.polkit_prompt.password.chars().count() as u32);
+            key = hash_u32(key, state.polkit_prompt.submitting as u32);
+            if let Some(err) = &state.polkit_prompt.error {
+                key = hash_bytes(key, err.as_bytes());
+            }
+            let surface = caches
+                .polkit_prompt
+                .get_or_insert_with(|| CachedSurface::new(bw, bh));
+            surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                rasterize_polkit_prompt(buf, w, h, SHADOW_PAD, &state.polkit_prompt);
+            });
+            if let Some(el) = surface.element(renderer, px - SHADOW_PAD, py - SHADOW_PAD, 1.0) {
+                elements.push(el);
+            }
+        }
+
         if state.clock_popup.visible {
             let [cx, cy, cw, ch] = state.clock_popup.geometry;
             let bw = cw + SHADOW_PAD * 2;

@@ -132,6 +132,9 @@ pub struct ShellState {
     /// Built-in clock & calendar popup
     #[serde(default)]
     pub clock_popup: crate::ui::bar_popups::ClockPopupState,
+    /// Native Polkit authentication prompt overlay
+    #[serde(default)]
+    pub polkit_prompt: crate::ui::polkit::PolkitPromptState,
     /// Gamepad state
     #[serde(default)]
     pub gamepad: crate::input::gamepad::GamepadState,
@@ -271,6 +274,7 @@ impl ShellState {
             brightness_popup: Default::default(),
             battery_popup: Default::default(),
             clock_popup: Default::default(),
+            polkit_prompt: Default::default(),
             battery: crate::ui::battery::BatteryState::new(),
             gamepad_mode: default_gamepad_mode(),
             tablet_confined: false,

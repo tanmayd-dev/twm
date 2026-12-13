@@ -113,6 +113,7 @@ use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::{ShellState, WindowEntry};
 
 pub mod cursor;
+pub mod dbus_wire;
 pub mod drm;
 pub mod ext_image_copy_capture;
 pub mod grabs;
@@ -123,6 +124,7 @@ pub mod screencopy;
 pub mod handlers;
 pub mod input_routing;
 pub mod notifications_dbus;
+pub mod polkit_dbus;
 pub mod scene;
 pub mod status;
 
@@ -2706,6 +2708,7 @@ impl WaylandServer {
                 }
             });
             notifications_dbus::spawn_notification_daemon(Arc::clone(&shell_state));
+            polkit_dbus::spawn_polkit_agent(Arc::clone(&shell_state));
         }
 
         Ok(WaylandServer {
