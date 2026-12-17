@@ -231,6 +231,10 @@ impl PhysicalBackend {
         self.output_manager.device().device_fd().clone()
     }
 
+    pub fn is_active(&self) -> bool {
+        self.output_manager.device().is_active()
+    }
+
     pub fn set_dpms(&mut self, on: bool) {
         self.dpms_off = !on;
     }

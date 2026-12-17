@@ -134,9 +134,28 @@ pub(super) fn process_keyboard_key(
                 modifiers.shift,
                 modifiers.alt,
             );
-            let consumed = state.shell_state.lock().ok().is_some_and(|mut shell| {
-                crate::input::process_key_event(&mut shell, &state.observer, &name, modifiers)
-            });
+            let (consumed, wifi_refresh_args) = state
+                .shell_state
+                .lock()
+                .ok()
+                .map_or((false, None), |mut shell| {
+                    let c = crate::input::process_key_event(
+                        &mut shell,
+                        &state.observer,
+                        &name,
+                        modifiers,
+                    );
+                    let wifi_args = (shell.network_popup.visible && shell.network_popup.refreshing)
+                        .then_some((shell.output_size[0], crate::config::BAR_HEIGHT as i32));
+                    (c, wifi_args)
+                });
+            if let Some((ow, bh)) = wifi_refresh_args {
+                crate::ui::net_bt::spawn_wifi_refresh(
+                    std::sync::Arc::clone(&state.shell_state),
+                    ow,
+                    bh,
+                );
+            }
             debug!(
                 "Keyboard event: keycode={:?} keysym={:?} name={:?} modifiers={:?} consumed={}",
                 key,
@@ -209,9 +228,28 @@ impl WaylandState {
             self.active_key_repeat = Some(repeat);
             return;
         }
-        let consumed = self.shell_state.lock().ok().is_some_and(|mut shell| {
-            crate::input::process_key_event(&mut shell, &self.observer, &repeat.name, repeat.modifiers)
-        });
+        let (consumed, wifi_refresh_args) = self
+            .shell_state
+            .lock()
+            .ok()
+            .map_or((false, None), |mut shell| {
+                let c = crate::input::process_key_event(
+                    &mut shell,
+                    &self.observer,
+                    &repeat.name,
+                    repeat.modifiers,
+                );
+                let wifi_args = (shell.network_popup.visible && shell.network_popup.refreshing)
+                    .then_some((shell.output_size[0], crate::config::BAR_HEIGHT as i32));
+                (c, wifi_args)
+            });
+        if let Some((ow, bh)) = wifi_refresh_args {
+            crate::ui::net_bt::spawn_wifi_refresh(
+                std::sync::Arc::clone(&self.shell_state),
+                ow,
+                bh,
+            );
+        }
         if consumed {
             self.needs_render = true;
             self.sync_seat_focus();

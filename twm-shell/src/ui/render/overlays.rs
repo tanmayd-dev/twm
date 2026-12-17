@@ -32,6 +32,13 @@ fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4],
         }
         "twm-clock" => ([0x37, 0x34, 0x24, 0xff], [0xe6, 0xdb, 0x74, 0xff], fg),
         "twm-nightlight" => ([0x3c, 0x24, 0x2d, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xf9, 0x26, 0x72, 0xff]),
+        "twm-keepawake" => {
+            if widget.text.contains("ON") {
+                ([0x3a, 0x33, 0x1e, 0xff], [0xe6, 0xdb, 0x74, 0xff], [0xf8, 0xf8, 0xf2, 0xff])
+            } else {
+                ([0x28, 0x29, 0x2e, 0xff], [0x75, 0x71, 0x5e, 0xff], [0xa6, 0xa8, 0xb0, 0xff])
+            }
+        }
         "twm-wifi" => ([0x23, 0x35, 0x39, 0xff], [0x66, 0xd9, 0xef, 0xff], fg),
         "twm-bt" => ([0x2d, 0x28, 0x3c, 0xff], [0xae, 0x81, 0xff, 0xff], fg),
         "twm-tray-toggle" => ([0x32, 0x31, 0x29, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
@@ -272,10 +279,10 @@ pub(super) fn rasterize_dock(
     let anim = &state.ui_anim;
 
     let panel_rect = [pad, pad, dw, dh];
-    draw_soft_shadow(buf, size, panel_rect, 12.0, pad, 56);
-    fill_rounded_rect(buf, size, panel_rect, 12.0, [0x24, 0x25, 0x1f, 0xf2]);
-    stroke_rounded_rect(buf, size, panel_rect, 12.0, 1.0, [0x4c, 0x4b, 0x40, 0xee]);
-    draw_top_specular(buf, size, panel_rect, 12.0, 22);
+    draw_soft_shadow(buf, size, panel_rect, 14.0, pad, 62);
+    fill_rounded_rect(buf, size, panel_rect, 14.0, [0x1f, 0x20, 0x1b, 0xf4]);
+    stroke_rounded_rect(buf, size, panel_rect, 14.0, 1.0, [0x4c, 0x4b, 0x40, 0xee]);
+    draw_top_specular(buf, size, panel_rect, 14.0, 24);
 
     let tray_count = state.bar.tray_items.len();
     if tray_count == 0 {
@@ -293,20 +300,75 @@ pub(super) fn rasterize_dock(
         return;
     }
 
+    let badge_palette: [[u8; 4]; 6] = [
+        [0x66, 0xd9, 0xef, 0xff], // cyan
+        [0xa6, 0xe2, 0x2e, 0xff], // green
+        [0xfd, 0x97, 0x1f, 0xff], // orange
+        [0xae, 0x81, 0xff, 0xff], // purple
+        [0xf9, 0x26, 0x72, 0xff], // magenta
+        [0xe6, 0xdb, 0x74, 0xff], // yellow
+    ];
+
     for (index, item) in state.bar.tray_items.iter().enumerate() {
         if let Some([ix, iy, iw, ih]) = dock.tray_slot_rect(index, tray_count) {
             let rx = pad + (ix - dx);
             let ry = pad + (iy - dy);
             let hov = anim.hover_amount(HoverTarget::DockItem(index), now, scale);
-            let card_bg = lerp_rgba([0x31, 0x32, 0x2a, 0xff], [0x3d, 0x3f, 0x35, 0xff], hov);
-            let card_border = lerp_rgba([0x46, 0x45, 0x3b, 0xc0], [0xa6, 0xe2, 0x2e, 0xd8], hov);
+            let card_bg = lerp_rgba([0x2b, 0x2c, 0x24, 0xff], [0x38, 0x3a, 0x2f, 0xff], hov);
+            let card_border = lerp_rgba([0x43, 0x42, 0x38, 0xc8], [0xa6, 0xe2, 0x2e, 0xe0], hov);
 
-            fill_rounded_rect(buf, size, [rx, ry, iw, ih], 8.0, card_bg);
-            stroke_rounded_rect(buf, size, [rx, ry, iw, ih], 8.0, 1.0, card_border);
+            fill_rounded_rect(buf, size, [rx, ry, iw, ih], 9.0, card_bg);
+            stroke_rounded_rect(buf, size, [rx, ry, iw, ih], 9.0, 1.0, card_border);
 
-            let label: String = item.label.chars().take(14).collect();
-            let text_w = label.chars().count() as i32 * 6;
-            let text_x = rx + ((iw - text_w) / 2).max(6);
+            let badge_sz = (ih - 14).clamp(18, 24);
+            let bx = rx + 8;
+            let by = ry + (ih - badge_sz) / 2;
+            let hash = item
+                .label
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            let accent = badge_palette[hash % badge_palette.len()];
+            let badge_bg = lerp_rgba(
+                [accent[0] / 4, accent[1] / 4, accent[2] / 4, 0xff],
+                [accent[0] / 3, accent[1] / 3, accent[2] / 3, 0xff],
+                hov,
+            );
+            fill_rounded_rect(buf, size, [bx, by, badge_sz, badge_sz], 6.0, badge_bg);
+            stroke_rounded_rect(buf, size, [bx, by, badge_sz, badge_sz], 6.0, 1.0, accent);
+
+            let initial = item
+                .label
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .unwrap_or('T')
+                .to_ascii_uppercase();
+            let mut initial_buf = [0u8; 4];
+            let initial_str = initial.encode_utf8(&mut initial_buf);
+            draw_text(
+                buf,
+                size,
+                initial_str,
+                bx + (badge_sz - 5) / 2,
+                by + (badge_sz - 7) / 2,
+                1,
+                accent,
+            );
+
+            let text_x = bx + badge_sz + 8;
+            let avail_px = (rx + iw - 8 - text_x).max(0);
+            let max_chars = (avail_px / 6).max(1) as usize;
+            let char_count = item.label.chars().count();
+            let label: String = if char_count > max_chars {
+                if max_chars > 2 {
+                    let mut s: String = item.label.chars().take(max_chars - 2).collect();
+                    s.push_str("..");
+                    s
+                } else {
+                    item.label.chars().take(max_chars).collect()
+                }
+            } else {
+                item.label.clone()
+            };
             draw_text(
                 buf,
                 size,
@@ -314,7 +376,7 @@ pub(super) fn rasterize_dock(
                 text_x,
                 ry + (ih - 7) / 2,
                 1,
-                lerp_rgba([0xe6, 0xe6, 0xde, 0xff], [0xa6, 0xe2, 0x2e, 0xff], hov),
+                lerp_rgba([0xf2, 0xf2, 0xea, 0xff], [0xa6, 0xe2, 0x2e, 0xff], hov),
             );
         }
     }
@@ -574,68 +636,202 @@ pub(super) fn rasterize_file_picker(
     pad: i32,
     fp: &crate::ui::file_picker::FilePickerState,
 ) {
+    use crate::ui::file_picker::PickerFocus;
+
     let size = (bw as u32, bh as u32);
     let [_, _, w, h] = fp.geometry;
     let panel = [pad, pad, w, h];
-    draw_soft_shadow(buf, size, panel, 10.0, pad, 62);
-    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
-    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
-    draw_top_specular(buf, size, panel, 10.0, 24);
+    draw_soft_shadow(buf, size, panel, 12.0, pad, 64);
+    fill_rounded_rect(buf, size, panel, 12.0, [0x20, 0x21, 0x1c, 0xf8]);
+    stroke_rounded_rect(buf, size, panel, 12.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_top_specular(buf, size, panel, 12.0, 24);
 
-    let mode_badge = if fp.directory_mode { " [DIR MODE]" } else { "" };
-    let hidden_badge = if fp.show_hidden { " [H:ON]" } else { " [H:OFF]" };
-    let hdr = format!("{}{}{}", fp.title, mode_badge, hidden_badge);
-    draw_text(buf, size, &hdr, pad + 16, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
-    let dir_clipped: String = fp.current_dir.chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
-    draw_text(buf, size, &dir_clipped, pad + 16, pad + 28, 1, [0x90, 0x8e, 0x7a, 0xff]);
-
-    fill_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 24], 6.0, [0x1c, 0x1d, 0x18, 0xff]);
-    stroke_rounded_rect(buf, size, [pad + 14, pad + 44, w - 28, 24], 6.0, 1.0, [0x42, 0x41, 0x37, 0xff]);
-    let box_text = if fp.save_mode {
-        format!("Save as: {}_", fp.filename)
-    } else if fp.query.is_empty() {
-        "Filter files (Backspace=up, /=root, ~=home)...".to_string()
+    // Header: mode badge + title + quick action buttons (Up, Home, Hidden)
+    let (badge_txt, badge_fg, badge_bg) = if fp.save_mode {
+        ("SAVE", [0xa6, 0xe2, 0x2e, 0xff], [0x2a, 0x37, 0x22, 0xff])
+    } else if fp.directory_mode {
+        ("FOLDER", [0xfd, 0x97, 0x1f, 0xff], [0x3b, 0x2c, 0x1e, 0xff])
     } else {
-        format!("{}_", fp.query)
+        ("OPEN", [0x66, 0xd9, 0xef, 0xff], [0x22, 0x35, 0x3a, 0xff])
     };
-    draw_text(buf, size, &box_text, pad + 22, pad + 52, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    let badge_w = (badge_txt.len() as i32) * 6 + 12;
+    fill_rounded_rect(buf, size, [pad + 14, pad + 10, badge_w, 20], 5.0, badge_bg);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 10, badge_w, 20], 5.0, 1.0, badge_fg);
+    draw_text(buf, size, badge_txt, pad + 20, pad + 17, 1, badge_fg);
 
-    let filtered = fp.filtered_entries();
-    let list_y = pad + 80;
-    let row_h = 30;
-    let max_rows = 10usize;
-    let start = if fp.selected_index >= max_rows {
-        fp.selected_index + 1 - max_rows
-    } else {
-        0
+    let title_x = pad + 14 + badge_w + 10;
+    let max_title_chars = ((w - title_x - 180) / 6).max(8) as usize;
+    let title_clipped: String = fp.title.chars().take(max_title_chars).collect();
+    draw_text(buf, size, &title_clipped, title_x, pad + 17, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+    let (up_r, home_r, hid_r) = fp.header_button_rects();
+    let draw_hdr_btn = |r: [i32; 4], label: &str, active: bool, buf: &mut [u8]| {
+        let bg = if active { [0x34, 0x3a, 0x28, 0xff] } else { [0x2a, 0x2b, 0x24, 0xff] };
+        let bd = if active { [0xa6, 0xe2, 0x2e, 0xd0] } else { [0x46, 0x45, 0x3b, 0xd0] };
+        let fg = if active { [0xa6, 0xe2, 0x2e, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
+        fill_rounded_rect(buf, size, [pad + r[0], pad + r[1], r[2], r[3]], 5.0, bg);
+        stroke_rounded_rect(buf, size, [pad + r[0], pad + r[1], r[2], r[3]], 5.0, 1.0, bd);
+        let tw = (label.chars().count() as i32) * 6;
+        draw_text(buf, size, label, pad + r[0] + (r[2] - tw) / 2, pad + r[1] + 8, 1, fg);
     };
-    for (vis_idx, entry) in filtered.iter().skip(start).take(max_rows).enumerate() {
-        let idx = start + vis_idx;
-        let ry = list_y + (vis_idx as i32) * row_h;
-        let selected = idx == fp.selected_index;
-        if selected {
-            fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, row_h - 4], 5.0, [0x23, 0x35, 0x39, 0xff]);
+    draw_hdr_btn(up_r, "..", false, buf);
+    draw_hdr_btn(home_r, "Home", false, buf);
+    draw_hdr_btn(hid_r, if fp.show_hidden { "Dot:ON" } else { "Dot" }, fp.show_hidden, buf);
+
+    // Breadcrumb bar: y in [38, 62)
+    fill_rounded_rect(buf, size, [pad + 14, pad + 38, w - 28, 24], 6.0, [0x19, 0x1a, 0x15, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 38, w - 28, 24], 6.0, 1.0, [0x38, 0x37, 0x2e, 0xff]);
+    let crumbs = fp.breadcrumbs();
+    let skip = crumbs.len().saturating_sub(5);
+    let mut cx = pad + 18;
+    for (i, (label, _)) in crumbs.iter().skip(skip).enumerate() {
+        if i > 0 {
+            draw_text(buf, size, ">", cx + 3, pad + 47, 1, [0x75, 0x71, 0x5e, 0xff]);
+            cx += 14;
         }
-        let prefix = if entry.is_dir { "[DIR] " } else { "      " };
-        let fg = if entry.is_dir {
-            [0x66, 0xd9, 0xef, 0xff]
-        } else if selected {
-            [0xf8, 0xf8, 0xf2, 0xff]
-        } else {
-            [0xcf, 0xcf, 0xc2, 0xff]
-        };
-        let line: String = format!("{prefix}{}", entry.name).chars().take(74).collect();
-        draw_text(buf, size, &line, pad + 20, ry + 11, 1, fg);
+        let clipped: String = label.chars().take(16).collect();
+        let seg_w = (clipped.chars().count() as i32) * 6 + 12;
+        if cx + seg_w > pad + w - 18 {
+            break;
+        }
+        let is_last = skip + i + 1 == crumbs.len();
+        let seg_bg = if is_last { [0x26, 0x32, 0x36, 0xff] } else { [0x24, 0x25, 0x1f, 0xff] };
+        let seg_fg = if is_last { [0x66, 0xd9, 0xef, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
+        fill_rounded_rect(buf, size, [cx, pad + 41, seg_w, 18], 4.0, seg_bg);
+        draw_text(buf, size, &clipped, cx + 6, pad + 47, 1, seg_fg);
+        cx += seg_w;
     }
-    draw_text(
-        buf,
-        size,
-        "Enter: open/pick   Ctrl+Enter: pick dir   Ctrl+H: hidden",
-        pad + 16,
-        pad + h - 18,
-        1,
-        [0x75, 0x71, 0x5e, 0xff],
-    );
+
+    // Filter bar: y in [68, 96)
+    let filter_focused = !fp.save_mode || fp.focus == PickerFocus::List;
+    let filter_border = if filter_focused && !fp.query.is_empty() {
+        [0x66, 0xd9, 0xef, 0xd8]
+    } else {
+        [0x3c, 0x3b, 0x32, 0xff]
+    };
+    fill_rounded_rect(buf, size, [pad + 14, pad + 68, w - 28, 28], 6.0, [0x18, 0x19, 0x15, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + 14, pad + 68, w - 28, 28], 6.0, 1.0, filter_border);
+    let (filter_text, filter_fg) = if fp.query.is_empty() {
+        if fp.save_mode && fp.focus == PickerFocus::Filename {
+            ("Filter list (Tab or Arrow keys to browse/filter)...", [0x75, 0x71, 0x5e, 0xff])
+        } else {
+            ("Filter files (/ root, ~ home, Backspace up)...", [0x75, 0x71, 0x5e, 0xff])
+        }
+    } else {
+        ("", [0xf8, 0xf8, 0xf2, 0xff])
+    };
+    if fp.query.is_empty() {
+        draw_text(buf, size, filter_text, pad + 22, pad + 79, 1, filter_fg);
+    } else {
+        let q_line = format!("Filter: {}_", fp.query);
+        draw_text(buf, size, &q_line, pad + 22, pad + 79, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    }
+
+    // File list rows
+    let filtered = fp.filtered_entries();
+    let list_y = pad + fp.header_height();
+    let row_h = fp.row_height();
+    let (start, count) = fp.visible_window();
+    if filtered.is_empty() {
+        let empty_msg = if fp.query.is_empty() { "Empty directory" } else { "No matching entries" };
+        let tw = (empty_msg.len() as i32) * 6;
+        draw_text(
+            buf,
+            size,
+            empty_msg,
+            pad + (w - tw) / 2,
+            list_y + 40,
+            1,
+            [0x75, 0x71, 0x5e, 0xff],
+        );
+    } else {
+        for (vis_idx, entry) in filtered.iter().skip(start).take(count).enumerate() {
+            let idx = start + vis_idx;
+            let ry = list_y + (vis_idx as i32) * row_h;
+            let selected = idx == fp.selected_index && (!fp.save_mode || fp.focus == PickerFocus::List);
+            if selected {
+                fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, row_h - 4], 6.0, [0x24, 0x35, 0x3a, 0xff]);
+                fill_rect(buf, size, [pad + 14, ry + 6, 3, row_h - 12], [0x66, 0xd9, 0xef, 0xff]);
+            }
+            if entry.is_dir {
+                fill_rounded_rect(buf, size, [pad + 22, ry + 7, 26, 16], 4.0, [0x23, 0x35, 0x39, 0xff]);
+                draw_text(buf, size, "DIR", pad + 26, ry + 11, 1, [0x66, 0xd9, 0xef, 0xff]);
+            } else {
+                fill_rounded_rect(buf, size, [pad + 22, ry + 7, 26, 16], 4.0, [0x2c, 0x2d, 0x26, 0xff]);
+                draw_text(buf, size, "DOC", pad + 26, ry + 11, 1, [0x90, 0x8e, 0x7a, 0xff]);
+            }
+            let fg = if selected {
+                [0xf8, 0xf8, 0xf2, 0xff]
+            } else if entry.is_dir {
+                [0x9d, 0xe4, 0xf2, 0xff]
+            } else {
+                [0xcf, 0xcf, 0xc2, 0xff]
+            };
+            let max_name_chars = ((w - 76) / 6).max(16) as usize;
+            let line: String = entry.name.chars().take(max_name_chars).collect();
+            draw_text(buf, size, &line, pad + 56, ry + 11, 1, fg);
+        }
+    }
+
+    // Footer separator
+    let footer_top = pad + h - fp.footer_height();
+    fill_rect(buf, size, [pad + 14, footer_top, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
+
+    // Dedicated Filename input box in save_mode
+    if fp.save_mode {
+        let fn_focused = fp.focus == PickerFocus::Filename;
+        let fn_bd = if fn_focused {
+            [0xa6, 0xe2, 0x2e, 0xe8]
+        } else {
+            [0x42, 0x41, 0x37, 0xff]
+        };
+        let fn_y = footer_top + 6;
+        fill_rounded_rect(buf, size, [pad + 14, fn_y, w - 28, 26], 6.0, [0x17, 0x18, 0x14, 0xff]);
+        stroke_rounded_rect(buf, size, [pad + 14, fn_y, w - 28, 26], 6.0, 1.0, fn_bd);
+        draw_text(buf, size, "Name:", pad + 22, fn_y + 9, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+        if fp.filename.trim().is_empty() {
+            let ph = if fn_focused { "Type filename to save..." } else { "(empty - Tab to name)" };
+            draw_text(buf, size, ph, pad + 60, fn_y + 9, 1, [0x75, 0x71, 0x5e, 0xff]);
+        } else {
+            let cursor = if fn_focused { "_" } else { "" };
+            let max_fn = ((w - 84) / 6).max(12) as usize;
+            let clipped: String = fp.filename.chars().rev().take(max_fn).collect::<Vec<_>>().into_iter().rev().collect();
+            let line = format!("{clipped}{cursor}");
+            draw_text(buf, size, &line, pad + 60, fn_y + 9, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        }
+    }
+
+    // Footer hint + Cancel / Primary Action buttons
+    let hint = if fp.save_mode {
+        "Tab: switch focus  Ctrl+S: save"
+    } else if fp.directory_mode {
+        "Enter: open dir  Ctrl+Enter: select"
+    } else {
+        "Enter: open/pick  Ctrl+H: hidden"
+    };
+    draw_text(buf, size, hint, pad + 16, pad + h - 28, 1, [0x75, 0x71, 0x5e, 0xff]);
+
+    let (cancel_r, confirm_r) = fp.footer_button_rects();
+    fill_rounded_rect(buf, size, [pad + cancel_r[0], pad + cancel_r[1], cancel_r[2], cancel_r[3]], 6.0, [0x2a, 0x2b, 0x24, 0xff]);
+    stroke_rounded_rect(buf, size, [pad + cancel_r[0], pad + cancel_r[1], cancel_r[2], cancel_r[3]], 6.0, 1.0, [0x4c, 0x4b, 0x40, 0xff]);
+    draw_text(buf, size, "Cancel", pad + cancel_r[0] + (cancel_r[2] - 36) / 2, pad + cancel_r[1] + 9, 1, [0xcf, 0xcf, 0xc2, 0xff]);
+
+    let (confirm_lbl, confirm_enabled) = if fp.save_mode {
+        ("Save", fp.can_confirm_save())
+    } else if fp.directory_mode {
+        ("Select Folder", true)
+    } else {
+        ("Open", !filtered.is_empty())
+    };
+    let (c_bg, c_bd, c_fg) = if confirm_enabled {
+        ([0x2d, 0x3b, 0x22, 0xff], [0xa6, 0xe2, 0x2e, 0xf0], [0xa6, 0xe2, 0x2e, 0xff])
+    } else {
+        ([0x24, 0x25, 0x20, 0xff], [0x3c, 0x3b, 0x32, 0xd0], [0x6c, 0x6a, 0x5c, 0xff])
+    };
+    fill_rounded_rect(buf, size, [pad + confirm_r[0], pad + confirm_r[1], confirm_r[2], confirm_r[3]], 6.0, c_bg);
+    stroke_rounded_rect(buf, size, [pad + confirm_r[0], pad + confirm_r[1], confirm_r[2], confirm_r[3]], 6.0, 1.0, c_bd);
+    let ctw = (confirm_lbl.len() as i32) * 6;
+    draw_text(buf, size, confirm_lbl, pad + confirm_r[0] + (confirm_r[2] - ctw) / 2, pad + confirm_r[1] + 9, 1, c_fg);
 }
 
 pub(super) fn rasterize_share_picker(
@@ -684,8 +880,19 @@ pub(super) fn rasterize_network_popup(
     stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
 
     draw_text(buf, size, "WI-FI", pad + 14, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
-    let status = if net.wifi_enabled { "ON (click to toggle)" } else { "OFF (click to enable)" };
-    draw_text(buf, size, status, pad + 60, pad + 14, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+    let status = if net.wifi_enabled { "ON (toggle)" } else { "OFF (toggle)" };
+    draw_text(buf, size, status, pad + 54, pad + 14, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+    let btn_rect = [pad + w - 74, pad + 8, 62, 20];
+    let btn_bg = if net.refreshing {
+        [0x3e, 0x3d, 0x32, 0xff]
+    } else {
+        [0x23, 0x35, 0x39, 0xff]
+    };
+    fill_rounded_rect(buf, size, btn_rect, 4.0, btn_bg);
+    stroke_rounded_rect(buf, size, btn_rect, 4.0, 1.0, [0x66, 0xd9, 0xef, 0xaa]);
+    let btn_label = if net.refreshing { "SCAN..." } else { "RESCAN" };
+    let btn_tx = if net.refreshing { pad + w - 64 } else { pad + w - 61 };
+    draw_text(buf, size, btn_label, btn_tx, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
     fill_rect(buf, size, [pad + 12, pad + 34, w - 24, 1], [0x38, 0x37, 0x2e, 0xd0]);
 
     if !net.wifi_enabled {
@@ -699,8 +906,14 @@ pub(super) fn rasterize_network_popup(
     }
     for (idx, item) in net.networks.iter().take(7).enumerate() {
         let ry = pad + 42 + (idx as i32) * 28;
+        let selected = idx == net.selected_index;
         if item.active {
             fill_rounded_rect(buf, size, [pad + 10, ry + 2, w - 20, 24], 5.0, [0x23, 0x35, 0x39, 0xff]);
+        } else if selected {
+            fill_rounded_rect(buf, size, [pad + 10, ry + 2, w - 20, 24], 5.0, [0x38, 0x37, 0x2e, 0xff]);
+        }
+        if selected {
+            fill_rect(buf, size, [pad + 10, ry + 5, 3, 18], [0x66, 0xd9, 0xef, 0xff]);
         }
         let prefix = if item.active { "* " } else { "  " };
         let lock = if item.secured { " [SEC]" } else { "" };

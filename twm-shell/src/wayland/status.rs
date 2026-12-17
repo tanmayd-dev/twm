@@ -184,6 +184,11 @@ pub(super) fn refresh_status_widgets(
         } else {
             "NL".to_string()
         };
+        let awake_text = if shell.idle.keep_awake {
+            "AWAKE ON".to_string()
+        } else {
+            "AWAKE".to_string()
+        };
         let items = [
             if vol_changed {
                 volume.map(|v| ("twm-volume", v, Some("twm:volume")))
@@ -191,6 +196,7 @@ pub(super) fn refresh_status_widgets(
                 None
             },
             brt_changed.then_some(("twm-backlight", brightness, Some("twm:brightness"))),
+            Some(("twm-keepawake", awake_text, Some("twm:keepawake"))),
             Some(("twm-nightlight", nl_text, Some("twm:nightlight"))),
             Some(("twm-wifi", "WIFI".to_string(), Some("twm:wifi"))),
             Some(("twm-bt", "BT".to_string(), Some("twm:bt"))),

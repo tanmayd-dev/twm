@@ -3,10 +3,32 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const PANEL_WIDTH: i32 = 620;
-const HEADER_HEIGHT: i32 = 82;
+const PANEL_WIDTH: i32 = 680;
+const HEADER_HEIGHT: i32 = 112;
 const ROW_HEIGHT: i32 = 30;
 const MAX_VISIBLE_ROWS: usize = 10;
+const FOOTER_HEIGHT: i32 = 76;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PickerFocus {
+    #[default]
+    List,
+    Filename,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePickerHit {
+    Breadcrumb(String),
+    UpBtn,
+    HomeBtn,
+    HiddenBtn,
+    FilterBar,
+    FilenameBar,
+    Row(usize),
+    CancelBtn,
+    ConfirmBtn,
+    Inside,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileEntry {
@@ -21,6 +43,8 @@ pub struct FilePickerState {
     pub save_mode: bool,
     pub directory_mode: bool,
     pub show_hidden: bool,
+    #[serde(default)]
+    pub focus: PickerFocus,
     pub title: String,
     pub current_dir: String,
     pub filename: String,
@@ -46,6 +70,7 @@ impl FilePickerState {
             save_mode: false,
             directory_mode: false,
             show_hidden: false,
+            focus: PickerFocus::List,
             title: "Select File".to_string(),
             current_dir: home,
             filename: String::new(),
@@ -71,7 +96,12 @@ impl FilePickerState {
     ) {
         self.visible = true;
         self.save_mode = save_mode;
-        self.directory_mode = directory_mode;
+        self.directory_mode = !save_mode && directory_mode;
+        self.focus = if save_mode {
+            PickerFocus::Filename
+        } else {
+            PickerFocus::List
+        };
         self.title = if title.is_empty() {
             if save_mode {
                 "Save File".into()
@@ -160,11 +190,20 @@ impl FilePickerState {
     }
 
     pub fn reposition(&mut self, output_w: i32, output_h: i32) {
-        let w = PANEL_WIDTH.min((output_w - 40).max(320));
-        let h = (HEADER_HEIGHT + MAX_VISIBLE_ROWS as i32 * ROW_HEIGHT + 34).min((output_h - 40).max(240));
+        let w = PANEL_WIDTH.min((output_w - 40).max(360));
+        let h = (HEADER_HEIGHT + MAX_VISIBLE_ROWS as i32 * ROW_HEIGHT + FOOTER_HEIGHT)
+            .min((output_h - 40).max(280));
         let x = ((output_w - w) / 2).max(0);
         let y = ((output_h - h) / 2).max(0);
         self.geometry = [x, y, w, h];
+    }
+
+    pub fn navigate_to(&mut self, dir: &str) {
+        if std::path::Path::new(dir).is_dir() {
+            self.current_dir = dir.to_string();
+            self.query.clear();
+            self.reload_dir();
+        }
     }
 
     pub fn navigate_up(&mut self) {
@@ -176,7 +215,19 @@ impl FilePickerState {
         }
     }
 
+    pub fn toggle_focus(&mut self) {
+        if self.save_mode {
+            self.focus = match self.focus {
+                PickerFocus::Filename => PickerFocus::List,
+                PickerFocus::List => PickerFocus::Filename,
+            };
+        }
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
+        if self.save_mode {
+            self.focus = PickerFocus::List;
+        }
         let len = self.filtered_entries().len();
         if len == 0 {
             self.selected_index = 0;
@@ -187,11 +238,13 @@ impl FilePickerState {
     }
 
     pub fn input_char(&mut self, c: char) {
-        if self.save_mode && c != '/' {
-            self.filename.push(c);
-        } else if !self.save_mode && self.query.is_empty() && c == '/' {
+        if self.save_mode && self.focus == PickerFocus::Filename {
+            if c != '/' {
+                self.filename.push(c);
+            }
+        } else if self.query.is_empty() && c == '/' {
             self.jump_root();
-        } else if !self.save_mode && self.query.is_empty() && c == '~' {
+        } else if self.query.is_empty() && c == '~' {
             self.jump_home();
         } else {
             self.query.push(c);
@@ -200,10 +253,8 @@ impl FilePickerState {
     }
 
     pub fn backspace(&mut self) {
-        if self.save_mode {
-            if self.filename.pop().is_none() {
-                self.navigate_up();
-            }
+        if self.save_mode && self.focus == PickerFocus::Filename {
+            self.filename.pop();
         } else if self.query.pop().is_none() {
             self.navigate_up();
         } else {
@@ -211,8 +262,37 @@ impl FilePickerState {
         }
     }
 
+    pub fn can_confirm_save(&self) -> bool {
+        let trimmed = self.filename.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return false;
+        }
+        !PathBuf::from(&self.current_dir).join(trimmed).is_dir()
+    }
+
+    fn try_finish_save(&mut self) -> bool {
+        let trimmed = self.filename.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            self.focus = PickerFocus::Filename;
+            return false;
+        }
+        let full = PathBuf::from(&self.current_dir).join(trimmed);
+        if full.is_dir() {
+            self.focus = PickerFocus::Filename;
+            return false;
+        }
+        let uri = format!("file://{}", full.to_string_lossy());
+        self.visible = false;
+        self.pending_result = Some(Ok(vec![uri]));
+        true
+    }
+
     /// Explicitly select the highlighted directory (or `current_dir` if a file/nothing is selected).
+    /// In `save_mode`, never returns a bare directory URI.
     pub fn select_directory(&mut self) {
+        if self.save_mode {
+            return;
+        }
         let chosen = self
             .filtered_entries()
             .get(self.selected_index)
@@ -224,12 +304,23 @@ impl FilePickerState {
         self.pending_result = Some(Ok(vec![uri]));
     }
 
+    /// Primary action button / Ctrl+Enter / Ctrl+S:
+    /// - In `save_mode`: saves `current_dir/filename` (focuses Filename if empty).
+    /// - In `directory_mode`: selects the directory.
+    /// - In `open_mode`: confirms the selected entry.
+    pub fn confirm_primary_action(&mut self) {
+        if self.save_mode {
+            self.try_finish_save();
+        } else if self.directory_mode {
+            self.select_directory();
+        } else {
+            self.confirm();
+        }
+    }
+
     pub fn confirm(&mut self) {
-        if self.save_mode && !self.filename.trim().is_empty() {
-            let full = PathBuf::from(&self.current_dir).join(self.filename.trim());
-            let uri = format!("file://{}", full.to_string_lossy());
-            self.visible = false;
-            self.pending_result = Some(Ok(vec![uri]));
+        if self.save_mode && self.focus == PickerFocus::Filename {
+            self.try_finish_save();
             return;
         }
         let selected = self.filtered_entries().get(self.selected_index).cloned().cloned();
@@ -238,14 +329,162 @@ impl FilePickerState {
                 self.current_dir = entry.path;
                 self.query.clear();
                 self.reload_dir();
+            } else if self.save_mode {
+                self.filename = entry.name;
+                self.try_finish_save();
             } else {
                 let uri = format!("file://{}", entry.path);
                 self.visible = false;
                 self.pending_result = Some(Ok(vec![uri]));
             }
+        } else if self.save_mode {
+            self.try_finish_save();
         } else if self.directory_mode {
             self.select_directory();
         }
+    }
+
+    /// Breadcrumb segments `(label, full_path)` for the current directory.
+    pub fn breadcrumbs(&self) -> Vec<(String, String)> {
+        let mut out = vec![("/".to_string(), "/".to_string())];
+        let mut accum = PathBuf::from("/");
+        for comp in PathBuf::from(&self.current_dir).components() {
+            if let std::path::Component::Normal(os) = comp {
+                let name = os.to_string_lossy().to_string();
+                accum.push(&name);
+                out.push((name, accum.to_string_lossy().to_string()));
+            }
+        }
+        out
+    }
+
+    /// Visible row window `[start .. start + count)` for the file list.
+    pub fn visible_window(&self) -> (usize, usize) {
+        let total = self.filtered_entries().len();
+        let start = if self.selected_index >= MAX_VISIBLE_ROWS {
+            self.selected_index + 1 - MAX_VISIBLE_ROWS
+        } else {
+            0
+        };
+        let count = total.saturating_sub(start).min(MAX_VISIBLE_ROWS);
+        (start, count)
+    }
+
+    pub fn header_height(&self) -> i32 {
+        HEADER_HEIGHT
+    }
+
+    pub fn row_height(&self) -> i32 {
+        ROW_HEIGHT
+    }
+
+    pub fn max_visible_rows(&self) -> usize {
+        MAX_VISIBLE_ROWS
+    }
+
+    pub fn footer_height(&self) -> i32 {
+        FOOTER_HEIGHT
+    }
+
+    /// Quick-action button rects `[x, y, w, h]` in panel-local coordinates: `(up, home, hidden)`.
+    pub fn header_button_rects(&self) -> ([i32; 4], [i32; 4], [i32; 4]) {
+        let w = self.geometry[2];
+        let btn_y = 10;
+        let btn_h = 22;
+        let hid_w = 64;
+        let home_w = 48;
+        let up_w = 38;
+        let hid_x = w - 14 - hid_w;
+        let home_x = hid_x - 6 - home_w;
+        let up_x = home_x - 6 - up_w;
+        (
+            [up_x, btn_y, up_w, btn_h],
+            [home_x, btn_y, home_w, btn_h],
+            [hid_x, btn_y, hid_w, btn_h],
+        )
+    }
+
+    /// Footer action button rects `[x, y, w, h]` in panel-local coordinates: `(cancel, confirm)`.
+    pub fn footer_button_rects(&self) -> ([i32; 4], [i32; 4]) {
+        let w = self.geometry[2];
+        let h = self.geometry[3];
+        let btn_y = h - 38;
+        let btn_h = 26;
+        let confirm_w = if self.directory_mode { 116 } else { 88 };
+        let cancel_w = 78;
+        let confirm_x = w - 14 - confirm_w;
+        let cancel_x = confirm_x - 8 - cancel_w;
+        (
+            [cancel_x, btn_y, cancel_w, btn_h],
+            [confirm_x, btn_y, confirm_w, btn_h],
+        )
+    }
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<FilePickerHit> {
+        let [px, py, pw, ph] = self.geometry;
+        let lx = x as i32 - px;
+        let ly = y as i32 - py;
+        if lx < 0 || ly < 0 || lx >= pw || ly >= ph {
+            return None;
+        }
+        let in_r = |r: [i32; 4]| lx >= r[0] && lx < r[0] + r[2] && ly >= r[1] && ly < r[1] + r[3];
+
+        let (up_r, home_r, hid_r) = self.header_button_rects();
+        if in_r(up_r) {
+            return Some(FilePickerHit::UpBtn);
+        }
+        if in_r(home_r) {
+            return Some(FilePickerHit::HomeBtn);
+        }
+        if in_r(hid_r) {
+            return Some(FilePickerHit::HiddenBtn);
+        }
+
+        // Breadcrumb bar: y in [38, 62)
+        if ly >= 38 && ly < 62 && lx >= 14 && lx < pw - 14 {
+            let mut cx = 18;
+            let crumbs = self.breadcrumbs();
+            let skip = crumbs.len().saturating_sub(5);
+            for (i, (label, path)) in crumbs.iter().skip(skip).enumerate() {
+                if i > 0 {
+                    cx += 14;
+                }
+                let seg_w = (label.chars().count().min(16) as i32) * 6 + 12;
+                if lx >= cx && lx < cx + seg_w {
+                    return Some(FilePickerHit::Breadcrumb(path.clone()));
+                }
+                cx += seg_w;
+            }
+        }
+
+        // Filter bar: y in [68, 96)
+        if ly >= 68 && ly < 96 && lx >= 14 && lx < pw - 14 {
+            return Some(FilePickerHit::FilterBar);
+        }
+
+        // File list rows
+        let list_y = HEADER_HEIGHT;
+        let (start, count) = self.visible_window();
+        if ly >= list_y && ly < list_y + (count as i32) * ROW_HEIGHT && lx >= 12 && lx < pw - 12 {
+            let rel = ((ly - list_y) / ROW_HEIGHT) as usize;
+            if rel < count {
+                return Some(FilePickerHit::Row(start + rel));
+            }
+        }
+
+        let (cancel_r, confirm_r) = self.footer_button_rects();
+        if in_r(cancel_r) {
+            return Some(FilePickerHit::CancelBtn);
+        }
+        if in_r(confirm_r) {
+            return Some(FilePickerHit::ConfirmBtn);
+        }
+
+        if self.save_mode && ly >= ph - FOOTER_HEIGHT && ly < ph - 42 && lx >= 14 && lx < pw - 14 {
+            return Some(FilePickerHit::FilenameBar);
+        }
+
+        Some(FilePickerHit::Inside)
     }
 }
 
@@ -268,5 +507,38 @@ mod tests {
         fp.select_directory();
         assert!(!fp.visible);
         assert!(fp.pending_result.as_ref().unwrap().as_ref().unwrap()[0].starts_with("file:///"));
+    }
+
+    #[test]
+    fn save_mode_empty_filename_never_returns_bare_directory() {
+        let mut fp = FilePickerState::new(1920, 1080);
+        // Even if directory_mode was somehow set alongside save_mode, empty filename must not return a dir.
+        fp.open("Save As", true, true, Some("/tmp"), None, 1920, 1080);
+        fp.entries.clear();
+        fp.confirm();
+        assert!(fp.visible);
+        assert!(fp.pending_result.is_none());
+
+        fp.select_directory();
+        assert!(fp.visible);
+        assert!(fp.pending_result.is_none());
+    }
+
+    #[test]
+    fn save_mode_navigation_preserves_filename_and_separates_list_vs_save_focus() {
+        let mut fp = FilePickerState::new(1920, 1080);
+        fp.open("Save As", true, false, Some("/tmp"), Some("sonic.bin"), 1920, 1080);
+        assert_eq!(fp.focus, PickerFocus::Filename);
+
+        // Moving selection switches focus to List so Enter on a dir navigates instead of saving.
+        fp.move_selection(0);
+        assert_eq!(fp.focus, PickerFocus::List);
+
+        // Toggle back to Filename and confirm saves /tmp/sonic.bin.
+        fp.toggle_focus();
+        assert_eq!(fp.focus, PickerFocus::Filename);
+        fp.confirm();
+        assert!(!fp.visible);
+        assert_eq!(fp.pending_result, Some(Ok(vec!["file:///tmp/sonic.bin".to_string()])));
     }
 }

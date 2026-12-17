@@ -193,7 +193,7 @@ pub const IDLE_DIM_SECS: u64 = 180;
 /// Seconds of inactivity before powering off display via DPMS (`0` disables).
 pub const IDLE_DPMS_SECS: u64 = 300;
 /// Seconds of inactivity before engaging the native lockscreen (`0` disables).
-pub const IDLE_LOCK_SECS: u64 = 300;
+pub const IDLE_LOCK_SECS: u64 = 600;
 /// Seconds of inactivity before suspending (`0` disables).
 pub const IDLE_SUSPEND_SECS: u64 = 900;
 /// Default Night Light color temperature in Kelvin (`2500..=6500`).

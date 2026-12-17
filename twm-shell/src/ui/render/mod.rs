@@ -262,6 +262,9 @@ pub(crate) fn render_foreground_overlays(
             key = hash_i32(key, fh);
             key = hash_u32(key, state.file_picker.selected_index as u32);
             key = hash_u32(key, state.file_picker.save_mode as u32);
+            key = hash_u32(key, state.file_picker.directory_mode as u32);
+            key = hash_u32(key, state.file_picker.show_hidden as u32);
+            key = hash_u32(key, state.file_picker.focus as u32);
             key = hash_bytes(key, state.file_picker.current_dir.as_bytes());
             key = hash_bytes(key, state.file_picker.query.as_bytes());
             key = hash_bytes(key, state.file_picker.filename.as_bytes());
@@ -325,6 +328,7 @@ pub(crate) fn render_foreground_overlays(
             key = hash_i32(key, nh);
             key = hash_u32(key, state.network_popup.wifi_enabled as u32);
             key = hash_u32(key, state.network_popup.refreshing as u32);
+            key = hash_u32(key, state.network_popup.selected_index as u32);
             key = hash_u32(key, state.network_popup.networks.len() as u32);
             for n in state.network_popup.networks.iter().take(7) {
                 key = hash_bytes(key, n.ssid.as_bytes());

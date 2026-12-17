@@ -55,9 +55,9 @@ impl DockState {
     /// Recompute centered dock geometry for `tray_count` tray items.
     pub fn reposition_for_tray(&mut self, tray_count: usize, screen_w: i32, screen_h: i32) {
         let slots = tray_count.max(1) as i32;
-        let ideal_width = DOCK_PAD_X * 2 + slots * 124;
-        let width = ideal_width.clamp(160, screen_w.max(1));
-        let height = 54.min(screen_h.max(1));
+        let ideal_width = DOCK_PAD_X * 2 + slots * 152;
+        let width = ideal_width.clamp(180, screen_w.max(1));
+        let height = 56.min(screen_h.max(1));
         let x = ((screen_w - width) / 2).max(0);
         let y = (screen_h - height - DOCK_BOTTOM_MARGIN).max(0);
         self.geometry = [x, y, width, height];

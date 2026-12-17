@@ -99,6 +99,30 @@ pub fn process_key_event(
         }
         return true;
     }
+    if state.network_popup.visible {
+        if let Some(step) = overlay_nav_step(&key, modifiers) {
+            state.network_popup.move_selection(step.into());
+            return true;
+        }
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => state.network_popup.hide(),
+            "return" | "enter" if modifiers == KeyModifiers::NONE => {
+                let idx = state.network_popup.selected_index;
+                state.network_popup.connect_selected(idx);
+            }
+            "r" if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::CTRL => {
+                state.network_popup.request_rescan();
+            }
+            "f5" if modifiers == KeyModifiers::NONE => {
+                state.network_popup.request_rescan();
+            }
+            "t" | "space" if modifiers == KeyModifiers::NONE => {
+                state.network_popup.toggle_wifi();
+            }
+            _ => {}
+        }
+        return true;
+    }
     if state.volume_popup.visible && modifiers == KeyModifiers::NONE {
         match key.as_str() {
             "escape" => {
@@ -199,12 +223,14 @@ pub fn process_key_event(
         }
         match key.as_str() {
             "escape" if modifiers == KeyModifiers::NONE => state.file_picker.cancel(),
+            "tab" if modifiers == KeyModifiers::NONE => state.file_picker.toggle_focus(),
             "backspace" if modifiers == KeyModifiers::NONE => state.file_picker.backspace(),
             "h" if modifiers == KeyModifiers::CTRL => state.file_picker.toggle_hidden(),
+            "s" if modifiers == KeyModifiers::CTRL => state.file_picker.confirm_primary_action(),
             "return" | "enter"
                 if modifiers == KeyModifiers::CTRL || modifiers == KeyModifiers::SHIFT =>
             {
-                state.file_picker.select_directory();
+                state.file_picker.confirm_primary_action();
             }
             "return" | "enter" if modifiers == KeyModifiers::NONE => state.file_picker.confirm(),
             _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
@@ -408,7 +434,13 @@ pub fn process_key_event(
             needs_relayout = false;
         }
         "i" if exact(KeyModifiers::LOGO) => {
-            run_terminal("nmtui");
+            let was = state.network_popup.visible;
+            state.hide_bar_popups();
+            if !was {
+                let [ow, _] = state.output_size;
+                let bh = crate::config::BAR_HEIGHT as i32;
+                state.network_popup.toggle(ow, bh);
+            }
             needs_relayout = false;
         }
         "i" if exact(KeyModifiers::LOGO_SHIFT) => {
@@ -1743,5 +1775,23 @@ mod tests {
 
         execute_sysmenu_action(&mut state, &observer, "clipmenu");
         assert!(state.clipboard.visible);
+    }
+
+    #[test]
+    fn super_i_toggles_builtin_network_popup() {
+        let (mut state, observer) = state_with_windows();
+        assert!(!state.network_popup.visible);
+
+        assert!(process_key_event(&mut state, &observer, "i", KeyModifiers::LOGO));
+        assert!(state.network_popup.visible);
+        assert!(state.network_popup.refreshing);
+
+        state.network_popup.refreshing = false;
+        assert!(process_key_event(&mut state, &observer, "r", KeyModifiers::NONE));
+        assert!(state.network_popup.refreshing);
+        assert!(state.network_popup.rescan_requested);
+
+        assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
+        assert!(!state.network_popup.visible);
     }
 }

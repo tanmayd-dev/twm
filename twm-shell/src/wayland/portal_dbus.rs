@@ -79,15 +79,20 @@ fn handle_portal_call(
             let _app_id = cur.read_string();
             let _parent_window = cur.read_string();
             let title = cur.read_string().unwrap_or_default();
-            let directory_mode = msg
-                .body
-                .windows(10)
-                .any(|w| w == b"directory\0");
+            let opts = parse_file_chooser_options(&mut cur);
+            let directory_mode = !save_mode && opts.directory;
 
             if let Ok(mut s) = shell_state.lock() {
                 let [ow, oh] = s.output_size;
-                s.file_picker
-                    .open(&title, save_mode, directory_mode, None, None, ow, oh);
+                s.file_picker.open(
+                    &title,
+                    save_mode,
+                    directory_mode,
+                    opts.initial_dir.as_deref(),
+                    opts.initial_name.as_deref(),
+                    ow,
+                    oh,
+                );
                 s.wake_compositor();
             }
 
@@ -202,5 +207,305 @@ fn handle_portal_call(
             "org.freedesktop.DBus.Error.UnknownMethod",
             "Unknown portal method",
         ),
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FileChooserOptions {
+    directory: bool,
+    initial_dir: Option<String>,
+    initial_name: Option<String>,
+}
+
+fn align_up_pos(pos: usize, align: usize) -> usize {
+    (pos + align - 1) & !(align - 1)
+}
+
+fn read_ay_string(cur: &mut Cursor<'_>, end: usize) -> Option<String> {
+    let byte_len = cur.read_u32()? as usize;
+    if cur.pos + byte_len > end {
+        return None;
+    }
+    let bytes = &cur.buf[cur.pos..cur.pos + byte_len];
+    cur.pos += byte_len;
+    let trimmed = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+    let s = String::from_utf8_lossy(trimmed).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn dbus_type_align(sig: &str) -> usize {
+    match sig.as_bytes().first().copied() {
+        Some(b'(' | b'{' | b'x' | b't' | b'd') => 8,
+        Some(b'b' | b'i' | b'u' | b's' | b'o' | b'a') => 4,
+        Some(b'n' | b'q') => 2,
+        _ => 1,
+    }
+}
+
+fn split_complete_type(sig: &str) -> (&str, &str) {
+    let bytes = sig.as_bytes();
+    if bytes.is_empty() {
+        return ("", "");
+    }
+    match bytes[0] {
+        b'a' => {
+            let (elem, rest) = split_complete_type(&sig[1..]);
+            let len = 1 + elem.len();
+            (&sig[..len], rest)
+        }
+        b'(' | b'{' => {
+            let open = bytes[0];
+            let close = if open == b'(' { b')' } else { b'}' };
+            let mut depth = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == open {
+                    depth += 1;
+                } else if b == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (&sig[..=i], &sig[i + 1..]);
+                    }
+                }
+            }
+            (sig, "")
+        }
+        _ => (&sig[..1], &sig[1..]),
+    }
+}
+
+fn skip_dbus_value(cur: &mut Cursor<'_>, sig: &str, end: usize) -> bool {
+    match sig {
+        "b" | "i" | "u" => cur.read_u32().is_some(),
+        "y" => {
+            if cur.pos + 1 <= end {
+                cur.pos += 1;
+                true
+            } else {
+                false
+            }
+        }
+        "n" | "q" => {
+            cur.pos = align_up_pos(cur.pos, 2);
+            if cur.pos + 2 <= end {
+                cur.pos += 2;
+                true
+            } else {
+                false
+            }
+        }
+        "x" | "t" | "d" => {
+            cur.pos = align_up_pos(cur.pos, 8);
+            if cur.pos + 8 <= end {
+                cur.pos += 8;
+                true
+            } else {
+                false
+            }
+        }
+        "s" | "o" => cur.read_string().is_some(),
+        "g" => {
+            if cur.pos < end {
+                let len = cur.buf[cur.pos] as usize;
+                if cur.pos + 1 + len + 1 <= end {
+                    cur.pos += 1 + len + 1;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        _ if sig.starts_with('a') => {
+            let Some(byte_len) = cur.read_u32() else {
+                return false;
+            };
+            let elem_align = dbus_type_align(&sig[1..]);
+            cur.pos = align_up_pos(cur.pos, elem_align);
+            if cur.pos + byte_len as usize <= end {
+                cur.pos += byte_len as usize;
+                true
+            } else {
+                false
+            }
+        }
+        _ if sig.starts_with('(') && sig.ends_with(')') => {
+            cur.pos = align_up_pos(cur.pos, 8);
+            let mut rest = &sig[1..sig.len() - 1];
+            while !rest.is_empty() {
+                let (field, next) = split_complete_type(rest);
+                if field.is_empty() || !skip_dbus_value(cur, field, end) {
+                    return false;
+                }
+                rest = next;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn apply_current_path(opts: &mut FileChooserOptions, raw: &str) {
+    let path_str = raw.strip_prefix("file://").unwrap_or(raw).trim();
+    if path_str.is_empty() {
+        return;
+    }
+    let p = std::path::Path::new(path_str);
+    if p.is_dir() {
+        opts.initial_dir = Some(path_str.to_string());
+        return;
+    }
+    if let Some(parent) = p.parent() {
+        let parent_str = parent.to_string_lossy();
+        if !parent_str.is_empty() {
+            opts.initial_dir = Some(parent_str.into_owned());
+        }
+    }
+    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+        if !name.is_empty() {
+            opts.initial_name = Some(name.to_string());
+        }
+    }
+}
+
+fn parse_file_chooser_options(cur: &mut Cursor<'_>) -> FileChooserOptions {
+    let mut opts = FileChooserOptions::default();
+    let Some(byte_len) = cur.read_u32() else {
+        return opts;
+    };
+    cur.pos = align_up_pos(cur.pos, 8);
+    let end = (cur.pos + byte_len as usize).min(cur.buf.len());
+    while cur.pos < end {
+        cur.pos = align_up_pos(cur.pos, 8);
+        if cur.pos >= end {
+            break;
+        }
+        let Some(key) = cur.read_string() else {
+            break;
+        };
+        if cur.pos >= end {
+            break;
+        }
+        let sig_len = cur.buf[cur.pos] as usize;
+        cur.pos += 1;
+        if cur.pos + sig_len + 1 > end {
+            break;
+        }
+        let sig = std::str::from_utf8(&cur.buf[cur.pos..cur.pos + sig_len]).unwrap_or("");
+        cur.pos += sig_len + 1;
+
+        match (key.as_str(), sig) {
+            ("directory", "b") => {
+                if let Some(v) = cur.read_u32() {
+                    opts.directory = v != 0;
+                } else {
+                    break;
+                }
+            }
+            ("current_name", "s") => {
+                if let Some(s) = cur.read_string() {
+                    if !s.trim().is_empty() {
+                        opts.initial_name = Some(s);
+                    }
+                } else {
+                    break;
+                }
+            }
+            ("current_folder", "ay") => {
+                if let Some(s) = read_ay_string(cur, end) {
+                    opts.initial_dir = Some(s);
+                } else {
+                    break;
+                }
+            }
+            ("current_file" | "current", "ay") => {
+                if let Some(s) = read_ay_string(cur, end) {
+                    apply_current_path(&mut opts, &s);
+                } else {
+                    break;
+                }
+            }
+            ("current_file" | "current", "s") => {
+                if let Some(s) = cur.read_string() {
+                    apply_current_path(&mut opts, &s);
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                if !skip_dbus_value(cur, sig, end) {
+                    break;
+                }
+            }
+        }
+    }
+    opts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_variant_s(buf: &mut Vec<u8>, s: &str) {
+        buf.push(1);
+        buf.push(b's');
+        buf.push(0);
+        write_string(buf, s);
+    }
+
+    fn write_variant_b(buf: &mut Vec<u8>, v: bool) {
+        buf.push(1);
+        buf.push(b'b');
+        buf.push(0);
+        align_buf(buf, 4);
+        buf.extend_from_slice(&(u32::from(v)).to_le_bytes());
+    }
+
+    fn write_variant_ay(buf: &mut Vec<u8>, bytes: &[u8]) {
+        buf.push(2);
+        buf.extend_from_slice(b"ay\0");
+        write_array(buf, 1, bytes);
+    }
+
+    #[test]
+    fn parse_save_file_options_extracts_folder_name_and_current_uri() {
+        let mut dict = Vec::new();
+        // Entry 1: current_folder = b"/tmp\0"
+        align_buf(&mut dict, 8);
+        write_string(&mut dict, "current_folder");
+        write_variant_ay(&mut dict, b"/tmp\0");
+        // Entry 2: current_name = "sonic.bin"
+        align_buf(&mut dict, 8);
+        write_string(&mut dict, "current_name");
+        write_variant_s(&mut dict, "sonic.bin");
+        // Entry 3: directory = true (ignored for SaveFile)
+        align_buf(&mut dict, 8);
+        write_string(&mut dict, "directory");
+        write_variant_b(&mut dict, true);
+
+        let mut body = Vec::new();
+        write_array(&mut body, 8, &dict);
+
+        let mut cur = Cursor::new(&body, true);
+        let opts = parse_file_chooser_options(&mut cur);
+        assert_eq!(opts.initial_dir.as_deref(), Some("/tmp"));
+        assert_eq!(opts.initial_name.as_deref(), Some("sonic.bin"));
+        assert!(opts.directory);
+
+        // Also verify `current=file:///tmp/name.zip` splits into dir + filename.
+        let mut dict2 = Vec::new();
+        align_buf(&mut dict2, 8);
+        write_string(&mut dict2, "current");
+        write_variant_s(&mut dict2, "file:///tmp/name.zip");
+        let mut body2 = Vec::new();
+        write_array(&mut body2, 8, &dict2);
+        let mut cur2 = Cursor::new(&body2, true);
+        let opts2 = parse_file_chooser_options(&mut cur2);
+        assert_eq!(opts2.initial_dir.as_deref(), Some("/tmp"));
+        assert_eq!(opts2.initial_name.as_deref(), Some("name.zip"));
     }
 }

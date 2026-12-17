@@ -36,6 +36,8 @@ pub struct NetworkPopupState {
     pub geometry: [i32; 4],
     #[serde(default)]
     pub refreshing: bool,
+    #[serde(skip)]
+    pub rescan_requested: bool,
 }
 
 impl Default for NetworkPopupState {
@@ -47,6 +49,7 @@ impl Default for NetworkPopupState {
             selected_index: 0,
             geometry: [1280, 28, POPUP_WIDTH, 180],
             refreshing: false,
+            rescan_requested: false,
         }
     }
 }
@@ -56,8 +59,25 @@ impl NetworkPopupState {
         self.visible = !self.visible;
         if self.visible {
             self.refreshing = true;
+            self.rescan_requested = false;
+            self.selected_index = 0;
             self.reposition(output_w, bar_h);
         }
+    }
+
+    pub fn request_rescan(&mut self) {
+        self.refreshing = true;
+        self.rescan_requested = true;
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let len = self.networks.len().min(7);
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        let cur = self.selected_index.min(len - 1) as isize;
+        self.selected_index = (cur + delta).rem_euclid(len as isize) as usize;
     }
 
     pub fn hide(&mut self) {
@@ -73,9 +93,15 @@ impl NetworkPopupState {
     }
 
     pub fn refresh(&mut self) {
-        let (enabled, list) = query_wifi_state();
+        let rescan = std::mem::take(&mut self.rescan_requested);
+        let (enabled, list) = query_wifi_state(rescan);
         self.wifi_enabled = enabled;
         self.networks = list;
+        if !self.networks.is_empty() {
+            self.selected_index = self.selected_index.min(self.networks.len().min(7) - 1);
+        } else {
+            self.selected_index = 0;
+        }
         self.refreshing = false;
     }
 
@@ -106,6 +132,9 @@ impl NetworkPopupState {
             return None;
         }
         if (y as i32) < gy + 42 {
+            if (x as i32) >= gx + gw - 78 {
+                return Some(NetworkHit::Rescan);
+            }
             return Some(NetworkHit::ToggleRadio);
         }
         let idx = ((y as i32 - (gy + 42)) / ROW_HEIGHT) as usize;
@@ -120,6 +149,7 @@ impl NetworkPopupState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkHit {
     ToggleRadio,
+    Rescan,
     Connect(usize),
     Panel,
 }
@@ -226,7 +256,7 @@ pub enum BtHit {
     Panel,
 }
 
-fn query_wifi_state() -> (bool, Vec<WifiNetwork>) {
+fn query_wifi_state(rescan: bool) -> (bool, Vec<WifiNetwork>) {
     let mut enabled = true;
     if let Ok(out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
         let s = String::from_utf8_lossy(&out.stdout);
@@ -236,10 +266,11 @@ fn query_wifi_state() -> (bool, Vec<WifiNetwork>) {
         return (false, Vec::new());
     }
     let mut list = Vec::new();
-    if let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
-        .output()
-    {
+    let mut args = vec!["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"];
+    if rescan {
+        args.extend(["--rescan", "yes"]);
+    }
+    if let Ok(out) = Command::new("nmcli").args(&args).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             let parts: Vec<&str> = line.split(':').collect();
@@ -306,12 +337,25 @@ pub fn spawn_wifi_refresh(
     {
         return;
     }
+    let rescan = shell_state
+        .lock()
+        .ok()
+        .map(|mut shell| std::mem::take(&mut shell.network_popup.rescan_requested))
+        .unwrap_or(false);
     std::thread::spawn(move || {
         let _guard = ResetFlag(&WIFI_REFRESHING);
-        let (enabled, list) = query_wifi_state();
+        let (enabled, list) = query_wifi_state(rescan);
         if let Ok(mut shell) = shell_state.lock() {
             shell.network_popup.wifi_enabled = enabled;
             shell.network_popup.networks = list;
+            if !shell.network_popup.networks.is_empty() {
+                shell.network_popup.selected_index = shell
+                    .network_popup
+                    .selected_index
+                    .min(shell.network_popup.networks.len().min(7) - 1);
+            } else {
+                shell.network_popup.selected_index = 0;
+            }
             shell.network_popup.refreshing = false;
             shell.network_popup.reposition(output_w, bar_h);
             shell.wake_compositor();
@@ -361,8 +405,9 @@ mod tests {
             secured: true,
         });
         net.reposition(1920, 24);
-        let [gx, gy, _, _] = net.geometry;
+        let [gx, gy, gw, _] = net.geometry;
         assert_eq!(net.hit_test((gx + 20) as f64, (gy + 20) as f64), Some(NetworkHit::ToggleRadio));
+        assert_eq!(net.hit_test((gx + gw - 30) as f64, (gy + 20) as f64), Some(NetworkHit::Rescan));
         assert_eq!(net.hit_test((gx + 20) as f64, (gy + 50) as f64), Some(NetworkHit::Connect(0)));
     }
 }

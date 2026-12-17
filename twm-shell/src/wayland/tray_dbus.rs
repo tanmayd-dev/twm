@@ -31,9 +31,17 @@ pub(super) fn spawn_tray_watcher(shell_state: Arc<Mutex<ShellState>>) {
         .ok();
 }
 
-/// Activate a tray item on click: tries `Activate(x, y)`, and falls back to `ContextMenu(x, y)` /
-/// `SecondaryActivate(x, y)` if the item is menu-only or rejects `Activate`.
-pub fn activate_tray_item_async(service: String, path: String, x: i32, y: i32) {
+/// Activate a tray item on click:
+/// - Left click (`0x110`): `Activate(x, y)` (or `ContextMenu` if `ItemIsMenu`), with fallback.
+/// - Right click (`0x111`): `ContextMenu(x, y)`, falling back to `Activate` / `SecondaryActivate`.
+/// - Middle click (`0x112`): `SecondaryActivate(x, y)`, falling back to `Activate` / `ContextMenu`.
+pub fn activate_tray_item_async(
+    service: String,
+    path: String,
+    x: i32,
+    y: i32,
+    button_code: u32,
+) {
     std::thread::spawn(move || {
         let Some(addr) = session_bus_path() else {
             return;
@@ -42,22 +50,24 @@ pub fn activate_tray_item_async(service: String, path: String, x: i32, y: i32) {
             return;
         };
 
-        let is_menu = query_sni_bool_prop(&mut stream, &mut serial, &service, &path, "ItemIsMenu")
-            .unwrap_or(false);
-        let primary = if is_menu { "ContextMenu" } else { "Activate" };
+        let methods: [&str; 3] = match button_code {
+            0x111 => ["ContextMenu", "Activate", "SecondaryActivate"],
+            0x112 => ["SecondaryActivate", "Activate", "ContextMenu"],
+            _ => {
+                let is_menu =
+                    query_sni_bool_prop(&mut stream, &mut serial, &service, &path, "ItemIsMenu")
+                        .unwrap_or(false);
+                if is_menu {
+                    ["ContextMenu", "Activate", "SecondaryActivate"]
+                } else {
+                    ["Activate", "ContextMenu", "SecondaryActivate"]
+                }
+            }
+        };
 
-        if call_sni_xy(&mut stream, &mut serial, &service, &path, primary, x, y).is_err() {
-            let fallback = if is_menu { "Activate" } else { "ContextMenu" };
-            if call_sni_xy(&mut stream, &mut serial, &service, &path, fallback, x, y).is_err() {
-                let _ = call_sni_xy(
-                    &mut stream,
-                    &mut serial,
-                    &service,
-                    &path,
-                    "SecondaryActivate",
-                    x,
-                    y,
-                );
+        for method in methods {
+            if call_sni_xy(&mut stream, &mut serial, &service, &path, method, x, y).is_ok() {
+                break;
             }
         }
     });
@@ -122,7 +132,7 @@ fn query_sni_string_prop(
         return None;
     }
     let sig_len = reply.body[0] as usize;
-    let val_start = 1 + sig_len + 1;
+    let val_start = align_up_local(1 + sig_len + 1, 4);
     if val_start >= reply.body.len() {
         return None;
     }
@@ -169,6 +179,122 @@ fn align_up_local(pos: usize, align: usize) -> usize {
     (pos + align - 1) & !(align - 1)
 }
 
+fn query_connection_pid(
+    stream: &mut std::os::unix::net::UnixStream,
+    serial: &mut u32,
+    service: &str,
+) -> Option<u32> {
+    let call_serial = *serial;
+    *serial += 1;
+    let mut body = Vec::new();
+    write_string(&mut body, service);
+    let msg = build_method_call(
+        call_serial,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetConnectionUnixProcessID",
+        "s",
+        &body,
+    );
+    stream.write_all(&msg).ok()?;
+    let reply = read_method_reply(stream, call_serial).ok()?;
+    if reply.msg_type != DBUS_TYPE_METHOD_RETURN || reply.body.len() < 4 {
+        return None;
+    }
+    let mut cur = Cursor::new(&reply.body, reply.le);
+    cur.read_u32()
+}
+
+fn proc_name_for_pid(pid: u32) -> Option<String> {
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        let trimmed = comm.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let first = cmdline.split(|&b| b == 0).next().unwrap_or(&[]);
+        let s = String::from_utf8_lossy(first);
+        let base = s.rsplit('/').next().unwrap_or("").trim();
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
+}
+
+fn is_generic_sni_name(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.starts_with(':') || t.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower == "statusnotifieritem"
+        || lower.starts_with("org.kde.statusnotifieritem")
+        || lower == "statusnotifier"
+        || lower == "tray"
+        || lower == "menu"
+}
+
+fn format_tray_label(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "org.kde.",
+        "org.gnome.",
+        "org.freedesktop.",
+        "com.",
+        "io.",
+        "net.",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    if let Some(last) = s.rsplit('.').next() {
+        if !last.is_empty() && !last.chars().all(|c| c.is_ascii_digit()) {
+            s = last;
+        }
+    }
+    for suffix in ["-applet", "_applet", "-tray", "_tray", ".exe"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            if !rest.is_empty() {
+                s = rest;
+            }
+        }
+    }
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c == '-' || c == '_' { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "Tray".to_string();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {
+            let mut out = String::new();
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars.take(15));
+            out
+        }
+        _ => trimmed.chars().take(16).collect(),
+    }
+}
+
+fn initial_tray_label(service: &str, path: &str) -> String {
+    if !is_generic_sni_name(service) {
+        return format_tray_label(service);
+    }
+    for seg in path.split('/').rev() {
+        if !is_generic_sni_name(seg) {
+            return format_tray_label(seg);
+        }
+    }
+    "Tray".to_string()
+}
+
 fn resolve_tray_label_async(
     service: String,
     path: String,
@@ -181,10 +307,26 @@ fn resolve_tray_label_async(
         let Ok((mut stream, mut serial)) = connect_and_hello(&addr) else {
             return;
         };
-        let resolved = query_sni_string_prop(&mut stream, &mut serial, &service, &path, "Title")
-            .or_else(|| query_sni_string_prop(&mut stream, &mut serial, &service, &path, "Id"));
+        let mut candidates = Vec::new();
+        if let Some(v) = query_sni_string_prop(&mut stream, &mut serial, &service, &path, "Title") {
+            candidates.push(v);
+        }
+        if let Some(v) = query_sni_string_prop(&mut stream, &mut serial, &service, &path, "Id") {
+            candidates.push(v);
+        }
+        if let Some(v) = query_sni_string_prop(&mut stream, &mut serial, &service, &path, "IconName") {
+            candidates.push(v);
+        }
+        let resolved = candidates
+            .into_iter()
+            .find(|c| !is_generic_sni_name(c))
+            .or_else(|| {
+                query_connection_pid(&mut stream, &mut serial, &service)
+                    .and_then(proc_name_for_pid)
+                    .filter(|c| !is_generic_sni_name(c))
+            });
         if let Some(raw_label) = resolved {
-            let clean: String = raw_label.trim().chars().take(12).collect();
+            let clean = format_tray_label(&raw_label);
             if !clean.is_empty() {
                 if let Ok(mut s) = shell_state.lock() {
                     if let Some(item) = s
@@ -258,13 +400,7 @@ fn handle_call(
                 (arg, "/StatusNotifierItem".to_string())
             };
             if !service.is_empty() {
-                let fallback_label = service
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(&service)
-                    .chars()
-                    .take(10)
-                    .collect::<String>();
+                let fallback_label = initial_tray_label(&service, &path);
                 let mut added = false;
                 if let Ok(mut s) = shell_state.lock() {
                     if !s
@@ -278,6 +414,9 @@ fn handle_call(
                             path: path.clone(),
                             label: fallback_label,
                         });
+                        let cnt = s.bar.tray_items.len();
+                        let [ow, oh] = s.output_size;
+                        s.dock.reposition_for_tray(cnt, ow, oh);
                         s.wake_compositor();
                         added = true;
                     }

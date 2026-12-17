@@ -267,7 +267,7 @@ pub struct WaylandState {
     #[allow(dead_code)]
     pub(crate) key_dispatch:
         fn(&mut ShellState, &Arc<ObserverHub>, &str, crate::input::KeyModifiers) -> bool,
-    pub(crate) ui_click_dispatch: fn(&mut WaylandState, f64, f64) -> bool,
+    pub(crate) ui_click_dispatch: fn(&mut WaylandState, f64, f64, u32) -> bool,
     pub(crate) ui_hover_dispatch: fn(&mut WaylandState, f64, f64),
 }
 
@@ -406,39 +406,39 @@ impl WaylandState {
                 );
             }
             InputEvent::PointerAxis { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 forward_pointer_axis::<LibinputInputBackend>(self, event);
             }
             InputEvent::GestureSwipeBegin { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 handle_gesture_swipe_begin::<LibinputInputBackend>(self, event);
             }
             InputEvent::GestureSwipeUpdate { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 handle_gesture_swipe_update::<LibinputInputBackend>(self, event);
             }
             InputEvent::GestureSwipeEnd { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 handle_gesture_swipe_end::<LibinputInputBackend>(self, event);
             }
             InputEvent::GesturePinchBegin { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 forward_gesture_pinch_begin::<LibinputInputBackend>(self, event);
             }
             InputEvent::GesturePinchUpdate { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 forward_gesture_pinch_update::<LibinputInputBackend>(self, event);
             }
             InputEvent::GesturePinchEnd { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 forward_gesture_pinch_end::<LibinputInputBackend>(self, event);
             }
             InputEvent::GestureHoldBegin { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 forward_gesture_hold_begin::<LibinputInputBackend>(self, event);
             }
             InputEvent::GestureHoldEnd { event } => {
-                self.idle_notifier_state.notify_activity(&self.seat);
+                self.record_user_activity();
                 forward_gesture_hold_end::<LibinputInputBackend>(self, event);
             }
             _ => {}
@@ -879,7 +879,12 @@ impl WaylandState {
             {
                 return;
             }
-            let handled = (self.ui_click_dispatch)(self, self.pointer_location.x, self.pointer_location.y);
+            let handled = (self.ui_click_dispatch)(
+                self,
+                self.pointer_location.x,
+                self.pointer_location.y,
+                button_code,
+            );
             if handled {
                 self.sync_seat_focus();
                 return;
@@ -980,13 +985,10 @@ impl WaylandState {
         if self.physical.is_none() {
             return;
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = crate::power::idle::monotonic_now_ms();
         let actions = if let Ok(mut s) = self.shell_state.lock() {
             let act = s.idle.record_activity(now_ms);
-            if act.undim {
+            if act.undim || act.dpms_on {
                 if let Some(prev) = s.idle.saved_brightness.take() {
                     s.brightness_popup.set_brightness(prev);
                 }
@@ -1321,7 +1323,7 @@ impl WaylandState {
         focused
     }
 
-    fn handle_ui_click(&mut self, x: f64, y: f64) -> bool {
+    fn handle_ui_click(&mut self, x: f64, y: f64, button_code: u32) -> bool {
         // Allow active overlay layer-shell surfaces (e.g. slurp) to receive clicks even when menus are open.
         let has_overlay_layer = {
             let map = layer_map_for_output(&self.output);
@@ -1465,10 +1467,22 @@ impl WaylandState {
                     use crate::ui::net_bt::NetworkHit;
                     match hit {
                         NetworkHit::ToggleRadio => shell.network_popup.toggle_wifi(),
+                        NetworkHit::Rescan => {
+                            shell.network_popup.request_rescan();
+                            refresh_wifi = true;
+                        }
                         NetworkHit::Connect(idx) => shell.network_popup.connect_selected(idx),
                         NetworkHit::Panel => {}
                     }
                     self.needs_render = true;
+                    drop(shell);
+                    if refresh_wifi {
+                        crate::ui::net_bt::spawn_wifi_refresh(
+                            std::sync::Arc::clone(&self.shell_state),
+                            output_width,
+                            bh,
+                        );
+                    }
                     return true;
                 } else {
                     shell.network_popup.hide();
@@ -1536,6 +1550,44 @@ impl WaylandState {
                     }
                 } else {
                     shell.sysmenu.hide();
+                }
+                self.needs_render = true;
+                return true;
+            }
+            if shell.file_picker.visible {
+                use crate::ui::file_picker::{FilePickerHit, PickerFocus};
+                match shell.file_picker.hit_test(x, y) {
+                    Some(FilePickerHit::Breadcrumb(path)) => shell.file_picker.navigate_to(&path),
+                    Some(FilePickerHit::UpBtn) => shell.file_picker.navigate_up(),
+                    Some(FilePickerHit::HomeBtn) => shell.file_picker.jump_home(),
+                    Some(FilePickerHit::HiddenBtn) => shell.file_picker.toggle_hidden(),
+                    Some(FilePickerHit::FilterBar) => shell.file_picker.focus = PickerFocus::List,
+                    Some(FilePickerHit::FilenameBar) => {
+                        shell.file_picker.focus = PickerFocus::Filename;
+                    }
+                    Some(FilePickerHit::Row(idx)) => {
+                        if shell.file_picker.selected_index == idx
+                            && (!shell.file_picker.save_mode
+                                || shell.file_picker.focus == PickerFocus::List)
+                        {
+                            shell.file_picker.confirm();
+                        } else {
+                            shell.file_picker.selected_index = idx;
+                            if shell.file_picker.save_mode {
+                                shell.file_picker.focus = PickerFocus::List;
+                                if let Some(entry) =
+                                    shell.file_picker.filtered_entries().get(idx).cloned()
+                                {
+                                    if !entry.is_dir {
+                                        shell.file_picker.filename = entry.name.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(FilePickerHit::CancelBtn) | None => shell.file_picker.cancel(),
+                    Some(FilePickerHit::ConfirmBtn) => shell.file_picker.confirm_primary_action(),
+                    Some(FilePickerHit::Inside) => {}
                 }
                 self.needs_render = true;
                 return true;
@@ -1687,6 +1739,20 @@ impl WaylandState {
                                         shell.night_light.toggle_popup(output_width, bh);
                                     }
                                 }
+                                Some("twm:keepawake") => {
+                                    launch = None;
+                                    shell.hide_bar_popups();
+                                    let now_ms = crate::power::idle::monotonic_now_ms();
+                                    let active = shell.idle.toggle_keep_awake(now_ms);
+                                    let text = if active { "AWAKE ON" } else { "AWAKE" };
+                                    shell.bar.push_widget(crate::ui::bar::BarWidget {
+                                        id: "twm-keepawake".to_string(),
+                                        icon: None,
+                                        text: text.to_string(),
+                                        click: Some("twm:keepawake".to_string()),
+                                    });
+                                    shell.wake_compositor();
+                                }
                                 Some("twm:wifi") => {
                                     launch = None;
                                     let was = shell.network_popup.visible;
@@ -1729,6 +1795,7 @@ impl WaylandState {
                                             path,
                                             x as i32,
                                             y as i32,
+                                            button_code,
                                         );
                                     }
                                 }
@@ -1759,6 +1826,7 @@ impl WaylandState {
                                 item.path,
                                 x as i32,
                                 y as i32,
+                                button_code,
                             );
                         }
                         shell.dock.hide();
@@ -1865,7 +1933,8 @@ impl WaylandState {
                 size.w,
                 crate::config::BAR_HEIGHT as i32,
             );
-            shell.dock.reposition(size.w, size.h);
+            let tray_cnt = shell.bar.tray_items.len();
+            shell.dock.reposition_for_tray(tray_cnt, size.w, size.h);
             let spotlight_width = 600.min(size.w.max(1));
             let spotlight_height = 320.min(size.h.max(1));
             shell.spotlight.geometry = [
@@ -2670,6 +2739,7 @@ impl WaylandServer {
                                 if let Err(error) = physical.resume() {
                                     error!("failed to resume DRM output: {error:#}");
                                 }
+                                state.record_user_activity();
                                 state.needs_render = true;
                             }
                         }
@@ -3012,16 +3082,21 @@ impl WaylandServer {
             }
         }
 
-        if self.state.physical.is_some() {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let actions = if let Ok(mut s) = self.state.shell_state.lock() {
+        if self.state.physical.as_ref().is_some_and(|p| p.is_active()) {
+            let now_ms = crate::power::idle::monotonic_now_ms();
+            self.state.idle_inhibitors.retain(|surf| surf.is_alive());
+            let mut should_suspend = false;
+            let (actions, notify_inhibited) = if let Ok(mut s) = self.state.shell_state.lock() {
                 let inhibited = !self.state.idle_inhibitors.is_empty()
                     || s.power_mode == "game";
                 s.idle.inhibited = inhibited;
+                let total_inhibited = s.idle.is_inhibited();
                 let act = s.idle.tick(now_ms);
+                if act.undim || act.dpms_on {
+                    if let Some(prev) = s.idle.saved_brightness.take() {
+                        s.brightness_popup.set_brightness(prev);
+                    }
+                }
                 if act.dim {
                     s.brightness_popup.refresh_from_system();
                     let cur = s.brightness_popup.brightness_pct;
@@ -3030,22 +3105,49 @@ impl WaylandServer {
                     s.brightness_popup.set_brightness(dimmed);
                 }
                 if act.dpms_off {
+                    if s.idle.saved_brightness.is_none() {
+                        s.brightness_popup.refresh_from_system();
+                        s.idle.saved_brightness = Some(s.brightness_popup.brightness_pct);
+                    }
                     s.brightness_popup.set_brightness(0);
                 }
-                if act.lock && !s.lockscreen.locked {
+                if act.lock && !s.lockscreen.locked && !self.state.session_locked {
                     s.lockscreen.lock();
                     self.state.needs_render = true;
                 }
-                act
+                if act.suspend {
+                    // Re-verify live status right before suspending so sleep cannot be bypassed
+                    // or triggered while inhibited, and ensure lockscreen is engaged if enabled.
+                    let currently_inhibited = s.idle.is_inhibited()
+                        || s.power_mode == "game"
+                        || !self.state.idle_inhibitors.is_empty();
+                    if !currently_inhibited {
+                        if s.idle.lock_secs > 0 && !s.lockscreen.locked && !self.state.session_locked {
+                            s.lockscreen.lock();
+                            self.state.needs_render = true;
+                        }
+                        should_suspend = true;
+                    }
+                }
+                (act, Some(total_inhibited))
             } else {
-                crate::power::idle::IdleActions::default()
+                (crate::power::idle::IdleActions::default(), None)
             };
+            if let Some(inhibited) = notify_inhibited {
+                self.state.idle_notifier_state.set_is_inhibited(inhibited);
+            }
+            if actions.dpms_on {
+                if let Some(drm) = self.state.physical.as_mut() {
+                    drm.set_dpms(true);
+                }
+                self.state.needs_render = true;
+            }
             if actions.dpms_off {
                 if let Some(drm) = self.state.physical.as_mut() {
                     drm.set_dpms(false);
                 }
             }
-            if actions.suspend {
+            if should_suspend {
                 let mut cmd = std::process::Command::new("systemctl");
                 cmd.arg("suspend");
                 crate::ui::spawn_command_bg(cmd);
