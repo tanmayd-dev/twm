@@ -190,11 +190,6 @@ pub(super) fn lighten_rgba(c: [u8; 4], amt: f32) -> [u8; 4] {
 }
 
 #[inline]
-pub(super) fn darken_rgba(c: [u8; 4], amt: f32) -> [u8; 4] {
-    lerp_rgba(c, [0x14, 0x15, 0x11, c[3]], amt)
-}
-
-#[inline]
 fn div255(x: u32) -> u8 {
     ((x + 1 + (x >> 8)) >> 8) as u8
 }
@@ -581,21 +576,42 @@ pub(super) fn fill_circle_aa(
     r: f32,
     color: [u8; 4],
 ) {
+    if color[3] == 0 {
+        return;
+    }
     let sw = screen_size.0 as usize;
     let sh = screen_size.1 as usize;
     let x0 = (cx - r - 1.0).floor().max(0.0) as i32;
     let y0 = (cy - r - 1.0).floor().max(0.0) as i32;
     let x1 = (cx + r + 1.0).ceil().min(sw as f32) as i32;
     let y1 = (cy + r + 1.0).ceil().min(sh as f32) as i32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let outer_r = r + 0.75;
+    let outer_r_sq = outer_r * outer_r;
+    let inner_r = (r - 0.5).max(0.0);
+    let inner_r_sq = inner_r * inner_r;
+    let alpha_f = color[3] as f32;
     for py in y0..y1 {
         let dy = py as f32 + 0.5 - cy;
-        for px in x0..x1 {
+        let dy2 = dy * dy;
+        let row_off = (py as usize * sw + x0 as usize) * 4;
+        let row = &mut buffer[row_off..row_off + (x1 - x0) as usize * 4];
+        for (i, px) in (x0..x1).enumerate() {
             let dx = px as f32 + 0.5 - cx;
-            let dist = dx.hypot(dy) - r;
-            if dist < 0.75 {
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                blend_pixel_premul(buffer, sw, sh, px, py, color, cov);
+            let d2 = dx * dx + dy2;
+            if d2 >= outer_r_sq {
+                continue;
             }
+            let sa_u8 = if d2 <= inner_r_sq {
+                color[3]
+            } else {
+                let dist = d2.sqrt() - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                (alpha_f * cov + 0.5).min(255.0) as u8
+            };
+            blend_pixel_slice(&mut row[i * 4..i * 4 + 4], color, sa_u8);
         }
     }
 }
@@ -609,20 +625,40 @@ pub(super) fn stroke_circle_aa(
     thickness: f32,
     color: [u8; 4],
 ) {
+    if color[3] == 0 {
+        return;
+    }
     let sw = screen_size.0 as usize;
     let sh = screen_size.1 as usize;
+    let half_t = thickness * 0.5;
     let x0 = (cx - r - thickness - 1.0).floor().max(0.0) as i32;
     let y0 = (cy - r - thickness - 1.0).floor().max(0.0) as i32;
     let x1 = (cx + r + thickness + 1.0).ceil().min(sw as f32) as i32;
     let y1 = (cy + r + thickness + 1.0).ceil().min(sh as f32) as i32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let outer_r = r + half_t + 0.75;
+    let outer_r_sq = outer_r * outer_r;
+    let inner_r = (r - half_t - 0.75).max(0.0);
+    let inner_r_sq = inner_r * inner_r;
+    let alpha_f = color[3] as f32;
     for py in y0..y1 {
         let dy = py as f32 + 0.5 - cy;
-        for px in x0..x1 {
+        let dy2 = dy * dy;
+        let row_off = (py as usize * sw + x0 as usize) * 4;
+        let row = &mut buffer[row_off..row_off + (x1 - x0) as usize * 4];
+        for (i, px) in (x0..x1).enumerate() {
             let dx = px as f32 + 0.5 - cx;
-            let dist = (dx.hypot(dy) - r).abs() - thickness * 0.5;
+            let d2 = dx * dx + dy2;
+            if d2 >= outer_r_sq || d2 <= inner_r_sq {
+                continue;
+            }
+            let dist = (d2.sqrt() - r).abs() - half_t;
             if dist < 0.75 {
                 let cov = (0.5 - dist).clamp(0.0, 1.0);
-                blend_pixel_premul(buffer, sw, sh, px, py, color, cov);
+                let sa_u8 = (alpha_f * cov + 0.5).min(255.0) as u8;
+                blend_pixel_slice(&mut row[i * 4..i * 4 + 4], color, sa_u8);
             }
         }
     }

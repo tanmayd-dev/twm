@@ -3,6 +3,78 @@
 use super::primitives::*;
 use crate::ui::anim::HoverTarget;
 
+#[inline]
+fn clip_str(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn draw_panel_chrome(
+    buf: &mut [u8],
+    size: (u32, u32),
+    panel: [i32; 4],
+    radius: f32,
+    pad: i32,
+    shadow_alpha: u8,
+    bg: [u8; 4],
+    border_w: f32,
+    border_color: [u8; 4],
+    specular_alpha: u8,
+) {
+    draw_soft_shadow(buf, size, panel, radius, pad, shadow_alpha);
+    fill_rounded_rect(buf, size, panel, radius, bg);
+    if specular_alpha > 0 {
+        draw_top_specular(buf, size, panel, radius, specular_alpha);
+    }
+    stroke_rounded_rect(buf, size, panel, radius, border_w, border_color);
+}
+
+fn draw_pill_button(
+    buf: &mut [u8],
+    size: (u32, u32),
+    rect: [i32; 4],
+    radius: f32,
+    bg: [u8; 4],
+    border: [u8; 4],
+    fg: [u8; 4],
+    label: &str,
+) {
+    fill_rounded_rect(buf, size, rect, radius, bg);
+    stroke_rounded_rect(buf, size, rect, radius, 1.0, border);
+    let tw = label.chars().count() as i32 * 6;
+    draw_text(
+        buf,
+        size,
+        label,
+        rect[0] + (rect[2] - tw) / 2,
+        rect[1] + (rect[3] - 7) / 2,
+        1,
+        fg,
+    );
+}
+
+fn draw_slider(
+    buf: &mut [u8],
+    size: (u32, u32),
+    rect: [i32; 4],
+    ratio: f32,
+    accent: [u8; 4],
+) {
+    let [sx, sy, sw, sh] = rect;
+    let track_y = sy + (sh - 6) / 2;
+    fill_rounded_rect(buf, size, [sx, track_y, sw, 6], 3.0, [0x3b, 0x3a, 0x32, 0xff]);
+    let fill_w = ((sw as f32) * ratio.clamp(0.0, 1.0)).round() as i32;
+    if fill_w > 0 {
+        fill_rounded_rect(buf, size, [sx, track_y, fill_w.max(6), 6], 3.0, accent);
+    }
+    let knob_cx = (sx + fill_w).clamp(sx + 5, sx + sw - 5) as f32;
+    let knob_cy = (sy + sh / 2) as f32;
+    fill_circle_aa(buf, size, knob_cx, knob_cy, 6.5, [0xf8, 0xf8, 0xf2, 0xff]);
+    stroke_circle_aa(buf, size, knob_cx, knob_cy, 6.5, 1.2, accent);
+}
+
 fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4], [u8; 4], [u8; 4]) {
     // Returns (pill_bg, accent, value_fg) in the Unokai palette.
     let fg = [0xf8, 0xf8, 0xf2, 0xff];
@@ -844,10 +916,18 @@ pub(super) fn rasterize_share_picker(
     let size = (bw as u32, bh as u32);
     let [_, _, w, h] = sp.geometry;
     let panel = [pad, pad, w, h];
-    draw_soft_shadow(buf, size, panel, 10.0, pad, 62);
-    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
-    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
-    draw_top_specular(buf, size, panel, 10.0, 24);
+    draw_panel_chrome(
+        buf,
+        size,
+        panel,
+        10.0,
+        pad,
+        62,
+        [0x24, 0x25, 0x1f, 0xf8],
+        1.0,
+        [0x50, 0x4f, 0x43, 0xf0],
+        24,
+    );
 
     draw_text(buf, size, "SCREEN SHARE TARGET", pad + 16, pad + 14, 1, [0xfd, 0x97, 0x1f, 0xff]);
     fill_rect(buf, size, [pad + 14, pad + 34, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
@@ -860,8 +940,7 @@ pub(super) fn rasterize_share_picker(
             fill_rect(buf, size, [pad + 14, ry + 6, 3, 22], [0xfd, 0x97, 0x1f, 0xff]);
         }
         let fg = if selected { [0xf8, 0xf8, 0xf2, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
-        let clipped: String = tgt.label.chars().take(58).collect();
-        draw_text(buf, size, &clipped, pad + 24, ry + 13, 1, fg);
+        draw_text(buf, size, clip_str(&tgt.label, 58), pad + 24, ry + 13, 1, fg);
     }
 }
 
@@ -875,9 +954,18 @@ pub(super) fn rasterize_network_popup(
     let size = (bw as u32, bh as u32);
     let [_, _, w, h] = net.geometry;
     let panel = [pad, pad, w, h];
-    draw_soft_shadow(buf, size, panel, 10.0, pad, 58);
-    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
-    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_panel_chrome(
+        buf,
+        size,
+        panel,
+        10.0,
+        pad,
+        58,
+        [0x24, 0x25, 0x1f, 0xf8],
+        1.0,
+        [0x50, 0x4f, 0x43, 0xf0],
+        0,
+    );
 
     draw_text(buf, size, "WI-FI", pad + 14, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
     let status = if net.wifi_enabled { "ON (toggle)" } else { "OFF (toggle)" };
@@ -888,11 +976,17 @@ pub(super) fn rasterize_network_popup(
     } else {
         [0x23, 0x35, 0x39, 0xff]
     };
-    fill_rounded_rect(buf, size, btn_rect, 4.0, btn_bg);
-    stroke_rounded_rect(buf, size, btn_rect, 4.0, 1.0, [0x66, 0xd9, 0xef, 0xaa]);
     let btn_label = if net.refreshing { "SCAN..." } else { "RESCAN" };
-    let btn_tx = if net.refreshing { pad + w - 64 } else { pad + w - 61 };
-    draw_text(buf, size, btn_label, btn_tx, pad + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
+    draw_pill_button(
+        buf,
+        size,
+        btn_rect,
+        4.0,
+        btn_bg,
+        [0x66, 0xd9, 0xef, 0xaa],
+        [0x66, 0xd9, 0xef, 0xff],
+        btn_label,
+    );
     fill_rect(buf, size, [pad + 12, pad + 34, w - 24, 1], [0x38, 0x37, 0x2e, 0xd0]);
 
     if !net.wifi_enabled {
@@ -918,9 +1012,8 @@ pub(super) fn rasterize_network_popup(
         let prefix = if item.active { "* " } else { "  " };
         let lock = if item.secured { " [SEC]" } else { "" };
         let line = format!("{}{} ({}%){}", prefix, item.ssid, item.signal, lock);
-        let clipped: String = line.chars().take(40).collect();
         let fg = if item.active { [0x66, 0xd9, 0xef, 0xff] } else { [0xf8, 0xf8, 0xf2, 0xff] };
-        draw_text(buf, size, &clipped, pad + 14, ry + 9, 1, fg);
+        draw_text(buf, size, clip_str(&line, 40), pad + 14, ry + 9, 1, fg);
     }
 }
 
@@ -934,9 +1027,18 @@ pub(super) fn rasterize_bt_popup(
     let size = (bw as u32, bh as u32);
     let [_, _, w, h] = bt.geometry;
     let panel = [pad, pad, w, h];
-    draw_soft_shadow(buf, size, panel, 10.0, pad, 58);
-    fill_rounded_rect(buf, size, panel, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
-    stroke_rounded_rect(buf, size, panel, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
+    draw_panel_chrome(
+        buf,
+        size,
+        panel,
+        10.0,
+        pad,
+        58,
+        [0x24, 0x25, 0x1f, 0xf8],
+        1.0,
+        [0x50, 0x4f, 0x43, 0xf0],
+        0,
+    );
 
     draw_text(buf, size, "BLUETOOTH", pad + 14, pad + 14, 1, [0xae, 0x81, 0xff, 0xff]);
     let status = if bt.powered { "ON (toggle)" } else { "OFF (toggle)" };
@@ -955,9 +1057,8 @@ pub(super) fn rasterize_bt_popup(
         }
         let prefix = if dev.connected { "* " } else { "  " };
         let line = format!("{}{}", prefix, dev.name);
-        let clipped: String = line.chars().take(40).collect();
         let fg = if dev.connected { [0xae, 0x81, 0xff, 0xff] } else { [0xf8, 0xf8, 0xf2, 0xff] };
-        draw_text(buf, size, &clipped, pad + 14, ry + 9, 1, fg);
+        draw_text(buf, size, clip_str(&line, 40), pad + 14, ry + 9, 1, fg);
     }
 }
 
@@ -1681,61 +1782,67 @@ pub(super) fn rasterize_night_light_popup(
     let [gx, gy, gw, gh] = nl.geometry;
     let panel = [pad, pad, gw, gh];
 
-    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
-    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
-    draw_top_specular(buf, size, panel, 10.0, 26);
-    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, [0xfd, 0x97, 0x1f, 0xe8]);
+    draw_panel_chrome(
+        buf,
+        size,
+        panel,
+        10.0,
+        pad,
+        64,
+        [0x26, 0x27, 0x21, 0xf4],
+        1.5,
+        [0xfd, 0x97, 0x1f, 0xe8],
+        26,
+    );
 
     draw_text(buf, size, "NIGHT LIGHT", pad + 14, pad + 14, 1, [0xfd, 0x97, 0x1f, 0xff]);
     let k_str = format!("{}K", nl.kelvin);
     draw_text(buf, size, &k_str, pad + 14, pad + 30, 1, [0xf8, 0xf8, 0xf2, 0xff]);
 
     let tbr = nl.toggle_btn_rect();
-    let tx = tbr[0] - gx + pad;
-    let ty = tbr[1] - gy + pad;
     let (tbg, tborder, tfg, tlbl) = if nl.enabled {
         ([0x3b, 0x2c, 0x1e, 0xff], [0xfd, 0x97, 0x1f, 0xe0], [0xfd, 0x97, 0x1f, 0xff], "ON")
     } else {
         ([0x34, 0x35, 0x2d, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xa6, 0xa6, 0x9a, 0xff], "OFF")
     };
-    fill_rounded_rect(buf, size, [tx, ty, tbr[2], tbr[3]], 5.0, tbg);
-    stroke_rounded_rect(buf, size, [tx, ty, tbr[2], tbr[3]], 5.0, 1.0, tborder);
-    let t_tw = tlbl.chars().count() as i32 * 6;
-    draw_text(buf, size, tlbl, tx + (tbr[2] - t_tw) / 2, ty + (tbr[3] - 7) / 2, 1, tfg);
+    draw_pill_button(
+        buf,
+        size,
+        [tbr[0] - gx + pad, tbr[1] - gy + pad, tbr[2], tbr[3]],
+        5.0,
+        tbg,
+        tborder,
+        tfg,
+        tlbl,
+    );
 
-    // Slider
     let sr = nl.slider_rect();
-    let sx = sr[0] - gx + pad;
-    let sy = sr[1] - gy + pad;
-    let sw = sr[2];
-    let sh = sr[3];
-    let track_y = sy + (sh - 6) / 2;
-    fill_rounded_rect(buf, size, [sx, track_y, sw, 6], 3.0, [0x3b, 0x3a, 0x32, 0xff]);
     let span = (crate::ui::night_light::MAX_KELVIN - crate::ui::night_light::MIN_KELVIN) as f32;
-    let fill_ratio = ((nl.kelvin.saturating_sub(crate::ui::night_light::MIN_KELVIN)) as f32 / span).clamp(0.0, 1.0);
-    let fill_w = ((sw as f32) * fill_ratio).round() as i32;
-    if fill_w > 0 {
-        fill_rounded_rect(buf, size, [sx, track_y, fill_w.max(6), 6], 3.0, [0xfd, 0x97, 0x1f, 0xff]);
-    }
-    let knob_cx = (sx + fill_w).clamp(sx + 5, sx + sw - 5) as f32;
-    let knob_cy = (sy + sh / 2) as f32;
-    fill_circle_aa(buf, size, knob_cx, knob_cy, 6.5, [0xf8, 0xf8, 0xf2, 0xff]);
-    stroke_circle_aa(buf, size, knob_cx, knob_cy, 6.5, 1.2, [0xfd, 0x97, 0x1f, 0xff]);
+    let fill_ratio = (nl.kelvin.saturating_sub(crate::ui::night_light::MIN_KELVIN)) as f32 / span;
+    draw_slider(
+        buf,
+        size,
+        [sr[0] - gx + pad, sr[1] - gy + pad, sr[2], sr[3]],
+        fill_ratio,
+        [0xfd, 0x97, 0x1f, 0xff],
+    );
 
     let draw_btn = |buf: &mut [u8], r: [i32; 4], label: &str, active: bool| {
-        let bx = r[0] - gx + pad;
-        let by = r[1] - gy + pad;
-        let bw_r = r[2];
-        let bh_r = r[3];
         let (bg, border, fg) = if active {
             ([0x3b, 0x2c, 0x1e, 0xff], [0xfd, 0x97, 0x1f, 0xe0], [0xfd, 0x97, 0x1f, 0xff])
         } else {
             ([0x34, 0x35, 0x2d, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xf8, 0xf8, 0xf2, 0xff])
         };
-        fill_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, bg);
-        stroke_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, 1.0, border);
-        let tw = label.chars().count() as i32 * 6;
-        draw_text(buf, size, label, bx + (bw_r - tw) / 2, by + (bh_r - 7) / 2, 1, fg);
+        draw_pill_button(
+            buf,
+            size,
+            [r[0] - gx + pad, r[1] - gy + pad, r[2], r[3]],
+            5.0,
+            bg,
+            border,
+            fg,
+            label,
+        );
     };
 
     draw_btn(buf, nl.step_down_rect(), "-250", false);
@@ -1758,10 +1865,18 @@ pub(super) fn rasterize_brightness_popup(
     let [gx, gy, gw, gh] = brt.geometry;
     let panel = [pad, pad, gw, gh];
 
-    draw_soft_shadow(buf, size, panel, 10.0, pad, 64);
-    fill_rounded_rect(buf, size, panel, 10.0, [0x26, 0x27, 0x21, 0xf4]);
-    draw_top_specular(buf, size, panel, 10.0, 26);
-    stroke_rounded_rect(buf, size, panel, 10.0, 1.5, [0xe6, 0xdb, 0x74, 0xe8]);
+    draw_panel_chrome(
+        buf,
+        size,
+        panel,
+        10.0,
+        pad,
+        64,
+        [0x26, 0x27, 0x21, 0xf4],
+        1.5,
+        [0xe6, 0xdb, 0x74, 0xe8],
+        26,
+    );
 
     draw_text(buf, size, "\u{2600} BRIGHTNESS", pad + 14, pad + 13, 1, [0xe6, 0xdb, 0x74, 0xff]);
     let pct_str = format!("{:>3}%", brt.brightness_pct);
@@ -1770,38 +1885,32 @@ pub(super) fn rasterize_brightness_popup(
 
     draw_text(buf, size, &brt.device_name, pad + 14, pad + 30, 1, [0xa6, 0xa6, 0x9a, 0xff]);
 
-    // Slider
     let sr = brt.slider_rect();
-    let sx = sr[0] - gx + pad;
-    let sy = sr[1] - gy + pad;
-    let sw = sr[2];
-    let sh = sr[3];
-    let track_y = sy + (sh - 6) / 2;
-    fill_rounded_rect(buf, size, [sx, track_y, sw, 6], 3.0, [0x3b, 0x3a, 0x32, 0xff]);
     let fill_ratio = (brt.brightness_pct.min(100) as f32) / 100.0;
-    let fill_w = ((sw as f32) * fill_ratio).round() as i32;
-    if fill_w > 0 {
-        fill_rounded_rect(buf, size, [sx, track_y, fill_w.max(6), 6], 3.0, [0xe6, 0xdb, 0x74, 0xff]);
-    }
-    let knob_cx = (sx + fill_w).clamp(sx + 5, sx + sw - 5) as f32;
-    let knob_cy = (sy + sh / 2) as f32;
-    fill_circle_aa(buf, size, knob_cx, knob_cy, 6.5, [0xf8, 0xf8, 0xf2, 0xff]);
-    stroke_circle_aa(buf, size, knob_cx, knob_cy, 6.5, 1.2, [0xe6, 0xdb, 0x74, 0xff]);
+    draw_slider(
+        buf,
+        size,
+        [sr[0] - gx + pad, sr[1] - gy + pad, sr[2], sr[3]],
+        fill_ratio,
+        [0xe6, 0xdb, 0x74, 0xff],
+    );
 
     let draw_btn = |buf: &mut [u8], r: [i32; 4], label: &str, active: bool| {
-        let bx = r[0] - gx + pad;
-        let by = r[1] - gy + pad;
-        let bw_r = r[2];
-        let bh_r = r[3];
         let (bg, border, fg) = if active {
             ([0x3b, 0x38, 0x22, 0xff], [0xe6, 0xdb, 0x74, 0xe0], [0xe6, 0xdb, 0x74, 0xff])
         } else {
             ([0x34, 0x35, 0x2d, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xf8, 0xf8, 0xf2, 0xff])
         };
-        fill_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, bg);
-        stroke_rounded_rect(buf, size, [bx, by, bw_r, bh_r], 5.0, 1.0, border);
-        let tw = label.chars().count() as i32 * 6;
-        draw_text(buf, size, label, bx + (bw_r - tw) / 2, by + (bh_r - 7) / 2, 1, fg);
+        draw_pill_button(
+            buf,
+            size,
+            [r[0] - gx + pad, r[1] - gy + pad, r[2], r[3]],
+            5.0,
+            bg,
+            border,
+            fg,
+            label,
+        );
     };
 
     draw_btn(buf, brt.step_down_rect(), "-5", false);

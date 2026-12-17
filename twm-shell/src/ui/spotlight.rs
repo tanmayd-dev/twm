@@ -316,16 +316,14 @@ impl SpotlightState {
         for w in windows {
             let matches = if trimmed.is_empty() {
                 true
-            } else if is_ascii && w.title.is_ascii() && w.app_id.is_ascii() {
+            } else if is_ascii {
+                // ASCII bytes (0x00..=0x7F) never collide with multi-byte UTF-8 sequences (0x80..=0xFF),
+                // so byte-level ASCII case-insensitive search is exact and zero-allocation.
                 contains_ignore_ascii_case(w.title.as_bytes(), q_bytes)
                     || contains_ignore_ascii_case(w.app_id.as_bytes(), q_bytes)
             } else {
-                let q = if query_lower.is_empty() {
-                    trimmed.to_lowercase()
-                } else {
-                    query_lower.clone()
-                };
-                w.title.to_lowercase().contains(&q) || w.app_id.to_lowercase().contains(&q)
+                w.title.to_lowercase().contains(&query_lower)
+                    || w.app_id.to_lowercase().contains(&query_lower)
             };
             if matches {
                 self.candidates.push(SpotlightCandidate {

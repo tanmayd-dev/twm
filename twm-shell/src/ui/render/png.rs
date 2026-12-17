@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -19,13 +19,23 @@ const fn build_crc32_table() -> [u32; 256] {
             }
             k += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static CRC32_TABLE: [u32; 256] = build_crc32_table();
+static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
 
 pub fn capture_screenshot(state: &crate::ShellState, output_path: &Path) -> Result<()> {
     let [w, h] = state.output_size;
@@ -142,7 +152,14 @@ fn write_chunk<W: Write>(out: &mut W, chunk_type: &[u8; 4], data: &[u8]) -> Resu
 fn adler32_update(mut s1: u32, mut s2: u32, data: &[u8]) -> (u32, u32) {
     // 5552 is the largest n such that 255*n*(n+1)/2 + (n+1)*(65521-1) <= 2^32-1.
     for chunk in data.chunks(5552) {
-        for &b in chunk {
+        let mut chunks16 = chunk.chunks_exact(16);
+        for c in &mut chunks16 {
+            for &b in c {
+                s1 += b as u32;
+                s2 += s1;
+            }
+        }
+        for &b in chunks16.remainder() {
             s1 += b as u32;
             s2 += s1;
         }
@@ -159,8 +176,21 @@ fn crc32_init() -> u32 {
 
 #[inline]
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xff) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xff) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_TABLES[0][((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc
 }

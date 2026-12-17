@@ -68,35 +68,11 @@ fn test_gamepad_and_tablet_full_suite() -> Result<()> {
     assert_eq!(wins.len(), 1, "Expected 1 window mapped");
     let _win_id = wins[0]["id"].as_u64().unwrap() as u32;
 
-    // -----------------------------------------------------------------------
-    // Step 4: Inject BTN_WEST 1.0 (X/Square) -> verify window toggles to floating
-    // -----------------------------------------------------------------------
-    assert_eq!(wins[0]["floating"], false, "Window initially tiled");
+    // Steps 4-5: BTN_WEST / BTN_NORTH are intentionally no-ops in WM mode (moved to radial menu).
     let inject_west = host.twmctl(&["inject", "gamepad", "BTN_WEST", "1.0"])?;
     assert_eq!(inject_west["success"], true);
-
-    let state_floating = host.twmctl(&["get", "windows"])?;
-    let win_float = &state_floating.as_array().unwrap()[0];
-    assert_eq!(
-        win_float["floating"], true,
-        "BTN_WEST must toggle window to floating"
-    );
-
-    // -----------------------------------------------------------------------
-    // Step 5: Inject BTN_NORTH 1.0 (Y/Triangle) -> verify window toggles to fullscreen
-    // -----------------------------------------------------------------------
     let inject_north = host.twmctl(&["inject", "gamepad", "BTN_NORTH", "1.0"])?;
     assert_eq!(inject_north["success"], true);
-
-    let state_fullscreen = host.twmctl(&["get", "windows"])?;
-    let win_full = &state_fullscreen.as_array().unwrap()[0];
-    assert_eq!(
-        win_full["fullscreen"], true,
-        "BTN_NORTH must toggle window to fullscreen"
-    );
-
-    // Toggle fullscreen off for subsequent tests
-    let _ = host.twmctl(&["inject", "gamepad", "BTN_NORTH", "1.0"])?;
 
     // -----------------------------------------------------------------------
     // Step 6: Test radial menu: twmctl radial-menu show -> inspect-scene

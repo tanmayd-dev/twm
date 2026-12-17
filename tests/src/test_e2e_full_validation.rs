@@ -61,7 +61,7 @@ fn test_e2e_full_validation() -> Result<()> {
         .unwrap();
     assert!(after > before);
     host.twmctl(&["radial-menu", "show"])?;
-    host.twmctl(&["radial-menu", "select", "1"])?;
+    host.twmctl(&["radial-menu", "select", "3"])?;
     let focused_id = host.twmctl(&["get", "focus"])?["id"].clone();
     let windows = host.twmctl(&["get", "windows"])?;
     assert_eq!(
@@ -70,9 +70,12 @@ fn test_e2e_full_validation() -> Result<()> {
             .unwrap()
             .iter()
             .find(|w| w["id"] == focused_id)
-            .unwrap()["floating"],
+            .unwrap()["fullscreen"],
         true
     );
+    // Toggle fullscreen back off before testing tablet clamping on a tiled/floating geometry.
+    host.twmctl(&["radial-menu", "show"])?;
+    host.twmctl(&["radial-menu", "select", "3"])?;
 
     // Tablet coordinate injection is clamped to the focused surface.
     let focused = host.twmctl(&["get", "focus"])?["id"]

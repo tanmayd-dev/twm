@@ -434,14 +434,23 @@ impl SysMenuState {
 fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
     let hb = haystack.as_bytes();
     let nb = needle.as_bytes();
-    if nb.is_empty() {
+    let nlen = nb.len();
+    if nlen == 0 {
         return Some(0);
     }
-    if nb.len() > hb.len() {
+    if nlen > hb.len() {
         return None;
     }
-    hb.windows(nb.len())
-        .position(|w| w.eq_ignore_ascii_case(nb))
+    let first = nb[0];
+    let mut i = 0;
+    let end = hb.len() - nlen;
+    while i <= end {
+        if hb[i].eq_ignore_ascii_case(&first) && hb[i..i + nlen].eq_ignore_ascii_case(nb) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Case-insensitive fuzzy subsequence scorer (higher = better match).
