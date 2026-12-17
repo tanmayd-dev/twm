@@ -598,6 +598,30 @@ pub(crate) fn render_foreground_overlays(
                 elements.push(el);
             }
         }
+
+        // Evict hidden overlay surfaces and closed-window border buffers to bound idle RAM.
+        if !anim.spotlight.should_draw(now, scale) { caches.spotlight = None; }
+        if !anim.radial.should_draw(now, scale) { caches.radial = None; }
+        if !anim.osk.should_draw(now, scale) { caches.osk = None; }
+        if !anim.sysmenu.should_draw(now, scale) { caches.sysmenu = None; }
+        if !state.file_picker.visible { caches.file_picker = None; }
+        if !state.share_picker.visible { caches.share_picker = None; }
+        if !state.night_light.visible { caches.night_light_popup = None; }
+        if !state.network_popup.visible { caches.network_popup = None; }
+        if !state.bt_popup.visible { caches.bt_popup = None; }
+        if !state.tag_grid.visible { caches.tag_grid = None; }
+        if !state.emoji.visible { caches.emoji = None; }
+        if !state.clipboard.visible { caches.clipboard = None; }
+        if !state.volume_popup.visible { caches.volume_popup = None; }
+        if !state.brightness_popup.visible { caches.brightness_popup = None; }
+        if !state.battery_popup.visible { caches.battery_popup = None; }
+        if !state.polkit_prompt.visible { caches.polkit_prompt = None; }
+        if !state.clock_popup.visible { caches.clock_popup = None; }
+        if visible_notifs.is_empty() { caches.notifications = None; }
+        if !state.lockscreen.locked { caches.lockscreen = None; }
+        caches
+            .window_borders
+            .retain(|id, _| state.windows.iter().any(|w| w.id == *id));
     });
     elements
 }
@@ -798,6 +822,8 @@ pub(crate) fn render_bar_and_dock(
                     elements.push(el);
                 }
             }
+        } else {
+            caches.dock = None;
         }
     });
     elements

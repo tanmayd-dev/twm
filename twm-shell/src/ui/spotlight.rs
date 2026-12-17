@@ -342,7 +342,7 @@ impl SpotlightState {
 
         // 3. Applications (exact prefix matches first, then substring)
         let catalog = app_catalog();
-        let mut sub_indices = Vec::new();
+        let mut sub_indices = Vec::with_capacity(24);
         for (idx, app) in catalog.iter().enumerate() {
             if self.candidates.len() >= 24 {
                 break;
