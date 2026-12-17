@@ -387,11 +387,12 @@ pub fn process_key_event(
                     state.sysmenu.pop_or_hide(ow, oh);
                 }
             }
-            "return" | "enter" | "right" if modifiers == KeyModifiers::NONE => {
+            "return" | "enter" if modifiers == KeyModifiers::NONE => {
                 let idx = state.sysmenu.selected_index;
                 crate::telemetry::inc("feature.overlay.sysmenu.activate");
                 relayout = activate_sysmenu_index(state, observer, idx);
             }
+            "right" if modifiers == KeyModifiers::NONE => {}
             d if d.len() == 1
                 && d.as_bytes()[0].is_ascii_digit()
                 && modifiers == KeyModifiers::LOGO =>
@@ -1029,6 +1030,11 @@ pub fn execute_sysmenu_action(
     match action_id {
         "lock" => {
             state.lockscreen.lock();
+            false
+        }
+        "screen-off" => {
+            let now_ms = crate::power::idle::monotonic_now_ms();
+            state.idle.trigger_screen_off(now_ms);
             false
         }
         "toggle-night-light" => {
@@ -1719,10 +1725,11 @@ mod tests {
         assert!(process_key_event(&mut state, &observer, "k", KeyModifiers::CTRL));
         assert_eq!(state.sysmenu.selected_index, 0);
 
-        // Mod+2 selects 2nd item (index 1: "toggle-bar")
+        // Mod+2 selects 2nd item (index 1: "screen-off")
         assert!(process_key_event(&mut state, &observer, "2", KeyModifiers::LOGO));
         assert!(!state.sysmenu.visible);
-        assert!(!state.bar.visible); // toggle-bar was executed
+        assert!(state.idle.dpms_off);
+        assert!(state.idle.pending_dpms_off);
 
         // Reopen and type "j" (plain) -> fuzzy filters, does NOT move selection down
         state.sysmenu.open_system(ow, oh);
@@ -1793,5 +1800,28 @@ mod tests {
 
         assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
         assert!(!state.network_popup.visible);
+    }
+
+    #[test]
+    fn sysmenu_right_arrow_does_not_activate_and_screen_off_works() {
+        let (mut state, observer) = state_with_windows();
+        let [ow, oh] = state.output_size;
+        state.sysmenu.open_system(ow, oh);
+        assert_eq!(state.sysmenu.selected_id(), Some("lock"));
+
+        // Right arrow must not activate "lock" or close sysmenu.
+        assert!(process_key_event(&mut state, &observer, "right", KeyModifiers::NONE));
+        assert!(state.sysmenu.visible);
+        assert!(!state.lockscreen.locked);
+
+        // Toggle Status Bar and Toggle Game Mode are not in sysmenu.
+        assert!(!state.sysmenu.items.iter().any(|i| i.id == "toggle-bar"));
+        assert!(!state.sysmenu.items.iter().any(|i| i.id == "toggle-gamemode"));
+
+        // Screen Off is present and triggers pending DPMS off.
+        assert!(state.sysmenu.items.iter().any(|i| i.id == "screen-off"));
+        execute_sysmenu_action(&mut state, &observer, "screen-off");
+        assert!(state.idle.dpms_off);
+        assert!(state.idle.pending_dpms_off);
     }
 }

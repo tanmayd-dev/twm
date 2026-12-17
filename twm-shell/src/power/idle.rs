@@ -39,6 +39,12 @@ pub struct IdlePolicyState {
     pub last_activity_ms: u64,
     #[serde(skip)]
     pub saved_brightness: Option<u32>,
+    #[serde(skip)]
+    pub manual_dpms_off: bool,
+    #[serde(skip)]
+    pub pending_dpms_off: bool,
+    #[serde(skip)]
+    pub dpms_grace_until_ms: u64,
 }
 
 impl Default for IdlePolicyState {
@@ -56,6 +62,9 @@ impl Default for IdlePolicyState {
             keep_awake: false,
             last_activity_ms: 0,
             saved_brightness: None,
+            manual_dpms_off: false,
+            pending_dpms_off: false,
+            dpms_grace_until_ms: 0,
         }
     }
 }
@@ -73,10 +82,22 @@ impl IdlePolicyState {
         self.keep_awake
     }
 
+    pub fn trigger_screen_off(&mut self, now_ms: u64) {
+        self.dpms_off = true;
+        self.manual_dpms_off = true;
+        self.pending_dpms_off = true;
+        self.dpms_grace_until_ms = now_ms.saturating_add(400);
+    }
+
     pub fn record_activity(&mut self, now_ms: u64) -> IdleActions {
+        if self.dpms_off && now_ms < self.dpms_grace_until_ms {
+            return IdleActions::default();
+        }
         self.last_activity_ms = now_ms;
         self.lock_triggered = false;
         self.suspend_triggered = false;
+        self.manual_dpms_off = false;
+        self.dpms_grace_until_ms = 0;
         let mut actions = IdleActions::default();
         if self.dimmed {
             self.dimmed = false;
@@ -91,7 +112,13 @@ impl IdlePolicyState {
 
     pub fn tick(&mut self, now_ms: u64) -> IdleActions {
         let mut actions = IdleActions::default();
-        if self.is_inhibited() {
+        if self.pending_dpms_off {
+            self.pending_dpms_off = false;
+            self.dpms_off = true;
+            actions.dpms_off = true;
+            return actions;
+        }
+        if self.is_inhibited() && !self.manual_dpms_off {
             // Keep activity fresh while inhibited so lifting the inhibitor
             // starts a full countdown instead of immediately dimming/sleeping.
             self.last_activity_ms = now_ms;
@@ -213,5 +240,30 @@ mod tests {
         // Next tick sees all prior stages active and then allows suspend.
         let next = idle.tick(1_001_000);
         assert!(next.suspend);
+    }
+
+    #[test]
+    fn manual_screen_off_stays_off_during_grace_and_wakes_on_later_activity() {
+        let mut idle = IdlePolicyState {
+            keep_awake: true,
+            ..Default::default()
+        };
+        idle.trigger_screen_off(1_000);
+        let a1 = idle.tick(1_016);
+        assert!(a1.dpms_off);
+
+        // Inhibitor must not auto-wake manual screen-off.
+        let a2 = idle.tick(1_050);
+        assert!(!a2.dpms_on);
+
+        // Immediate key/button release within 400ms grace does not wake.
+        let release = idle.record_activity(1_120);
+        assert!(!release.dpms_on);
+        assert!(idle.dpms_off);
+
+        // Activity after grace period wakes the display.
+        let wake = idle.record_activity(1_500);
+        assert!(wake.dpms_on);
+        assert!(!idle.dpms_off);
     }
 }

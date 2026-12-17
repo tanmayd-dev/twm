@@ -523,7 +523,13 @@ impl WaylandState {
     }
 
     fn handle_gamepad_input(&mut self, name: &str, value: f64) {
-        self.idle_notifier_state.notify_activity(&self.seat);
+        let is_meaningful_activity = !matches!(
+            name,
+            "ABS_X" | "ABS_Y" | "ABS_RX" | "ABS_RY" | "ABS_Z" | "ABS_RZ"
+        ) || value.abs() > 0.15;
+        if is_meaningful_activity {
+            self.record_user_activity();
+        }
         let time_msec = self.started_at.elapsed().as_millis() as u32;
 
         let (entered_wm, in_wm, forward_button, forward_enter, forward_arrows, osk_evdev_tap, move_pointer) =

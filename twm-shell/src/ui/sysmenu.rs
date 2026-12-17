@@ -138,9 +138,8 @@ impl SysMenuState {
     pub fn new(output_w: i32, output_h: i32) -> Self {
         let items = vec![
             SysMenuItem::builtin("lock", "Lock Session", "Native PAM lockscreen"),
-            SysMenuItem::builtin("toggle-bar", "Toggle Status Bar", "Show / hide top bar"),
+            SysMenuItem::builtin("screen-off", "Screen Off", "Turn display off until input"),
             SysMenuItem::builtin("toggle-night-light", "Toggle Night Light", "Warm 4000K display filter"),
-            SysMenuItem::builtin("toggle-gamemode", "Toggle Game Mode", "Performance profile"),
             SysMenuItem::builtin("suspend", "Suspend (Sleep)", "Lock & suspend"),
             SysMenuItem::builtin("hibernate", "Hibernate", "Lock & hibernate"),
             SysMenuItem::builtin("reboot", "Reboot", "systemctl reboot"),
@@ -498,7 +497,7 @@ mod tests {
         assert!(menu.visible);
         assert_eq!(menu.selected_id(), Some("lock"));
         menu.select_next();
-        assert_eq!(menu.selected_id(), Some("toggle-bar"));
+        assert_eq!(menu.selected_id(), Some("screen-off"));
         menu.select_prev();
         assert_eq!(menu.selected_id(), Some("lock"));
         menu.select_prev();
@@ -550,10 +549,16 @@ mod tests {
         let mut menu = SysMenuState::new(1920, 1080);
         menu.open_system(1920, 1080);
         let initial_len = menu.items.len();
-        assert_eq!(initial_len, 9);
-        // App Launcher / Screenshots / Clipboard History are no longer
-        // system-menu entries (their actions/keybinds remain available).
-        for removed in ["spotlight", "screenshot-region", "screenshot-screen", "clipmenu"] {
+        assert_eq!(initial_len, 8);
+        // Removed entries stay available via their own actions/keybinds.
+        for removed in [
+            "spotlight",
+            "screenshot-region",
+            "screenshot-screen",
+            "clipmenu",
+            "toggle-bar",
+            "toggle-gamemode",
+        ] {
             assert!(
                 !menu.items.iter().any(|item| item.id == removed),
                 "sysmenu should not include {removed}"
