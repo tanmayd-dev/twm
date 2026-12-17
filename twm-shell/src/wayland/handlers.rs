@@ -513,6 +513,7 @@ impl SelectionHandler for WaylandState {
             return;
         }
         let Some(source) = source else {
+            self.pending_clipboard_read = None;
             return;
         };
         let mimes = source.mime_types();
@@ -526,49 +527,19 @@ impl SelectionHandler for WaylandState {
             .find(|cand| mimes.iter().any(|m| m == cand))
         {
             (txt_m, false)
+        } else if let Some(txt_m) = mimes.iter().find(|m| m.starts_with("text/")) {
+            (txt_m.as_str(), false)
         } else {
+            self.pending_clipboard_read = None;
             return;
         };
-        let Ok((read_fd, write_fd)) = nix::unistd::pipe() else {
-            return;
-        };
-        if request_data_device_client_selection(&seat, mime.to_string(), write_fd).is_err() {
-            return;
-        }
-        let mime_owned = mime.to_string();
-        let shell_state = std::sync::Arc::clone(&self.shell_state);
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut file = std::fs::File::from(read_fd);
-            let max_bytes = if is_image {
-                crate::ui::clipboard::MAX_IMAGE_BYTES
-            } else {
-                64 * 1024
-            };
-            let mut buf = Vec::with_capacity(if is_image { 64 * 1024 } else { 4096 });
-            let mut chunk = [0u8; 16384];
-            while buf.len() < max_bytes {
-                let want = chunk.len().min(max_bytes - buf.len());
-                match file.read(&mut chunk[..want]) {
-                    Ok(0) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            if !buf.is_empty() {
-                if is_image {
-                    if let Ok(mut s) = shell_state.lock() {
-                        s.clipboard.push_image(mime_owned, buf);
-                        s.wake_compositor();
-                    }
-                } else if let Ok(text) = String::from_utf8(buf) {
-                    if let Ok(mut s) = shell_state.lock() {
-                        s.clipboard.push_text(text);
-                        s.wake_compositor();
-                    }
-                }
-            }
+        // Smithay invokes `new_selection` before updating `SeatData`'s active
+        // clipboard source, so defer `request_data_device_client_selection`
+        // until after `dispatch_clients` finishes.
+        self.pending_clipboard_read = Some(super::PendingClipboardRead {
+            seat,
+            mime: mime.to_string(),
+            is_image,
         });
     }
 
@@ -612,6 +583,58 @@ impl SelectionHandler for WaylandState {
             use std::io::Write;
             let mut file = std::fs::File::from(fd);
             let _ = file.write_all(&payload);
+        });
+    }
+}
+
+impl WaylandState {
+    /// Drain a queued clipboard read after `dispatch_clients` has updated `SeatData`.
+    pub(super) fn process_pending_clipboard_read(&mut self) {
+        let Some(pending) = self.pending_clipboard_read.take() else {
+            return;
+        };
+        let Ok((read_fd, write_fd)) = nix::unistd::pipe() else {
+            return;
+        };
+        if request_data_device_client_selection(&pending.seat, pending.mime.clone(), write_fd).is_err()
+        {
+            return;
+        }
+        let mime_owned = pending.mime;
+        let is_image = pending.is_image;
+        let shell_state = std::sync::Arc::clone(&self.shell_state);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut file = std::fs::File::from(read_fd);
+            let max_bytes = if is_image {
+                crate::ui::clipboard::MAX_IMAGE_BYTES
+            } else {
+                64 * 1024
+            };
+            let mut buf = Vec::with_capacity(if is_image { 64 * 1024 } else { 4096 });
+            let mut chunk = [0u8; 16384];
+            while buf.len() < max_bytes {
+                let want = chunk.len().min(max_bytes - buf.len());
+                match file.read(&mut chunk[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if !buf.is_empty() {
+                if is_image {
+                    if let Ok(mut s) = shell_state.lock() {
+                        s.clipboard.push_image(mime_owned, buf);
+                        s.wake_compositor();
+                    }
+                } else if let Ok(text) = String::from_utf8(buf) {
+                    if let Ok(mut s) = shell_state.lock() {
+                        s.clipboard.push_text(text);
+                        s.wake_compositor();
+                    }
+                }
+            }
         });
     }
 }

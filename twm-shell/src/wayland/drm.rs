@@ -236,7 +236,28 @@ impl PhysicalBackend {
     }
 
     pub fn set_dpms(&mut self, on: bool) {
-        self.dpms_off = !on;
+        let off = !on;
+        if self.dpms_off == off {
+            return;
+        }
+        self.dpms_off = off;
+        if !self.output_manager.device().is_active() {
+            return;
+        }
+        for out in &mut self.outputs {
+            if off {
+                if let Err(error) = out.surface.with_compositor(|compositor| compositor.clear()) {
+                    log::warn!("DRM DPMS off failed for {}: {error:?}", out.output.name());
+                } else {
+                    out.frame_pending = false;
+                }
+            } else if let Err(error) = out
+                .surface
+                .with_compositor(|compositor| compositor.reset_state())
+            {
+                log::warn!("DRM DPMS on reset failed for {}: {error:?}", out.output.name());
+            }
+        }
     }
 
     pub fn set_gamma_gains(&mut self, gains: [f32; 3]) {

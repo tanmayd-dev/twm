@@ -269,6 +269,14 @@ pub struct WaylandState {
         fn(&mut ShellState, &Arc<ObserverHub>, &str, crate::input::KeyModifiers) -> bool,
     pub(crate) ui_click_dispatch: fn(&mut WaylandState, f64, f64, u32) -> bool,
     pub(crate) ui_hover_dispatch: fn(&mut WaylandState, f64, f64),
+    pub(super) pending_clipboard_read: Option<PendingClipboardRead>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingClipboardRead {
+    pub seat: Seat<WaylandState>,
+    pub mime: String,
+    pub is_image: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2616,6 +2624,7 @@ impl WaylandServer {
             key_dispatch: crate::input::process_key_event,
             ui_click_dispatch: WaylandState::handle_ui_click,
             ui_hover_dispatch: WaylandState::update_ui_hover,
+            pending_clipboard_read: None,
         };
         wayland_state.sync_gamepad_devices();
 
@@ -3204,6 +3213,7 @@ impl WaylandServer {
         if let Err(error) = self.display.dispatch_clients(&mut self.state) {
             error!("Wayland client dispatch failed: {error}");
         }
+        self.state.process_pending_clipboard_read();
         let _ = self.display.flush_clients();
     }
 

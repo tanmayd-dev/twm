@@ -223,3 +223,86 @@ fn test_ui_components_dock_spotlight_and_battery_perimeter() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_clipboard_wl_copy_and_history() -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let has_wl_copy = Command::new("wl-copy")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let has_wl_paste = Command::new("wl-paste")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_wl_copy || !has_wl_paste {
+        return Ok(());
+    }
+
+    let host = HostProcess::spawn()?;
+    let wl_display = host.wayland_sock_path.to_string_lossy().into_owned();
+
+    let run_wl_copy = |payload: &str| -> Result<()> {
+        let mut child = Command::new("wl-copy")
+            .env("WAYLAND_DISPLAY", &wl_display)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload.as_bytes())?;
+        }
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(anyhow!("wl-copy failed with status: {status}"));
+        }
+        Ok(())
+    };
+
+    // 1. Pipe first entry into wl-copy (when clipboard was previously empty).
+    run_wl_copy("first-clip-entry")?;
+    std::thread::sleep(Duration::from_millis(100));
+
+    // 2. Pipe second entry into wl-copy (replaces active selection).
+    run_wl_copy("second-clip-entry")?;
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Verify wl-paste sees the second entry.
+    let paste_second = Command::new("wl-paste")
+        .arg("--no-newline")
+        .env("WAYLAND_DISPLAY", &wl_display)
+        .output()?;
+    assert!(paste_second.status.success(), "wl-paste failed");
+    assert_eq!(
+        String::from_utf8_lossy(&paste_second.stdout),
+        "second-clip-entry"
+    );
+
+    // 3. Open Meta+v clipboard history, move down to the first entry, and confirm.
+    let open = host.twmctl(&["inject", "key", "v", "press", "--modifiers", "super"])?;
+    assert_eq!(open["consumed"], true);
+    let down = host.twmctl(&["inject", "key", "Down", "press"])?;
+    assert_eq!(down["consumed"], true);
+    let confirm = host.twmctl(&["inject", "key", "Return", "press"])?;
+    assert_eq!(confirm["consumed"], true);
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Verify Meta+v actually held both entries and restored the first one.
+    let paste_first = Command::new("wl-paste")
+        .arg("--no-newline")
+        .env("WAYLAND_DISPLAY", &wl_display)
+        .output()?;
+    assert!(paste_first.status.success(), "wl-paste after Meta+v failed");
+    assert_eq!(
+        String::from_utf8_lossy(&paste_first.stdout),
+        "first-clip-entry"
+    );
+
+    Ok(())
+}
