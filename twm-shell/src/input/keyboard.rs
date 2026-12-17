@@ -309,8 +309,7 @@ pub fn process_key_event(
             }
             "return" | "enter" if modifiers == KeyModifiers::NONE => {
                 if let Some(glyph) = state.emoji.confirm() {
-                    state.clipboard.server_text = Some(glyph.to_string());
-                    state.clipboard.pending_copy = Some(glyph.to_string());
+                    state.clipboard.set_copy_text(glyph.to_string());
                 }
             }
             _ if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT => {
@@ -332,6 +331,8 @@ pub fn process_key_event(
         }
         if let Some(step) = overlay_nav_step(&key, modifiers) {
             state.clipboard.move_selection(step.into());
+            let [ow, oh] = state.output_size;
+            state.clipboard.reposition(ow, oh);
             return true;
         }
         let [ow, oh] = state.output_size;

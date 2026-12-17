@@ -1311,7 +1311,41 @@ pub(super) fn rasterize_clipboard(
             fill_rect(buf, size, [pad + 14, ry + 6, 3, row_h - 12], accent);
         }
         let fg = if selected { [0xf8, 0xf8, 0xf2, 0xff] } else { [0xcf, 0xcf, 0xc2, 0xff] };
-        draw_text(buf, size, &entry.preview, pad + 24, ry + 13, 1, fg);
+        if let Some(img) = &entry.image {
+            fill_rounded_rect(buf, size, [pad + 22, ry + 8, 28, 18], 4.0, [0x23, 0x35, 0x39, 0xff]);
+            draw_text(buf, size, "IMG", pad + 27, ry + 14, 1, [0x66, 0xd9, 0xef, 0xff]);
+            let _ = img;
+            draw_text(buf, size, clip_str(&entry.preview, 54), pad + 56, ry + 13, 1, fg);
+        } else {
+            draw_text(buf, size, clip_str(&entry.preview, 62), pad + 24, ry + 13, 1, fg);
+        }
+    }
+
+    if let Some(sel_entry) = filtered.get(state.clipboard.selected_index) {
+        if let Some(img) = &sel_entry.image {
+            if !img.thumb_rgba.is_empty() && img.thumb_w > 0 && img.thumb_h > 0 {
+                let vis_count = filtered.len().clamp(1, max_rows) as i32;
+                let preview_y = list_y + vis_count * row_h + 4;
+                let box_h = crate::ui::clipboard::PREVIEW_PANE_HEIGHT - 12;
+                if preview_y + box_h <= pad + h - 6 {
+                    let box_rect = [pad + 14, preview_y, w - 28, box_h];
+                    fill_rounded_rect(buf, size, box_rect, 6.0, [0x1a, 0x1b, 0x16, 0xff]);
+                    stroke_rounded_rect(buf, size, box_rect, 6.0, 1.0, [0x42, 0x41, 0x37, 0xff]);
+                    let tw = img.thumb_w as i32;
+                    let th = img.thumb_h as i32;
+                    let tx = pad + 24 + ((220 - tw) / 2).max(0);
+                    let ty = preview_y + ((box_h - th) / 2).max(0);
+                    blit_premul(buf, size, &img.thumb_rgba, tw, th, tx, ty);
+                    let dim = format!("{} x {}", img.width, img.height);
+                    draw_text(buf, size, &dim, pad + 256, preview_y + 28, 1, [0x66, 0xd9, 0xef, 0xff]);
+                    draw_text(buf, size, &img.mime, pad + 256, preview_y + 46, 1, [0xa6, 0xe2, 0x2e, 0xff]);
+                    let kb = img.bytes.len().div_ceil(1024);
+                    let sz = format!("{kb} KB");
+                    draw_text(buf, size, &sz, pad + 256, preview_y + 64, 1, [0xcf, 0xcf, 0xc2, 0xff]);
+                    draw_text(buf, size, "Enter: copy", pad + 256, preview_y + 88, 1, [0x75, 0x71, 0x5e, 0xff]);
+                }
+            }
+        }
     }
     let _ = total;
 }

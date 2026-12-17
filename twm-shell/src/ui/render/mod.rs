@@ -7,9 +7,11 @@
 
 pub mod overlays;
 pub mod png;
+pub mod png_decode;
 pub mod primitives;
 
 pub use png::{capture_screenshot, write_png_rgba};
+pub use png_decode::{decode_png_rgba, downsample_rgba_premul};
 
 use overlays::*;
 use primitives::*;

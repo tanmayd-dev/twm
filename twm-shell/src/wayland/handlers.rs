@@ -516,10 +516,17 @@ impl SelectionHandler for WaylandState {
             return;
         };
         let mimes = source.mime_types();
-        let preferred = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+        let image_mime = ["image/png", "image/jpeg", "image/webp", "image/bmp"]
             .into_iter()
             .find(|cand| mimes.iter().any(|m| m == cand));
-        let Some(mime) = preferred else {
+        let (mime, is_image) = if let Some(img_m) = image_mime {
+            (img_m, true)
+        } else if let Some(txt_m) = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+            .into_iter()
+            .find(|cand| mimes.iter().any(|m| m == cand))
+        {
+            (txt_m, false)
+        } else {
             return;
         };
         let Ok((read_fd, write_fd)) = nix::unistd::pipe() else {
@@ -528,24 +535,37 @@ impl SelectionHandler for WaylandState {
         if request_data_device_client_selection(&seat, mime.to_string(), write_fd).is_err() {
             return;
         }
+        let mime_owned = mime.to_string();
         let shell_state = std::sync::Arc::clone(&self.shell_state);
         std::thread::spawn(move || {
             use std::io::Read;
             let mut file = std::fs::File::from(read_fd);
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut total = 0usize;
-            while total < buf.len() {
-                match file.read(&mut buf[total..]) {
+            let max_bytes = if is_image {
+                crate::ui::clipboard::MAX_IMAGE_BYTES
+            } else {
+                64 * 1024
+            };
+            let mut buf = Vec::with_capacity(if is_image { 64 * 1024 } else { 4096 });
+            let mut chunk = [0u8; 16384];
+            while buf.len() < max_bytes {
+                let want = chunk.len().min(max_bytes - buf.len());
+                match file.read(&mut chunk[..want]) {
                     Ok(0) => break,
-                    Ok(n) => total += n,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
-            if total > 0 {
-                if let Ok(text) = String::from_utf8(buf[..total].to_vec()) {
+            if !buf.is_empty() {
+                if is_image {
+                    if let Ok(mut s) = shell_state.lock() {
+                        s.clipboard.push_image(mime_owned, buf);
+                        s.wake_compositor();
+                    }
+                } else if let Ok(text) = String::from_utf8(buf) {
                     if let Ok(mut s) = shell_state.lock() {
                         s.clipboard.push_text(text);
+                        s.wake_compositor();
                     }
                 }
             }
@@ -563,24 +583,35 @@ impl SelectionHandler for WaylandState {
         if ty != SelectionTarget::Clipboard {
             return;
         }
-        if !matches!(
-            mime_type.as_str(),
-            "text/plain;charset=utf-8" | "text/plain" | "UTF8_STRING"
-        ) {
-            return;
-        }
-        let text = self
+        let copy = self
             .shell_state
             .lock()
             .ok()
-            .and_then(|s| s.clipboard.server_text.clone());
-        let Some(text) = text else {
+            .and_then(|s| s.clipboard.server_copy.clone());
+        let Some(copy) = copy else {
             return;
+        };
+        let payload: Vec<u8> = match copy {
+            crate::ui::clipboard::ClipboardCopy::Text(text) => {
+                if !matches!(
+                    mime_type.as_str(),
+                    "text/plain;charset=utf-8" | "text/plain" | "UTF8_STRING"
+                ) {
+                    return;
+                }
+                text.into_bytes()
+            }
+            crate::ui::clipboard::ClipboardCopy::Image { mime, bytes } => {
+                if mime_type != mime {
+                    return;
+                }
+                bytes
+            }
         };
         std::thread::spawn(move || {
             use std::io::Write;
             let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(text.as_bytes());
+            let _ = file.write_all(&payload);
         });
     }
 }

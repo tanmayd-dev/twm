@@ -3160,18 +3160,22 @@ impl WaylandServer {
             }
         }
 
-        if let Some(text) = pending_copy {
-            if let Ok(mut s) = self.state.shell_state.lock() {
-                s.clipboard.server_text = Some(text);
-            }
-            smithay::wayland::selection::data_device::set_data_device_selection(
-                &self.display.handle(),
-                &self.state.seat,
-                vec![
+        if let Some(copy) = pending_copy {
+            let mimes = match &copy {
+                crate::ui::clipboard::ClipboardCopy::Text(_) => vec![
                     "text/plain;charset=utf-8".to_string(),
                     "text/plain".to_string(),
                     "UTF8_STRING".to_string(),
                 ],
+                crate::ui::clipboard::ClipboardCopy::Image { mime, .. } => vec![mime.clone()],
+            };
+            if let Ok(mut s) = self.state.shell_state.lock() {
+                s.clipboard.server_copy = Some(copy);
+            }
+            smithay::wayland::selection::data_device::set_data_device_selection(
+                &self.display.handle(),
+                &self.state.seat,
+                mimes,
                 (),
             );
         }
