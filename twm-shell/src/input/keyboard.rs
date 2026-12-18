@@ -222,10 +222,11 @@ pub fn process_key_event(
             return true;
         }
         match key.as_str() {
-            "escape" if modifiers == KeyModifiers::NONE => state.file_picker.cancel(),
+            "escape" if modifiers == KeyModifiers::NONE => state.file_picker.escape(),
             "tab" if modifiers == KeyModifiers::NONE => state.file_picker.toggle_focus(),
             "backspace" if modifiers == KeyModifiers::NONE => state.file_picker.backspace(),
             "h" if modifiers == KeyModifiers::CTRL => state.file_picker.toggle_hidden(),
+            "n" if modifiers == KeyModifiers::CTRL => state.file_picker.start_new_folder(),
             "s" if modifiers == KeyModifiers::CTRL => state.file_picker.confirm_primary_action(),
             "return" | "enter"
                 if modifiers == KeyModifiers::CTRL || modifiers == KeyModifiers::SHIFT =>

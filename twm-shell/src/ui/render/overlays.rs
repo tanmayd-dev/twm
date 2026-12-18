@@ -731,12 +731,12 @@ pub(super) fn rasterize_file_picker(
     stroke_rounded_rect(buf, size, [pad + 14, pad + 10, badge_w, 20], 5.0, 1.0, badge_fg);
     draw_text(buf, size, badge_txt, pad + 20, pad + 17, 1, badge_fg);
 
+    let (new_r, up_r, home_r, hid_r) = fp.header_button_rects();
     let title_x = pad + 14 + badge_w + 10;
-    let max_title_chars = ((w - title_x - 180) / 6).max(8) as usize;
+    let max_title_chars = ((new_r[0] - (title_x - pad) - 8) / 6).max(8) as usize;
     let title_clipped: String = fp.title.chars().take(max_title_chars).collect();
     draw_text(buf, size, &title_clipped, title_x, pad + 17, 1, [0xf8, 0xf8, 0xf2, 0xff]);
 
-    let (up_r, home_r, hid_r) = fp.header_button_rects();
     let draw_hdr_btn = |r: [i32; 4], label: &str, active: bool, buf: &mut [u8]| {
         let bg = if active { [0x34, 0x3a, 0x28, 0xff] } else { [0x2a, 0x2b, 0x24, 0xff] };
         let bd = if active { [0xa6, 0xe2, 0x2e, 0xd0] } else { [0x46, 0x45, 0x3b, 0xd0] };
@@ -746,6 +746,7 @@ pub(super) fn rasterize_file_picker(
         let tw = (label.chars().count() as i32) * 6;
         draw_text(buf, size, label, pad + r[0] + (r[2] - tw) / 2, pad + r[1] + 8, 1, fg);
     };
+    draw_hdr_btn(new_r, "+ Dir", fp.focus == PickerFocus::NewFolder, buf);
     draw_hdr_btn(up_r, "..", false, buf);
     draw_hdr_btn(home_r, "Home", false, buf);
     draw_hdr_btn(hid_r, if fp.show_hidden { "Dot:ON" } else { "Dot" }, fp.show_hidden, buf);
@@ -775,7 +776,7 @@ pub(super) fn rasterize_file_picker(
     }
 
     // Filter bar: y in [68, 96)
-    let filter_focused = !fp.save_mode || fp.focus == PickerFocus::List;
+    let filter_focused = fp.focus == PickerFocus::List;
     let filter_border = if filter_focused && !fp.query.is_empty() {
         [0x66, 0xd9, 0xef, 0xd8]
     } else {
@@ -820,7 +821,7 @@ pub(super) fn rasterize_file_picker(
         for (vis_idx, entry) in filtered.iter().skip(start).take(count).enumerate() {
             let idx = start + vis_idx;
             let ry = list_y + (vis_idx as i32) * row_h;
-            let selected = idx == fp.selected_index && (!fp.save_mode || fp.focus == PickerFocus::List);
+            let selected = idx == fp.selected_index && fp.focus == PickerFocus::List;
             if selected {
                 fill_rounded_rect(buf, size, [pad + 12, ry + 2, w - 24, row_h - 4], 6.0, [0x24, 0x35, 0x3a, 0xff]);
                 fill_rect(buf, size, [pad + 14, ry + 6, 3, row_h - 12], [0x66, 0xd9, 0xef, 0xff]);
@@ -849,8 +850,40 @@ pub(super) fn rasterize_file_picker(
     let footer_top = pad + h - fp.footer_height();
     fill_rect(buf, size, [pad + 14, footer_top, w - 28, 1], [0x38, 0x37, 0x2e, 0xd0]);
 
-    // Dedicated Filename input box in save_mode
-    if fp.save_mode {
+    // Dedicated New Folder input box or Filename input box in save_mode
+    if fp.focus == PickerFocus::NewFolder {
+        let (input_r, create_r, cancel_nf_r) = fp.new_folder_bar_rects();
+        let nf_bd = if fp.new_folder_error.is_some() {
+            [0xf9, 0x26, 0x72, 0xe8]
+        } else {
+            [0x66, 0xd9, 0xef, 0xe8]
+        };
+        fill_rounded_rect(buf, size, [pad + input_r[0], pad + input_r[1], input_r[2], input_r[3]], 6.0, [0x17, 0x18, 0x14, 0xff]);
+        stroke_rounded_rect(buf, size, [pad + input_r[0], pad + input_r[1], input_r[2], input_r[3]], 6.0, 1.0, nf_bd);
+        draw_text(buf, size, "New Dir:", pad + input_r[0] + 8, pad + input_r[1] + 9, 1, [0x66, 0xd9, 0xef, 0xff]);
+        if fp.new_folder_name.is_empty() {
+            draw_text(buf, size, "Type folder name...", pad + input_r[0] + 62, pad + input_r[1] + 9, 1, [0x75, 0x71, 0x5e, 0xff]);
+        } else {
+            let max_nf = ((input_r[2] - 74) / 6).max(12) as usize;
+            let clipped: String = fp.new_folder_name.chars().rev().take(max_nf).collect::<Vec<_>>().into_iter().rev().collect();
+            let line = format!("{clipped}_");
+            draw_text(buf, size, &line, pad + input_r[0] + 62, pad + input_r[1] + 9, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        }
+
+        let can_create = fp.can_create_folder();
+        let (cr_bg, cr_bd, cr_fg) = if can_create {
+            ([0x22, 0x35, 0x3a, 0xff], [0x66, 0xd9, 0xef, 0xf0], [0x66, 0xd9, 0xef, 0xff])
+        } else {
+            ([0x24, 0x25, 0x20, 0xff], [0x3c, 0x3b, 0x32, 0xd0], [0x6c, 0x6a, 0x5c, 0xff])
+        };
+        fill_rounded_rect(buf, size, [pad + create_r[0], pad + create_r[1], create_r[2], create_r[3]], 6.0, cr_bg);
+        stroke_rounded_rect(buf, size, [pad + create_r[0], pad + create_r[1], create_r[2], create_r[3]], 6.0, 1.0, cr_bd);
+        draw_text(buf, size, "Create", pad + create_r[0] + (create_r[2] - 36) / 2, pad + create_r[1] + 9, 1, cr_fg);
+
+        fill_rounded_rect(buf, size, [pad + cancel_nf_r[0], pad + cancel_nf_r[1], cancel_nf_r[2], cancel_nf_r[3]], 6.0, [0x2a, 0x2b, 0x24, 0xff]);
+        stroke_rounded_rect(buf, size, [pad + cancel_nf_r[0], pad + cancel_nf_r[1], cancel_nf_r[2], cancel_nf_r[3]], 6.0, 1.0, [0x4c, 0x4b, 0x40, 0xff]);
+        draw_text(buf, size, "x", pad + cancel_nf_r[0] + (cancel_nf_r[2] - 6) / 2, pad + cancel_nf_r[1] + 9, 1, [0xcf, 0xcf, 0xc2, 0xff]);
+    } else if fp.save_mode {
         let fn_focused = fp.focus == PickerFocus::Filename;
         let fn_bd = if fn_focused {
             [0xa6, 0xe2, 0x2e, 0xe8]
@@ -874,14 +907,20 @@ pub(super) fn rasterize_file_picker(
     }
 
     // Footer hint + Cancel / Primary Action buttons
-    let hint = if fp.save_mode {
-        "Tab: switch focus  Ctrl+S: save"
+    let (hint, hint_fg) = if fp.focus == PickerFocus::NewFolder {
+        if let Some(err) = &fp.new_folder_error {
+            (err.as_str(), [0xf9, 0x26, 0x72, 0xff])
+        } else {
+            ("Enter: create folder  Esc: cancel", [0x75, 0x71, 0x5e, 0xff])
+        }
+    } else if fp.save_mode {
+        ("Tab: focus  Ctrl+N: new dir  Ctrl+S: save", [0x75, 0x71, 0x5e, 0xff])
     } else if fp.directory_mode {
-        "Enter: open dir  Ctrl+Enter: select"
+        ("Enter: open  Ctrl+N: new dir  Ctrl+Enter: select", [0x75, 0x71, 0x5e, 0xff])
     } else {
-        "Enter: open/pick  Ctrl+H: hidden"
+        ("Enter: open  Ctrl+N: new dir  Ctrl+H: hidden", [0x75, 0x71, 0x5e, 0xff])
     };
-    draw_text(buf, size, hint, pad + 16, pad + h - 28, 1, [0x75, 0x71, 0x5e, 0xff]);
+    draw_text(buf, size, hint, pad + 16, pad + h - 28, 1, hint_fg);
 
     let (cancel_r, confirm_r) = fp.footer_button_rects();
     fill_rounded_rect(buf, size, [pad + cancel_r[0], pad + cancel_r[1], cancel_r[2], cancel_r[3]], 6.0, [0x2a, 0x2b, 0x24, 0xff]);

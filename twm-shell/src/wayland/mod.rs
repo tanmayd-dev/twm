@@ -1572,12 +1572,22 @@ impl WaylandState {
                 use crate::ui::file_picker::{FilePickerHit, PickerFocus};
                 match shell.file_picker.hit_test(x, y) {
                     Some(FilePickerHit::Breadcrumb(path)) => shell.file_picker.navigate_to(&path),
+                    Some(FilePickerHit::NewFolderBtn) => shell.file_picker.start_new_folder(),
                     Some(FilePickerHit::UpBtn) => shell.file_picker.navigate_up(),
                     Some(FilePickerHit::HomeBtn) => shell.file_picker.jump_home(),
                     Some(FilePickerHit::HiddenBtn) => shell.file_picker.toggle_hidden(),
                     Some(FilePickerHit::FilterBar) => shell.file_picker.focus = PickerFocus::List,
                     Some(FilePickerHit::FilenameBar) => {
                         shell.file_picker.focus = PickerFocus::Filename;
+                    }
+                    Some(FilePickerHit::NewFolderBar) => {
+                        shell.file_picker.focus = PickerFocus::NewFolder;
+                    }
+                    Some(FilePickerHit::CreateFolderBtn) => {
+                        shell.file_picker.create_new_folder();
+                    }
+                    Some(FilePickerHit::CancelNewFolderBtn) => {
+                        shell.file_picker.cancel_new_folder();
                     }
                     Some(FilePickerHit::Row(idx)) => {
                         if shell.file_picker.selected_index == idx

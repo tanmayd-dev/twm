@@ -14,16 +14,21 @@ pub enum PickerFocus {
     #[default]
     List,
     Filename,
+    NewFolder,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilePickerHit {
     Breadcrumb(String),
+    NewFolderBtn,
     UpBtn,
     HomeBtn,
     HiddenBtn,
     FilterBar,
     FilenameBar,
+    NewFolderBar,
+    CreateFolderBtn,
+    CancelNewFolderBtn,
     Row(usize),
     CancelBtn,
     ConfirmBtn,
@@ -48,6 +53,10 @@ pub struct FilePickerState {
     pub title: String,
     pub current_dir: String,
     pub filename: String,
+    #[serde(default)]
+    pub new_folder_name: String,
+    #[serde(default)]
+    pub new_folder_error: Option<String>,
     pub query: String,
     pub entries: Vec<FileEntry>,
     pub selected_index: usize,
@@ -74,6 +83,8 @@ impl FilePickerState {
             title: "Select File".to_string(),
             current_dir: home,
             filename: String::new(),
+            new_folder_name: String::new(),
+            new_folder_error: None,
             query: String::new(),
             entries: Vec::new(),
             selected_index: 0,
@@ -119,6 +130,8 @@ impl FilePickerState {
             }
         }
         self.filename = initial_name.unwrap_or("").to_string();
+        self.new_folder_name.clear();
+        self.new_folder_error = None;
         self.query.clear();
         self.selected_index = 0;
         self.pending_result = None;
@@ -216,15 +229,22 @@ impl FilePickerState {
     }
 
     pub fn toggle_focus(&mut self) {
+        if self.focus == PickerFocus::NewFolder {
+            return;
+        }
         if self.save_mode {
             self.focus = match self.focus {
                 PickerFocus::Filename => PickerFocus::List,
                 PickerFocus::List => PickerFocus::Filename,
+                PickerFocus::NewFolder => PickerFocus::NewFolder,
             };
         }
     }
 
     pub fn move_selection(&mut self, delta: isize) {
+        if self.focus == PickerFocus::NewFolder {
+            return;
+        }
         if self.save_mode {
             self.focus = PickerFocus::List;
         }
@@ -238,7 +258,12 @@ impl FilePickerState {
     }
 
     pub fn input_char(&mut self, c: char) {
-        if self.save_mode && self.focus == PickerFocus::Filename {
+        if self.focus == PickerFocus::NewFolder {
+            if c != '/' && c != '\0' {
+                self.new_folder_name.push(c);
+                self.new_folder_error = None;
+            }
+        } else if self.save_mode && self.focus == PickerFocus::Filename {
             if c != '/' {
                 self.filename.push(c);
             }
@@ -253,12 +278,94 @@ impl FilePickerState {
     }
 
     pub fn backspace(&mut self) {
-        if self.save_mode && self.focus == PickerFocus::Filename {
+        if self.focus == PickerFocus::NewFolder {
+            self.new_folder_name.pop();
+            self.new_folder_error = None;
+        } else if self.save_mode && self.focus == PickerFocus::Filename {
             self.filename.pop();
         } else if self.query.pop().is_none() {
             self.navigate_up();
         } else {
             self.selected_index = 0;
+        }
+    }
+
+    pub fn start_new_folder(&mut self) {
+        if self.focus == PickerFocus::NewFolder {
+            self.cancel_new_folder();
+        } else {
+            self.focus = PickerFocus::NewFolder;
+            self.new_folder_name.clear();
+            self.new_folder_error = None;
+        }
+    }
+
+    pub fn cancel_new_folder(&mut self) {
+        self.new_folder_name.clear();
+        self.new_folder_error = None;
+        self.focus = if self.save_mode {
+            PickerFocus::Filename
+        } else {
+            PickerFocus::List
+        };
+    }
+
+    pub fn escape(&mut self) {
+        if self.focus == PickerFocus::NewFolder {
+            self.cancel_new_folder();
+        } else {
+            self.cancel();
+        }
+    }
+
+    pub fn can_create_folder(&self) -> bool {
+        let trimmed = self.new_folder_name.trim();
+        !trimmed.is_empty()
+            && trimmed != "."
+            && trimmed != ".."
+            && !trimmed.contains('/')
+            && !trimmed.contains('\0')
+    }
+
+    pub fn create_new_folder(&mut self) -> bool {
+        let trimmed = self.new_folder_name.trim().to_string();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\0')
+        {
+            self.new_folder_error = Some("Invalid folder name".to_string());
+            return false;
+        }
+        let target = PathBuf::from(&self.current_dir).join(&trimmed);
+        if target.exists() {
+            self.new_folder_error = Some(if target.is_dir() {
+                "Folder already exists".to_string()
+            } else {
+                "A file with that name exists".to_string()
+            });
+            return false;
+        }
+        match std::fs::create_dir(&target) {
+            Ok(()) => {
+                if trimmed.starts_with('.') && !self.show_hidden {
+                    self.show_hidden = true;
+                }
+                self.query.clear();
+                self.new_folder_name.clear();
+                self.new_folder_error = None;
+                self.focus = PickerFocus::List;
+                self.reload_dir();
+                if let Some(idx) = self.entries.iter().position(|e| e.is_dir && e.name == trimmed) {
+                    self.selected_index = idx;
+                }
+                true
+            }
+            Err(e) => {
+                self.new_folder_error = Some(format!("Create failed: {e}"));
+                false
+            }
         }
     }
 
@@ -319,6 +426,10 @@ impl FilePickerState {
     }
 
     pub fn confirm(&mut self) {
+        if self.focus == PickerFocus::NewFolder {
+            self.create_new_folder();
+            return;
+        }
         if self.save_mode && self.focus == PickerFocus::Filename {
             self.try_finish_save();
             return;
@@ -386,21 +497,42 @@ impl FilePickerState {
         FOOTER_HEIGHT
     }
 
-    /// Quick-action button rects `[x, y, w, h]` in panel-local coordinates: `(up, home, hidden)`.
-    pub fn header_button_rects(&self) -> ([i32; 4], [i32; 4], [i32; 4]) {
+    /// Quick-action button rects `[x, y, w, h]` in panel-local coordinates: `(new_dir, up, home, hidden)`.
+    pub fn header_button_rects(&self) -> ([i32; 4], [i32; 4], [i32; 4], [i32; 4]) {
         let w = self.geometry[2];
         let btn_y = 10;
         let btn_h = 22;
         let hid_w = 64;
         let home_w = 48;
         let up_w = 38;
+        let new_w = 60;
         let hid_x = w - 14 - hid_w;
         let home_x = hid_x - 6 - home_w;
         let up_x = home_x - 6 - up_w;
+        let new_x = up_x - 6 - new_w;
         (
+            [new_x, btn_y, new_w, btn_h],
             [up_x, btn_y, up_w, btn_h],
             [home_x, btn_y, home_w, btn_h],
             [hid_x, btn_y, hid_w, btn_h],
+        )
+    }
+
+    /// New-folder input bar rects `[x, y, w, h]` in panel-local coordinates: `(input, create_btn, cancel_btn)`.
+    pub fn new_folder_bar_rects(&self) -> ([i32; 4], [i32; 4], [i32; 4]) {
+        let w = self.geometry[2];
+        let h = self.geometry[3];
+        let y = h - FOOTER_HEIGHT + 6;
+        let bh = 26;
+        let cancel_w = 26;
+        let create_w = 64;
+        let cancel_x = w - 14 - cancel_w;
+        let create_x = cancel_x - 6 - create_w;
+        let input_w = (create_x - 6 - 14).max(120);
+        (
+            [14, y, input_w, bh],
+            [create_x, y, create_w, bh],
+            [cancel_x, y, cancel_w, bh],
         )
     }
 
@@ -429,7 +561,10 @@ impl FilePickerState {
         }
         let in_r = |r: [i32; 4]| lx >= r[0] && lx < r[0] + r[2] && ly >= r[1] && ly < r[1] + r[3];
 
-        let (up_r, home_r, hid_r) = self.header_button_rects();
+        let (new_r, up_r, home_r, hid_r) = self.header_button_rects();
+        if in_r(new_r) {
+            return Some(FilePickerHit::NewFolderBtn);
+        }
         if in_r(up_r) {
             return Some(FilePickerHit::UpBtn);
         }
@@ -480,7 +615,18 @@ impl FilePickerState {
             return Some(FilePickerHit::ConfirmBtn);
         }
 
-        if self.save_mode && ly >= ph - FOOTER_HEIGHT && ly < ph - 42 && lx >= 14 && lx < pw - 14 {
+        if self.focus == PickerFocus::NewFolder {
+            let (input_r, create_r, cancel_nf_r) = self.new_folder_bar_rects();
+            if in_r(create_r) {
+                return Some(FilePickerHit::CreateFolderBtn);
+            }
+            if in_r(cancel_nf_r) {
+                return Some(FilePickerHit::CancelNewFolderBtn);
+            }
+            if in_r(input_r) {
+                return Some(FilePickerHit::NewFolderBar);
+            }
+        } else if self.save_mode && ly >= ph - FOOTER_HEIGHT && ly < ph - 42 && lx >= 14 && lx < pw - 14 {
             return Some(FilePickerHit::FilenameBar);
         }
 
@@ -540,5 +686,115 @@ mod tests {
         fp.confirm();
         assert!(!fp.visible);
         assert_eq!(fp.pending_result, Some(Ok(vec!["file:///tmp/sonic.bin".to_string()])));
+    }
+
+    #[test]
+    fn directory_mode_create_new_folder_and_select_it() {
+        let base = std::env::temp_dir().join(format!(
+            "twm_fp_new_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("aaa_existing")).unwrap();
+
+        let mut fp = FilePickerState::new(1920, 1080);
+        fp.open(
+            "Select Folder",
+            false,
+            true,
+            Some(&base.to_string_lossy()),
+            None,
+            1920,
+            1080,
+        );
+        assert!(fp.directory_mode);
+        assert_eq!(fp.focus, PickerFocus::List);
+
+        // Start new folder creation, type name, and confirm
+        fp.start_new_folder();
+        assert_eq!(fp.focus, PickerFocus::NewFolder);
+        for ch in "zzz_created".chars() {
+            fp.input_char(ch);
+        }
+        assert!(fp.can_create_folder());
+        fp.confirm();
+
+        let created_path = base.join("zzz_created");
+        assert!(created_path.is_dir());
+        assert_eq!(fp.focus, PickerFocus::List);
+        assert_eq!(
+            fp.filtered_entries().get(fp.selected_index).map(|e| e.name.as_str()),
+            Some("zzz_created")
+        );
+
+        // Selecting directory now picks the newly created folder
+        fp.confirm_primary_action();
+        assert!(!fp.visible);
+        assert_eq!(
+            fp.pending_result,
+            Some(Ok(vec![format!("file://{}", created_path.to_string_lossy())]))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_folder_escape_and_validation() {
+        let base = std::env::temp_dir().join(format!(
+            "twm_fp_new_dir_err_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dup")).unwrap();
+
+        let mut fp = FilePickerState::new(1920, 1080);
+        fp.open(
+            "Select Folder",
+            false,
+            true,
+            Some(&base.to_string_lossy()),
+            None,
+            1920,
+            1080,
+        );
+
+        // Escape during NewFolder only cancels NewFolder, not the whole picker
+        fp.start_new_folder();
+        assert_eq!(fp.focus, PickerFocus::NewFolder);
+        fp.escape();
+        assert!(fp.visible);
+        assert_eq!(fp.focus, PickerFocus::List);
+
+        // Duplicate folder name shows error and keeps NewFolder focus
+        fp.start_new_folder();
+        for ch in "dup".chars() {
+            fp.input_char(ch);
+        }
+        assert!(!fp.create_new_folder());
+        assert!(fp.new_folder_error.is_some());
+        assert_eq!(fp.focus, PickerFocus::NewFolder);
+
+        // Backspace clears error
+        fp.backspace();
+        assert!(fp.new_folder_error.is_none());
+
+        // Hit-testing header "+ Dir" and footer "Create" / "x"
+        let [px, py, _, _] = fp.geometry;
+        let (new_r, _, _, _) = fp.header_button_rects();
+        assert_eq!(
+            fp.hit_test((px + new_r[0] + 2) as f64, (py + new_r[1] + 2) as f64),
+            Some(FilePickerHit::NewFolderBtn)
+        );
+        let (_, create_r, cancel_nf_r) = fp.new_folder_bar_rects();
+        assert_eq!(
+            fp.hit_test((px + create_r[0] + 2) as f64, (py + create_r[1] + 2) as f64),
+            Some(FilePickerHit::CreateFolderBtn)
+        );
+        assert_eq!(
+            fp.hit_test((px + cancel_nf_r[0] + 2) as f64, (py + cancel_nf_r[1] + 2) as f64),
+            Some(FilePickerHit::CancelNewFolderBtn)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

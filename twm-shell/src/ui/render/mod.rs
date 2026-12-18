@@ -309,6 +309,8 @@ pub(crate) fn render_foreground_overlays(
             key = hash_bytes(key, state.file_picker.current_dir.as_bytes());
             key = hash_bytes(key, state.file_picker.query.as_bytes());
             key = hash_bytes(key, state.file_picker.filename.as_bytes());
+            key = hash_bytes(key, state.file_picker.new_folder_name.as_bytes());
+            key = hash_bytes(key, state.file_picker.new_folder_error.as_deref().unwrap_or("").as_bytes());
             push_cached_overlay(
                 &mut elements,
                 renderer,
