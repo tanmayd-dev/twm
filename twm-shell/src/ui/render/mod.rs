@@ -395,6 +395,39 @@ pub(crate) fn render_foreground_overlays(
             );
         }
 
+        if state.sysmon.visible {
+            let [_, _, sw, sh] = state.sysmon.geometry;
+            let mut key = hash_panel_key(sw, sh);
+            key = hash_u32(key, state.sysmon.cpu_percent as u32);
+            key = hash_u32(key, state.sysmon.mem_percent as u32);
+            key = hash_u32(key, state.sysmon.gpu_percent.map(|v| v as u32 + 1).unwrap_or(0));
+            key = hash_u32(key, state.sysmon.sort_by as u32);
+            key = hash_u32(key, state.sysmon.hovered_row.map(|v| v as u32 + 1).unwrap_or(0));
+            for &v in &state.sysmon.cpu_history {
+                key = hash_u32(key, v as u32);
+            }
+            for &v in &state.sysmon.mem_history {
+                key = hash_u32(key, v as u32);
+            }
+            for &v in &state.sysmon.gpu_history {
+                key = hash_u32(key, v.map(|x| x as u32 + 1).unwrap_or(0));
+            }
+            for p in state.sysmon.processes.iter().take(crate::ui::sysmon::MAX_PROCESS_ROWS) {
+                key = hash_i32(key, p.pid);
+                key = hash_u32(key, (p.cpu * 10.0) as u32);
+                key = hash_u32(key, (p.mem * 10.0) as u32);
+                key = hash_bytes(key, p.comm.as_bytes());
+            }
+            push_cached_overlay(
+                &mut elements,
+                renderer,
+                &mut caches.sysmon_popup,
+                state.sysmon.geometry,
+                key,
+                |buf, w, h| rasterize_sysmon_popup(buf, w, h, SHADOW_PAD, &state.sysmon),
+            );
+        }
+
         if state.tag_grid.visible {
             let [_, _, tw, th] = state.tag_grid.geometry;
             let mut key = hash_panel_key(tw, th);
@@ -613,6 +646,7 @@ pub(crate) fn render_foreground_overlays(
         if !state.night_light.visible { caches.night_light_popup = None; }
         if !state.network_popup.visible { caches.network_popup = None; }
         if !state.bt_popup.visible { caches.bt_popup = None; }
+        if !state.sysmon.visible { caches.sysmon_popup = None; }
         if !state.tag_grid.visible { caches.tag_grid = None; }
         if !state.emoji.visible { caches.emoji = None; }
         if !state.clipboard.visible { caches.clipboard = None; }

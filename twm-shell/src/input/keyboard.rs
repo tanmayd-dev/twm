@@ -512,6 +512,7 @@ pub fn process_key_event(
         }
         "f9" if exact(KeyModifiers::LOGO) => {
             state.night_light.toggle();
+            crate::signal_status_refresh(&state.status_refresh);
             needs_relayout = false;
         }
         "g" if exact(KeyModifiers::LOGO) => {
@@ -1041,6 +1042,7 @@ pub fn execute_sysmenu_action(
         }
         "toggle-night-light" => {
             state.night_light.toggle();
+            crate::signal_status_refresh(&state.status_refresh);
             false
         }
         "spotlight" => {

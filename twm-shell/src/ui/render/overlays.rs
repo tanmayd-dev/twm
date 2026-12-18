@@ -102,8 +102,26 @@ fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4],
                 ([0x2a, 0x37, 0x22, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg)
             }
         }
+        "twm-sysmon" => {
+            let high = widget
+                .text
+                .split_whitespace()
+                .filter_map(|t| t.trim_end_matches('%').parse::<u32>().ok())
+                .any(|p| p >= 85);
+            if high {
+                ([0x3c, 0x24, 0x2d, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xff, 0xd8, 0xe0, 0xff])
+            } else {
+                ([0x22, 0x35, 0x2e, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg)
+            }
+        }
         "twm-clock" => ([0x37, 0x34, 0x24, 0xff], [0xe6, 0xdb, 0x74, 0xff], fg),
-        "twm-nightlight" => ([0x3c, 0x24, 0x2d, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xf9, 0x26, 0x72, 0xff]),
+        "twm-nightlight" => {
+            if widget.text.contains("OFF") {
+                ([0x28, 0x29, 0x2e, 0xff], [0x75, 0x71, 0x5e, 0xff], [0xa6, 0xa8, 0xb0, 0xff])
+            } else {
+                ([0x3c, 0x24, 0x2d, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xf9, 0x26, 0x72, 0xff])
+            }
+        }
         "twm-keepawake" => {
             if widget.text.contains("ON") {
                 ([0x3a, 0x33, 0x1e, 0xff], [0xe6, 0xdb, 0x74, 0xff], [0xf8, 0xf8, 0xf2, 0xff])
@@ -111,7 +129,13 @@ fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4],
                 ([0x28, 0x29, 0x2e, 0xff], [0x75, 0x71, 0x5e, 0xff], [0xa6, 0xa8, 0xb0, 0xff])
             }
         }
-        "twm-wifi" => ([0x23, 0x35, 0x39, 0xff], [0x66, 0xd9, 0xef, 0xff], fg),
+        "twm-wifi" => {
+            if widget.text.contains("OFF") || widget.text.contains("---") {
+                ([0x28, 0x29, 0x2e, 0xff], [0x75, 0x71, 0x5e, 0xff], [0xa6, 0xa8, 0xb0, 0xff])
+            } else {
+                ([0x23, 0x35, 0x39, 0xff], [0x66, 0xd9, 0xef, 0xff], fg)
+            }
+        }
         "twm-bt" => ([0x2d, 0x28, 0x3c, 0xff], [0xae, 0x81, 0xff, 0xff], fg),
         "twm-tray-toggle" => ([0x32, 0x31, 0x29, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
         id if id.starts_with("twm-tray-") => ([0x32, 0x31, 0x29, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
@@ -2291,4 +2315,223 @@ pub(super) fn rasterize_polkit_prompt(
     );
 }
 
+pub(super) fn rasterize_sysmon_popup(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    sm: &crate::ui::sysmon::SysMonState,
+) {
+    let size = (bw as u32, bh as u32);
+    let [gx, gy, gw, gh] = sm.geometry;
+    let panel = [pad, pad, gw, gh];
+
+    draw_panel_chrome(
+        buf,
+        size,
+        panel,
+        10.0,
+        pad,
+        64,
+        [0x22, 0x23, 0x1e, 0xf6],
+        1.5,
+        [0xa6, 0xe2, 0x2e, 0xe8],
+        26,
+    );
+
+    draw_text(
+        buf,
+        size,
+        "SYSTEM MONITOR",
+        pad + 14,
+        pad + 15,
+        1,
+        [0xa6, 0xe2, 0x2e, 0xff],
+    );
+
+    let draw_sort_btn = |buf: &mut [u8], r: [i32; 4], label: &str, active: bool| {
+        let (bg, border, fg) = if active {
+            ([0x28, 0x38, 0x22, 0xff], [0xa6, 0xe2, 0x2e, 0xe0], [0xa6, 0xe2, 0x2e, 0xff])
+        } else {
+            ([0x30, 0x31, 0x29, 0xff], [0x50, 0x4f, 0x45, 0xff], [0xa6, 0xa6, 0x9a, 0xff])
+        };
+        draw_pill_button(
+            buf,
+            size,
+            [r[0] - gx + pad, r[1] - gy + pad, r[2], r[3]],
+            5.0,
+            bg,
+            border,
+            fg,
+            label,
+        );
+    };
+    draw_sort_btn(
+        buf,
+        sm.sort_cpu_rect(),
+        "CPU",
+        sm.sort_by == crate::ui::sysmon::SysMonSort::Cpu,
+    );
+    draw_sort_btn(
+        buf,
+        sm.sort_mem_rect(),
+        "MEM",
+        sm.sort_by == crate::ui::sysmon::SysMonSort::Mem,
+    );
+
+    let draw_graph_card = |buf: &mut [u8],
+                           y_off: i32,
+                           title: &str,
+                           right_info: &str,
+                           history: &[Option<u8>],
+                           empty_label: Option<&str>,
+                           accent: [u8; 4]| {
+        let card_x = pad + 14;
+        let card_y = pad + y_off;
+        let card_w = gw - 28;
+        let card_h = 56;
+        fill_rounded_rect(buf, size, [card_x, card_y, card_w, card_h], 6.0, [0x19, 0x1a, 0x16, 0xff]);
+        stroke_rounded_rect(
+            buf,
+            size,
+            [card_x, card_y, card_w, card_h],
+            6.0,
+            1.0,
+            [0x3e, 0x40, 0x36, 0xff],
+        );
+        draw_text(buf, size, title, card_x + 8, card_y + 6, 1, accent);
+        let rx = card_x + card_w - 8 - (right_info.chars().count() as i32 * 6);
+        draw_text(buf, size, right_info, rx, card_y + 6, 1, [0xd0, 0xd0, 0xc6, 0xff]);
+
+        let plot_x = card_x + 8;
+        let plot_y = card_y + 18;
+        let plot_w = card_w - 16;
+        let plot_h = 32;
+        // 50% gridline
+        fill_rect(
+            buf,
+            size,
+            [plot_x, plot_y + plot_h / 2, plot_w, 1],
+            [0x2b, 0x2c, 0x26, 0xff],
+        );
+
+        let has_data = history.iter().any(|v| v.is_some());
+        if !has_data {
+            if let Some(lbl) = empty_label {
+                draw_text(
+                    buf,
+                    size,
+                    lbl,
+                    plot_x + 4,
+                    plot_y + 11,
+                    1,
+                    [0x75, 0x71, 0x5e, 0xff],
+                );
+            }
+            return;
+        }
+
+        let n = crate::ui::sysmon::HISTORY_LEN;
+        let bar_fill = [accent[0], accent[1], accent[2], 0x55];
+        let step_w = plot_w as f32 / n as f32;
+        let start_slot = n.saturating_sub(history.len());
+        for (i, opt_val) in history.iter().enumerate() {
+            let Some(val) = opt_val else { continue };
+            let slot = start_slot + i;
+            let bx = plot_x + (slot as f32 * step_w).floor() as i32;
+            let bw_bar = ((step_w.ceil() as i32) - 1).max(2);
+            let h_px = ((*val as i32 * plot_h) / 100).clamp(1, plot_h);
+            let by = plot_y + plot_h - h_px;
+            fill_rect(buf, size, [bx, by, bw_bar, h_px], bar_fill);
+            fill_rect(buf, size, [bx, by, bw_bar, 2.min(h_px)], accent);
+        }
+    };
+
+    let cpu_hist: Vec<Option<u8>> = sm.cpu_history.iter().copied().map(Some).collect();
+    let mem_hist: Vec<Option<u8>> = sm.mem_history.iter().copied().map(Some).collect();
+    let gpu_hist: Vec<Option<u8>> = sm.gpu_history.iter().copied().collect();
+
+    let cpu_peak = sm.cpu_history.iter().copied().max().unwrap_or(sm.cpu_percent);
+    draw_graph_card(
+        buf,
+        40,
+        &format!("CPU {:>3}% ({}C)", sm.cpu_percent, sm.cpu_cores),
+        &format!("PEAK {:>3}%", cpu_peak),
+        &cpu_hist,
+        None,
+        [0xa6, 0xe2, 0x2e, 0xff],
+    );
+
+    draw_graph_card(
+        buf,
+        102,
+        &format!("MEM {:>3}%", sm.mem_percent),
+        &format!("{:.1}/{:.1} GB", sm.mem_used_gb, sm.mem_total_gb),
+        &mem_hist,
+        None,
+        [0x66, 0xd9, 0xef, 0xff],
+    );
+
+    let gpu_title = match sm.gpu_percent {
+        Some(p) => format!("GPU {:>3}%", p),
+        None => "GPU  N/A".to_string(),
+    };
+    let gpu_right = match (sm.vram_used_gb, sm.vram_total_gb) {
+        (Some(u), Some(t)) => format!("VRAM {:.1}/{:.1}G", u, t),
+        _ => String::new(),
+    };
+    draw_graph_card(
+        buf,
+        164,
+        &gpu_title,
+        &gpu_right,
+        &gpu_hist,
+        Some("NO GPU TELEMETRY"),
+        [0xfd, 0x97, 0x1f, 0xff],
+    );
+
+    // Process table header
+    let hdr_y = pad + 228;
+    draw_text(
+        buf,
+        size,
+        "PID     COMMAND            CPU%   MEM%",
+        pad + 18,
+        hdr_y,
+        1,
+        [0x8f, 0x90, 0x82, 0xff],
+    );
+
+    let list_y = sm.process_list_y() - gy + pad;
+    for (idx, proc) in sm
+        .processes
+        .iter()
+        .take(crate::ui::sysmon::MAX_PROCESS_ROWS)
+        .enumerate()
+    {
+        let ry = list_y + idx as i32 * crate::ui::sysmon::ROW_HEIGHT;
+        let hovered = sm.hovered_row == Some(idx);
+        let row_bg = if hovered {
+            [0x31, 0x33, 0x2b, 0xff]
+        } else if idx % 2 == 0 {
+            [0x27, 0x28, 0x22, 0xff]
+        } else {
+            [0x23, 0x24, 0x1f, 0xff]
+        };
+        fill_rounded_rect(buf, size, [pad + 14, ry, gw - 28, crate::ui::sysmon::ROW_HEIGHT - 2], 4.0, row_bg);
+        let comm_short: String = if proc.comm.chars().count() > 17 {
+            let mut s: String = proc.comm.chars().take(16).collect();
+            s.push('.');
+            s
+        } else {
+            proc.comm.clone()
+        };
+        let row_str = format!(
+            "{:<7} {:<17} {:>5.1}% {:>5.1}%",
+            proc.pid, comm_short, proc.cpu, proc.mem
+        );
+        let fg = [0xf8, 0xf8, 0xf2, 0xff];
+        draw_text(buf, size, &row_str, pad + 20, ry + 6, 1, fg);
+    }
+}
 

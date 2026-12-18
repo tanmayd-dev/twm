@@ -1188,6 +1188,9 @@ impl WaylandState {
                     self.needs_render = true;
                 }
             }
+            if shell.sysmon.visible && shell.sysmon.update_hover(x, y) {
+                self.needs_render = true;
+            }
             let now = Instant::now();
             let scale = shell.anim_scale();
             let next = if shell.sysmenu.visible {
@@ -1518,6 +1521,21 @@ impl WaylandState {
                     self.needs_render = true;
                 }
             }
+            if shell.sysmon.visible {
+                if let Some(hit) = shell.sysmon.hit_test(x, y) {
+                    use crate::ui::sysmon::{SysMonHit, SysMonSort};
+                    match hit {
+                        SysMonHit::SortCpu => shell.sysmon.set_sort(SysMonSort::Cpu),
+                        SysMonHit::SortMem => shell.sysmon.set_sort(SysMonSort::Mem),
+                        SysMonHit::ProcessRow(_) | SysMonHit::Panel => {}
+                    }
+                    self.needs_render = true;
+                    return true;
+                } else {
+                    shell.sysmon.hide();
+                    self.needs_render = true;
+                }
+            }
             if shell.battery_popup.visible {
                 if let Some(hit) = shell.battery_popup.hit_test(x, y) {
                     use crate::ui::bar_popups::BatteryHit;
@@ -1768,7 +1786,7 @@ impl WaylandState {
                                     shell.hide_bar_popups();
                                     let now_ms = crate::power::idle::monotonic_now_ms();
                                     let active = shell.idle.toggle_keep_awake(now_ms);
-                                    let text = if active { "AWAKE ON" } else { "AWAKE" };
+                                    let text = if active { "AWAKE ON" } else { "AWAKE --" };
                                     shell.bar.push_widget(crate::ui::bar::BarWidget {
                                         id: "twm-keepawake".to_string(),
                                         icon: None,
@@ -1793,6 +1811,14 @@ impl WaylandState {
                                     if !was {
                                         shell.bt_popup.toggle(output_width, bh);
                                         refresh_bt = shell.bt_popup.visible;
+                                    }
+                                }
+                                Some("twm:sysmon") => {
+                                    launch = None;
+                                    let was = shell.sysmon.visible;
+                                    shell.hide_bar_popups();
+                                    if !was {
+                                        shell.sysmon.toggle(output_width, bh);
                                     }
                                 }
                                 Some("twm:tray-toggle") => {

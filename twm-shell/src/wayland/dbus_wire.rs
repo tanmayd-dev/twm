@@ -63,7 +63,18 @@ pub fn session_bus_path() -> Option<String> {
 }
 
 pub fn connect_and_hello(bus_path: &str) -> anyhow::Result<(UnixStream, u32)> {
+    connect_and_hello_with_timeout(bus_path, None)
+}
+
+pub fn connect_and_hello_with_timeout(
+    bus_path: &str,
+    timeout: Option<std::time::Duration>,
+) -> anyhow::Result<(UnixStream, u32)> {
     let mut stream = UnixStream::connect(bus_path)?;
+    if let Some(t) = timeout {
+        let _ = stream.set_read_timeout(Some(t));
+        let _ = stream.set_write_timeout(Some(t));
+    }
 
     let uid_str = unsafe { libc::geteuid() }.to_string();
     let uid_hex: String = uid_str
@@ -423,5 +434,26 @@ impl<'a> Cursor<'a> {
         self.pos = align_up(self.pos, 8);
         self.pos = (self.pos + byte_len).min(self.buf.len());
         Some(())
+    }
+
+    pub fn read_signature(&mut self) -> Option<String> {
+        let len = *self.buf.get(self.pos)? as usize;
+        self.pos += 1;
+        if self.pos + len + 1 > self.buf.len() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&self.buf[self.pos..self.pos + len]).into_owned();
+        self.pos += len + 1;
+        Some(s)
+    }
+
+    pub fn read_byte_array(&mut self) -> Option<Vec<u8>> {
+        let len = self.read_u32()? as usize;
+        if self.pos + len > self.buf.len() {
+            return None;
+        }
+        let out = self.buf[self.pos..self.pos + len].to_vec();
+        self.pos += len;
+        Some(out)
     }
 }

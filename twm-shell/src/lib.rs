@@ -153,6 +153,9 @@ pub struct ShellState {
     /// Built-in Bluetooth (BlueZ) popup
     #[serde(default)]
     pub bt_popup: crate::ui::net_bt::BluetoothPopupState,
+    /// Built-in System Monitor popup
+    #[serde(default)]
+    pub sysmon: crate::ui::sysmon::SysMonState,
     /// Native Polkit authentication prompt overlay
     #[serde(default)]
     pub polkit_prompt: crate::ui::polkit::PolkitPromptState,
@@ -306,6 +309,7 @@ impl ShellState {
             clock_popup: Default::default(),
             network_popup: Default::default(),
             bt_popup: Default::default(),
+            sysmon: Default::default(),
             polkit_prompt: Default::default(),
             lockscreen: crate::ui::lockscreen::LockScreenState::new(),
             idle: crate::power::idle::IdlePolicyState::default(),
@@ -362,6 +366,7 @@ impl ShellState {
         self.night_light.hide_popup();
         self.network_popup.hide();
         self.bt_popup.hide();
+        self.sysmon.hide();
     }
 
     pub fn output_geometry(&self) -> [i32; 4] {

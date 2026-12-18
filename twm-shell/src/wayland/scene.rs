@@ -226,6 +226,7 @@ pub(super) fn build_scene_elements_for_output(
                     || shell.night_light.visible
                     || shell.network_popup.visible
                     || shell.bt_popup.visible
+                    || shell.sysmon.visible
                     || shell.file_picker.visible
                     || shell.share_picker.visible
                     || shell.tag_grid.visible
