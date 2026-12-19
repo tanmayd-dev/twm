@@ -95,7 +95,7 @@ fn run_polkit_loop(shell_state: &Arc<Mutex<ShellState>>) -> anyhow::Result<()> {
         "/org/freedesktop/PolicyKit1/Authority",
         "org.freedesktop.PolicyKit1.Authority",
         "RegisterAuthenticationAgent",
-        "((sa{sv})ss)",
+        "(sa{sv})ss",
         &reg_body,
     );
     stream.write_all(&reg_msg)?;
