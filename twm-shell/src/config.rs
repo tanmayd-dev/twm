@@ -123,8 +123,6 @@ pub struct WindowRule {
 }
 
 /// Compile-time window rules matched against `app_id` or `title` substrings.
-/// Windows stay on the active workspace (1-5) by default; tags 6-9 are hidden
-/// dedicated tags accessible via `Super+6..9` or the `Super+g` Tag Grid.
 pub const WINDOW_RULES: &[WindowRule] = &[];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,22 +142,17 @@ pub const AUTOSTART_COMMANDS: &[&str] = &[];
 // Tags (workspaces)
 // ---------------------------------------------------------------------------
 
-/// Number of tags (workspaces). Tags are numbered 1..=NUM_TAGS.
-pub const NUM_TAGS: usize = 9;
+/// Number of tags (workspaces). Tags are numbered 1..=NUM_TAGS (`Super+6..9` are free).
+pub const NUM_TAGS: usize = 5;
 
-/// Number of free (always-visible) tags (`1..=FREE_TAGS`). Tags `6..=9` are
-/// dedicated auto-hide tags only shown in the bar when occupied or active.
+/// Number of free (always-visible) tags (`1..=FREE_TAGS`).
 pub const FREE_TAGS: u32 = 5;
 
 /// Human-readable tag names (index 0 → tag 1).
-pub const TAG_NAMES: [&str; NUM_TAGS] = [
-    "1", "2", "3", "4", "5", "6M", "7V", "8W", "9G",
-];
+pub const TAG_NAMES: [&str; NUM_TAGS] = ["1", "2", "3", "4", "5"];
 
 /// Descriptive labels for the Tag Grid Switcher (index 0 → tag 1).
-pub const TAG_GRID_LABELS: [&str; NUM_TAGS] = [
-    "1", "2", "3", "4", "5", "6 Chat", "7 Media", "8 Web", "9 Games",
-];
+pub const TAG_GRID_LABELS: [&str; NUM_TAGS] = ["1", "2", "3", "4", "5"];
 
 // ---------------------------------------------------------------------------
 // IPC

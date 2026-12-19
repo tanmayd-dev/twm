@@ -143,10 +143,6 @@ pub enum FocusTarget {
 #[serde(rename_all = "snake_case")]
 pub enum LayoutKind {
     Tile,
-    Float,
-    Monocle,
-    Grid,
-    Dwindle,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

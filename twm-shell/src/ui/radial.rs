@@ -95,8 +95,9 @@ fn single_tag_number(tags: u32) -> Option<u32> {
 }
 
 fn step_tag_number(current: u32, delta: i32) -> u32 {
-    let idx = (current.clamp(1, 9) - 1) as i32;
-    ((idx + delta).rem_euclid(9) + 1) as u32
+    let num_tags = crate::config::NUM_TAGS as i32;
+    let idx = (current.clamp(1, num_tags as u32) - 1) as i32;
+    ((idx + delta).rem_euclid(num_tags) + 1) as u32
 }
 
 fn move_focused_window_by_tag_step(
@@ -294,10 +295,10 @@ mod tests {
         assert_eq!(state.windows[0].tag, tag_to_mask(2));
         assert_eq!(state.focused_id, 2);
 
-        // Move newly focused window (id=2) to previous workspace (tag 1 wraps to tag 9)
+        // Move newly focused window (id=2) to previous workspace (tag 1 wraps to tag 5)
         let label = execute_radial_slice(&mut state, 2, &observer).unwrap();
         assert_eq!(label, "Move Prev");
-        assert_eq!(state.windows[1].tag, tag_to_mask(9));
+        assert_eq!(state.windows[1].tag, tag_to_mask(5));
         assert_eq!(state.focused_id, 0);
     }
 }

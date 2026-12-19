@@ -29,10 +29,10 @@ pub fn is_entry_visible(w: &WindowEntry, active_tag_mask: u32) -> bool {
     !w.scratchpad && w.swallowed_by.is_none() && is_window_visible(w.tag, active_tag_mask)
 }
 
-/// Convert a 1-based tag number (1..=9) to a bitmask `1 << (tag - 1)`.
-/// If `tag > 9`, it is assumed to already be a bitmask.
+/// Convert a 1-based tag number (1..=NUM_TAGS) to a bitmask `1 << (tag - 1)`.
+/// If `tag > NUM_TAGS`, it is assumed to already be a bitmask.
 pub fn tag_to_mask(tag: u32) -> u32 {
-    if (1..=9).contains(&tag) {
+    if (1..=crate::config::NUM_TAGS as u32).contains(&tag) {
         1 << (tag - 1)
     } else {
         tag

@@ -227,7 +227,7 @@ enum DispatchSubcommand {
     SetMaster { id: Option<u32> },
     /// Set the active layout
     SetLayout {
-        /// tile, float, monocle, grid, or dwindle
+        /// tile (per-window floating is toggled separately)
         layout: String,
     },
     /// Move focused window to/from scratchpad

@@ -1,4 +1,4 @@
-//! Tag Grid Switcher overlay (5 free tags + 4 dedicated app tags, keyboard & gamepad navigable).
+//! Tag Grid Switcher overlay (5 tags, keyboard & gamepad navigable).
 
 use serde::{Deserialize, Serialize};
 
@@ -55,28 +55,19 @@ impl TagGridState {
     }
 
     pub fn reposition(&mut self, output_w: i32, output_h: i32) {
-        let w = PAD_X * 2 + CELL_W * 5 + CELL_GAP * 4;
-        let h = HEADER_H + CELL_H * 2 + CELL_GAP + FOOTER_H;
+        let w = PAD_X * 2 + CELL_W * crate::config::NUM_TAGS as i32 + CELL_GAP * (crate::config::NUM_TAGS as i32 - 1);
+        let h = HEADER_H + CELL_H + FOOTER_H;
         let x = ((output_w - w) / 2).max(0);
         let y = ((output_h - h) / 2).max(0);
         self.geometry = [x, y, w, h];
     }
 
-    /// Move selection in the 5-top + 4-bottom grid.
-    pub fn move_dir(&mut self, dx: i32, dy: i32) {
-        let idx = self.selected_index;
-        let (mut row, mut col) = if idx < 5 { (0i32, idx as i32) } else { (1i32, (idx - 5) as i32) };
-        if dy != 0 {
-            row = (row + dy).rem_euclid(2);
-            if row == 1 && col > 3 {
-                col = 3;
-            }
-        }
+    /// Move selection in the single-row tag bar.
+    pub fn move_dir(&mut self, dx: i32, _dy: i32) {
         if dx != 0 {
-            let row_len = if row == 0 { 5 } else { 4 };
-            col = (col + dx).rem_euclid(row_len);
+            let n = crate::config::NUM_TAGS as i32;
+            self.selected_index = (self.selected_index as i32 + dx).rem_euclid(n) as usize;
         }
-        self.selected_index = if row == 0 { col as usize } else { (5 + col) as usize };
     }
 
     pub fn selected_tag_mask(&self) -> u32 {
@@ -85,9 +76,9 @@ impl TagGridState {
 
     pub fn cell_rect(&self, idx: usize) -> [i32; 4] {
         let [gx, gy, _, _] = self.geometry;
-        let (row, col) = if idx < 5 { (0, idx as i32) } else { (1, (idx - 5) as i32) };
+        let col = idx.min(crate::config::NUM_TAGS - 1) as i32;
         let x = gx + PAD_X + col * (CELL_W + CELL_GAP);
-        let y = gy + HEADER_H + row * (CELL_H + CELL_GAP);
+        let y = gy + HEADER_H;
         [x, y, CELL_W, CELL_H]
     }
 
@@ -110,14 +101,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tag_grid_navigation_handles_5_plus_4_layout() {
+    fn tag_grid_navigation_wraps_across_5_tags() {
         let mut grid = TagGridState::new(1920, 1080);
         grid.open(1 << 4, 1920, 1080); // tag 5 (index 4)
         assert_eq!(grid.selected_index, 4);
-        grid.move_dir(0, 1); // down from col 4 clamps to col 3 of row 1 (tag 9, index 8)
-        assert_eq!(grid.selected_index, 8);
-        grid.move_dir(1, 0); // wraps to tag 6 (index 5)
-        assert_eq!(grid.selected_index, 5);
-        assert_eq!(grid.selected_tag_mask(), 1 << 5);
+        grid.move_dir(1, 0); // wraps to tag 1 (index 0)
+        assert_eq!(grid.selected_index, 0);
+        assert_eq!(grid.selected_tag_mask(), 1 << 0);
+        grid.move_dir(-1, 0); // wraps back to tag 5 (index 4)
+        assert_eq!(grid.selected_index, 4);
     }
 }

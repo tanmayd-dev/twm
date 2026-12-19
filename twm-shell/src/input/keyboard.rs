@@ -705,7 +705,10 @@ pub fn process_key_event(
                 }
             }
         }
-        digit if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && digit != "0" => {
+        digit
+            if digit.len() == 1
+                && (b'1'..=(b'0' + crate::config::NUM_TAGS as u8)).contains(&digit.as_bytes()[0]) =>
+        {
             let number = digit.parse::<u32>().unwrap_or(1);
             let bit = 1 << (number - 1);
             if exact(KeyModifiers::LOGO) {
