@@ -59,21 +59,44 @@ pub fn process_key_event(
         return true;
     }
     // Always allow screenshot shortcuts even when Spotlight/SysMenu/overlays are open.
+    if state.screenshot.active {
+        if modifiers == KeyModifiers::NONE {
+            match key.as_str() {
+                "escape" => {
+                    state.screenshot.cancel();
+                    state.notifications.push(
+                        "twm Screenshot".into(),
+                        0,
+                        "Screenshot Cancelled".into(),
+                        String::new(),
+                        crate::ui::notifications::NotificationUrgency::Low,
+                        1800,
+                        std::time::Instant::now(),
+                    );
+                }
+                "return" | "enter" => {
+                    state.screenshot.confirm_current();
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
     match key.as_str() {
         "s" if modifiers == KeyModifiers::LOGO => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot region; else exec \"$HOME/.local/bin/screenshot\" region; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Region);
             return true;
         }
         "s" if modifiers == KeyModifiers::LOGO_SHIFT => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot window; else exec \"$HOME/.local/bin/screenshot\" window; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Window);
             return true;
         }
         "s" if modifiers == KeyModifiers::LOGO_CTRL_SHIFT => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Screen);
             return true;
         }
         "print" if modifiers == KeyModifiers::NONE => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Screen);
             return true;
         }
         _ => {}
@@ -479,15 +502,15 @@ pub fn process_key_event(
             needs_relayout = false;
         }
         "s" if exact(KeyModifiers::LOGO) => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot region; else exec \"$HOME/.local/bin/screenshot\" region; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Region);
             needs_relayout = false;
         }
         "s" if exact(KeyModifiers::LOGO_SHIFT) => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot window; else exec \"$HOME/.local/bin/screenshot\" window; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Window);
             needs_relayout = false;
         }
         "s" if exact(KeyModifiers::LOGO_CTRL_SHIFT) => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Screen);
             needs_relayout = false;
         }
         "l" if exact(KeyModifiers::LOGO_SHIFT) => {
@@ -1055,11 +1078,11 @@ pub fn execute_sysmenu_action(
             false
         }
         "screenshot-region" => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot region; else exec \"$HOME/.local/bin/screenshot\" region; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Region);
             false
         }
         "screenshot-screen" => {
-            run_shell("if command -v twm-screenshot >/dev/null 2>&1; then exec twm-screenshot screen; else exec \"$HOME/.local/bin/screenshot\" screen; fi");
+            state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Screen);
             false
         }
         "toggle-bar" => {

@@ -440,3 +440,83 @@ pub(super) fn fulfill_pending_screenshot(
         guard.result = Some(outcome);
     };
 }
+
+/// Fulfill a native `Super+s` / `Super+Shift+s` / `Super+Ctrl+Shift+s` screenshot request.
+/// Captures the live GPU frame (without the selector overlay) and either saves immediately
+/// (`Screen`) or freezes it into `ShellState::screenshot` (`Region` / `Window`).
+pub(super) fn fulfill_native_screenshot(
+    renderer: &mut GlesRenderer,
+    state: &mut WaylandState,
+    target_output: &Output,
+    output_loc: (i32, i32),
+    size: Size<i32, Physical>,
+) {
+    let mode = state
+        .shell_state
+        .lock()
+        .ok()
+        .and_then(|mut s| s.screenshot.open_pending.take());
+    let Some(mode) = mode else {
+        return;
+    };
+    let elements = build_scene_elements_for_output(
+        renderer,
+        state,
+        target_output,
+        output_loc,
+        size.w,
+        size.h,
+        true,
+    );
+    let Ok((w, h, rgba)) = screencopy::capture_rgba_frame(renderer, size, &elements) else {
+        if let Ok(mut s) = state.shell_state.lock() {
+            s.notifications.push(
+                "twm Screenshot".into(),
+                0,
+                "Screenshot Failed".into(),
+                "GPU frame capture failed".into(),
+                crate::ui::notifications::NotificationUrgency::Critical,
+                3500,
+                std::time::Instant::now(),
+            );
+        }
+        return;
+    };
+    match mode {
+        crate::ui::screenshot::ScreenshotMode::Screen => {
+            let seq = state
+                .shell_state
+                .lock()
+                .ok()
+                .map(|mut s| {
+                    s.screenshot.capture_seq = s.screenshot.capture_seq.wrapping_add(1);
+                    s.screenshot.capture_seq
+                })
+                .unwrap_or(1);
+            crate::ui::screenshot::commit_capture_async(
+                std::sync::Arc::clone(&state.shell_state),
+                rgba,
+                w,
+                h,
+                [0, 0, w as i32, h as i32],
+                seq,
+            );
+        }
+        crate::ui::screenshot::ScreenshotMode::Region
+        | crate::ui::screenshot::ScreenshotMode::Window => {
+            let ptr = state.pointer_location;
+            if let Ok(mut s) = state.shell_state.lock() {
+                let wins = s.windows.clone();
+                s.screenshot.open_with_frame(
+                    mode,
+                    w,
+                    h,
+                    rgba,
+                    &wins,
+                    (ptr.x as i32, ptr.y as i32),
+                );
+            }
+            state.needs_render = true;
+        }
+    }
+}

@@ -167,6 +167,9 @@ enum Command {
         /// Optional window id to crop to
         #[arg(long)]
         window: Option<u32>,
+        /// Trigger native interactive/direct capture mode (region|window|screen)
+        #[arg(long)]
+        mode: Option<String>,
     },
     /// Record an MP4 video via compositor screenshots piped into ffmpeg
     Record {
@@ -1243,6 +1246,7 @@ fn main() -> Result<()> {
             output,
             region,
             window,
+            mode,
         } => {
             let parsed_region = region
                 .as_deref()
@@ -1257,16 +1261,15 @@ fn main() -> Result<()> {
                     Ok(parts)
                 })
                 .transpose()?;
-            let resp = send_request(
-                &sock,
-                "screenshot",
-                json!({
-                    "output": output.to_str(),
-                    "region": parsed_region,
-                    "window_id": window,
-                }),
-                timeout_ms,
-            )?;
+            let mut params = json!({
+                "output": output.to_str(),
+                "region": parsed_region,
+                "window_id": window,
+            });
+            if let Some(m) = mode {
+                params["mode"] = json!(m);
+            }
+            let resp = send_request(&sock, "screenshot", params, timeout_ms)?;
             emit_response(&resp, pretty)?;
         }
         Command::Record {

@@ -480,6 +480,29 @@ pub(crate) fn render_foreground_overlays(
             );
         }
 
+        if state.screenshot.active {
+            let sw = state.screenshot.output_w.max(1);
+            let sh = state.screenshot.output_h.max(1);
+            let mut key = hash_panel_key(sw, sh);
+            key = hash_u64(key, state.screenshot.capture_seq);
+            key = hash_u32(key, state.screenshot.dragging as u32);
+            if let Some([hx, hy, hw, hh]) = state.screenshot.active_highlight_rect() {
+                key = hash_u32(key, hx as u32);
+                key = hash_u32(key, hy as u32);
+                key = hash_u32(key, hw as u32);
+                key = hash_u32(key, hh as u32);
+            }
+            let surface = caches
+                .screenshot
+                .get_or_insert_with(|| CachedSurface::new(sw, sh));
+            surface.update_if_dirty(key, sw, sh, |buf, w, h| {
+                rasterize_screenshot_overlay(buf, w, h, state);
+            });
+            if let Some(elem) = surface.element(renderer, 0, 0, 1.0) {
+                elements.push(elem);
+            }
+        }
+
         if state.volume_popup.visible {
             let [_, _, vw, vh] = state.volume_popup.geometry;
             let mut key = hash_panel_key(vw, vh);
@@ -651,6 +674,7 @@ pub(crate) fn render_foreground_overlays(
         if !state.tag_grid.visible { caches.tag_grid = None; }
         if !state.emoji.visible { caches.emoji = None; }
         if !state.clipboard.visible { caches.clipboard = None; }
+        if !state.screenshot.active { caches.screenshot = None; }
         if !state.volume_popup.visible { caches.volume_popup = None; }
         if !state.brightness_popup.visible { caches.brightness_popup = None; }
         if !state.battery_popup.visible { caches.battery_popup = None; }

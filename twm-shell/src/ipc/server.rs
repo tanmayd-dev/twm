@@ -1230,6 +1230,33 @@ fn dispatch_request(
         }
 
         method::SCREENSHOT => {
+            if let Some(mode_str) = req.params.get("mode").and_then(|v| v.as_str()) {
+                let Some(mode) = crate::ui::screenshot::ScreenshotMode::parse(mode_str) else {
+                    return Err(ErrorResponse::err(
+                        id,
+                        -32602,
+                        format!("unknown screenshot mode: {mode_str} (expected region|window|screen)"),
+                    ));
+                };
+                if let Ok(mut s) = state.lock() {
+                    s.screenshot.request(mode);
+                    s.wake_compositor();
+                } else {
+                    return Err(ErrorResponse::err(
+                        id,
+                        -32603,
+                        "Internal: state lock poisoned",
+                    ));
+                }
+                return Ok(Response::ok(
+                    id,
+                    json!({
+                        "success": true,
+                        "native": true,
+                        "mode": mode_str,
+                    }),
+                ));
+            }
             let output_path = req
                 .params
                 .get("output")

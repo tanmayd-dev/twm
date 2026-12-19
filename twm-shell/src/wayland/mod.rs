@@ -905,6 +905,24 @@ impl WaylandState {
                 return;
             }
         } else if button_state == ButtonState::Released {
+            let shot_active = if let Ok(mut shell) = self.shell_state.lock() {
+                if shell.screenshot.active {
+                    if shell.screenshot.mode == Some(crate::ui::screenshot::ScreenshotMode::Region)
+                        && shell.screenshot.dragging
+                    {
+                        let _ = shell.screenshot.confirm_current();
+                        self.needs_render = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if shot_active {
+                return;
+            }
             if let Ok(mut shell) = self.shell_state.lock() {
                 if shell.volume_popup.dragging_slider || shell.volume_popup.dragging_app_id.is_some() {
                     shell.volume_popup.dragging_slider = false;
@@ -1158,6 +1176,12 @@ impl WaylandState {
             .map(|mode| mode.size.w)
             .unwrap_or(1920);
         if let Ok(mut shell) = self.shell_state.lock() {
+            if shell.screenshot.active {
+                let wins = shell.windows.clone();
+                shell.screenshot.update_pointer(x as i32, y as i32, &wins);
+                self.needs_render = true;
+                return;
+            }
             if shell.volume_popup.visible && shell.volume_popup.dragging_slider {
                 let pct = shell.volume_popup.slider_pct_at_x(x);
                 if pct != shell.volume_popup.volume_pct {
@@ -1343,7 +1367,7 @@ impl WaylandState {
     }
 
     fn handle_ui_click(&mut self, x: f64, y: f64, button_code: u32) -> bool {
-        // Allow active overlay layer-shell surfaces (e.g. slurp) to receive clicks even when menus are open.
+        // Allow active overlay layer-shell surfaces to receive clicks even when menus are open.
         let has_overlay_layer = {
             let map = layer_map_for_output(&self.output);
             let found = map.layers_on(WlrLayer::Overlay).next().is_some();
@@ -1364,6 +1388,35 @@ impl WaylandState {
         let bh = crate::config::BAR_HEIGHT as i32;
         let now = Instant::now();
         if let Ok(mut shell) = self.shell_state.lock() {
+            if shell.screenshot.active {
+                if button_code == 0x111 {
+                    // Right-click cancels frozen screenshot overlay.
+                    shell.screenshot.cancel();
+                    shell.notifications.push(
+                        "twm Screenshot".into(),
+                        0,
+                        "Screenshot Cancelled".into(),
+                        String::new(),
+                        crate::ui::notifications::NotificationUrgency::Low,
+                        1800,
+                        now,
+                    );
+                } else if button_code == 0x110 {
+                    match shell.screenshot.mode {
+                        Some(crate::ui::screenshot::ScreenshotMode::Region) => {
+                            shell.screenshot.begin_drag(x as i32, y as i32);
+                        }
+                        Some(crate::ui::screenshot::ScreenshotMode::Window) => {
+                            let wins = shell.windows.clone();
+                            shell.screenshot.update_pointer(x as i32, y as i32, &wins);
+                            let _ = shell.screenshot.confirm_current();
+                        }
+                        _ => {}
+                    }
+                }
+                self.needs_render = true;
+                return true;
+            }
             shell.output_size = [output_width, output_height];
             let scale = shell.anim_scale();
             // Snapshot popup visibility before outside-click auto-hide so clicking
@@ -3106,12 +3159,19 @@ impl WaylandServer {
     }
 
     fn process_pending_wm_actions(&mut self) {
-        let (pending_closes, needs_configure, pending_copy, pending_lock_pw, nl_gains) =
-            if let Ok(mut s) = self.state.shell_state.lock() {
+        let (
+            pending_closes,
+            needs_configure,
+            pending_copy,
+            pending_shot_commit,
+            pending_lock_pw,
+            nl_gains,
+        ) = if let Ok(mut s) = self.state.shell_state.lock() {
                 let closes: Vec<u32> = std::mem::take(&mut s.pending_closes);
                 let conf = s.pending_configures;
                 s.pending_configures = false;
                 let copy = s.clipboard.pending_copy.take();
+                let shot_commit = s.screenshot.take_commit_job();
                 let lock_pw = s.lockscreen.pending_verify.take().map(|pw| (s.lockscreen.username.clone(), pw));
                 let nl = if s.night_light.dirty {
                     s.night_light.dirty = false;
@@ -3119,10 +3179,22 @@ impl WaylandServer {
                 } else {
                     None
                 };
-                (closes, conf, copy, lock_pw, nl)
+                (closes, conf, copy, shot_commit, lock_pw, nl)
             } else {
-                (Vec::new(), false, None, None, None)
+                (Vec::new(), false, None, None, None, None)
             };
+
+        if let Some((rgba, w, h, rect, seq)) = pending_shot_commit {
+            self.state.needs_render = true;
+            crate::ui::screenshot::commit_capture_async(
+                Arc::clone(&self.state.shell_state),
+                rgba,
+                w,
+                h,
+                rect,
+                seq,
+            );
+        }
 
         if let Some((username, pw)) = pending_lock_pw {
             let shell_arc = Arc::clone(&self.state.shell_state);
@@ -3271,7 +3343,10 @@ impl WaylandServer {
                 .lock()
                 .map(|mut s| {
                     s.sync_ui_animations(now);
-                    (s.is_animating(now), s.pending_screenshot.is_some())
+                    (
+                        s.is_animating(now),
+                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                    )
                 })
                 .unwrap_or((false, false));
             let want_frame = self.state.needs_render
@@ -3306,7 +3381,10 @@ impl WaylandServer {
                 .lock()
                 .map(|mut s| {
                     s.sync_ui_animations(now);
-                    (s.is_animating(now), s.pending_screenshot.is_some())
+                    (
+                        s.is_animating(now),
+                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                    )
                 })
                 .unwrap_or((false, false));
 
@@ -3340,7 +3418,10 @@ impl WaylandServer {
                 .lock()
                 .map(|mut s| {
                     s.sync_ui_animations(now);
-                    (s.is_animating(now), s.pending_screenshot.is_some())
+                    (
+                        s.is_animating(now),
+                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                    )
                 })
                 .unwrap_or((false, false));
             let want_frame = self.state.needs_render
@@ -3376,7 +3457,10 @@ impl WaylandServer {
                 .lock()
                 .map(|mut s| {
                     s.sync_ui_animations(now);
-                    (s.is_animating(now), s.pending_screenshot.is_some())
+                    (
+                        s.is_animating(now),
+                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                    )
                 })
                 .unwrap_or((false, false));
             let want_frame = self.state.needs_render
@@ -3415,7 +3499,10 @@ impl WaylandServer {
                 .lock()
                 .map(|mut s| {
                     s.sync_ui_animations(now);
-                    (s.is_animating(now), s.pending_screenshot.is_some())
+                    (
+                        s.is_animating(now),
+                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                    )
                 })
                 .unwrap_or((false, false));
             let (frame_ready, frame_pending) = self
@@ -3480,7 +3567,10 @@ impl WaylandServer {
                 .lock()
                 .map(|mut s| {
                     s.sync_ui_animations(now);
-                    (s.is_animating(now), s.pending_screenshot.is_some())
+                    (
+                        s.is_animating(now),
+                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                    )
                 })
                 .unwrap_or((false, false));
             let no_damage_waiting = self
@@ -3645,6 +3735,7 @@ impl WaylandServer {
             }
             if has_screenshot {
                 fulfill_pending_screenshot(renderer, &mut self.state, &out_clone, (0, 0), size);
+                fulfill_native_screenshot(renderer, &mut self.state, &out_clone, (0, 0), size);
             }
             if let Some(locker) = self.state.pending_lock.take() {
                 locker.lock();
@@ -3774,6 +3865,13 @@ impl WaylandServer {
                     (0, 0),
                     size,
                 );
+                fulfill_native_screenshot(
+                    &mut gpu.renderer,
+                    &mut self.state,
+                    &out_clone,
+                    (0, 0),
+                    size,
+                );
             }
             if let Some(locker) = self.state.pending_lock.take() {
                 locker.lock();
@@ -3879,6 +3977,13 @@ impl WaylandServer {
                 let first_loc = first.location;
                 let (first_w, first_h) = first.size;
                 fulfill_pending_screenshot(
+                    &mut physical.renderer,
+                    &mut self.state,
+                    &first_out,
+                    first_loc,
+                    (first_w, first_h).into(),
+                );
+                fulfill_native_screenshot(
                     &mut physical.renderer,
                     &mut self.state,
                     &first_out,

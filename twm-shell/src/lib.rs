@@ -120,6 +120,9 @@ pub struct ShellState {
     /// Native in-memory clipboard history overlay state
     #[serde(default)]
     pub clipboard: crate::ui::clipboard::ClipboardState,
+    /// Native screenshot frozen region/window/screen selector state
+    #[serde(default)]
+    pub screenshot: crate::ui::screenshot::ScreenshotState,
     /// Tag Grid Switcher (5 free + 4 dedicated) overlay state
     #[serde(default)]
     pub tag_grid: crate::ui::tag_grid::TagGridState,
@@ -323,6 +326,7 @@ impl ShellState {
             osk: crate::ui::osk::OskState::new(1920, 1080),
             sysmenu: crate::ui::sysmenu::SysMenuState::new(1920, 1080),
             clipboard: crate::ui::clipboard::ClipboardState::new(1920, 1080),
+            screenshot: crate::ui::screenshot::ScreenshotState::new(1920, 1080),
             tag_grid: crate::ui::tag_grid::TagGridState::new(1920, 1080),
             emoji: crate::ui::emoji::EmojiPickerState::new(1920, 1080),
             file_picker: crate::ui::file_picker::FilePickerState::new(1920, 1080),

@@ -1433,6 +1433,91 @@ pub(super) fn rasterize_clipboard(
     let _ = total;
 }
 
+pub(super) fn rasterize_screenshot_overlay(
+    buf: &mut [u8],
+    bw: i32,
+    bh: i32,
+    state: &crate::ShellState,
+) {
+    let size = (bw as u32, bh as u32);
+    let shot = &state.screenshot;
+    let hl = shot.active_highlight_rect();
+    let expected = (bw.max(0) as usize) * (bh.max(0) as usize) * 4;
+    let has_frozen = shot.frozen_w as i32 == bw
+        && shot.frozen_h as i32 == bh
+        && shot.frozen_rgba.len() >= expected;
+
+    if has_frozen {
+        for y in 0..bh.max(0) {
+            let row_off = y as usize * bw as usize * 4;
+            for x in 0..bw.max(0) {
+                let in_hl = hl.is_some_and(|[hx, hy, hw, hh]| {
+                    x >= hx && x < hx + hw && y >= hy && y < hy + hh
+                });
+                let off = row_off + x as usize * 4;
+                let r = shot.frozen_rgba[off];
+                let g = shot.frozen_rgba[off + 1];
+                let b = shot.frozen_rgba[off + 2];
+                if in_hl {
+                    buf[off] = r;
+                    buf[off + 1] = g;
+                    buf[off + 2] = b;
+                    buf[off + 3] = 255;
+                } else {
+                    buf[off] = (r as u16 * 12 / 25) as u8;
+                    buf[off + 1] = (g as u16 * 12 / 25) as u8;
+                    buf[off + 2] = (b as u16 * 12 / 25) as u8;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+    } else {
+        // Fallback translucent dim when no frozen buffer is attached (e.g. unit tests)
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[0] = 0x18;
+            px[1] = 0x19;
+            px[2] = 0x14;
+            px[3] = 0xb0;
+        }
+    }
+
+    let accent = match shot.mode {
+        Some(crate::ui::screenshot::ScreenshotMode::Window) => [0x66, 0xd9, 0xef, 0xff],
+        _ => [0xa6, 0xe2, 0x2e, 0xff],
+    };
+
+    if let Some([hx, hy, hw, hh]) = hl {
+        stroke_rounded_rect(buf, size, [hx, hy, hw, hh], 0.0, 2.0, accent);
+        let badge = if shot.mode == Some(crate::ui::screenshot::ScreenshotMode::Window)
+            && !shot.hovered_label.is_empty()
+        {
+            shot.hovered_label.clone()
+        } else {
+            format!("{hw} x {hh}")
+        };
+        let label = clip_str(&badge, 56);
+        let tw = (label.len() as i32 * 6 + 16).min(bw - 16).max(60);
+        let bx = hx.clamp(8, (bw - tw - 8).max(8));
+        let by = if hy >= 28 { hy - 26 } else { (hy + 6).min((bh - 28).max(4)) };
+        fill_rounded_rect(buf, size, [bx, by, tw, 22], 5.0, [0x24, 0x25, 0x1f, 0xf2]);
+        stroke_rounded_rect(buf, size, [bx, by, tw, 22], 5.0, 1.0, accent);
+        draw_text(buf, size, label, bx + 8, by + 7, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+    }
+
+    let hint = match shot.mode {
+        Some(crate::ui::screenshot::ScreenshotMode::Window) => {
+            "Click window or Enter to capture  |  Right-click / Esc to cancel"
+        }
+        _ => "Drag to select region  |  Right-click / Esc to cancel",
+    };
+    let hw = (hint.len() as i32 * 6 + 24).min(bw - 16).max(160);
+    let hx = ((bw - hw) / 2).max(8);
+    let hy = (bh - 42).max(8);
+    fill_rounded_rect(buf, size, [hx, hy, hw, 26], 6.0, [0x24, 0x25, 0x1f, 0xec]);
+    stroke_rounded_rect(buf, size, [hx, hy, hw, 26], 6.0, 1.0, accent);
+    draw_text(buf, size, hint, hx + 12, hy + 9, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+}
+
 pub(super) fn rasterize_sysmenu(
     buf: &mut [u8],
     bw: i32,

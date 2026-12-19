@@ -1,4 +1,4 @@
-//! `zwlr_screencopy_manager_v1` implementation for `grim` / `slurp` screenshots.
+//! `zwlr_screencopy_manager_v1` implementation for Wayland screen capture.
 
 use smithay::{
     backend::{
@@ -418,5 +418,49 @@ pub(crate) fn capture_png_to_path(
             .map_err(|e| anyhow::anyhow!("map_texture failed: {e:?}"))?;
         crate::ui::render::write_png_rgba(w as u32, h as u32, pixels, path)?;
         Ok((w, h))
+    })
+}
+
+/// Render `elements` into an offscreen RGBA framebuffer and return owned pixels.
+pub(crate) fn capture_rgba_frame(
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    output_size: Size<i32, Physical>,
+    elements: &[SurfaceElement],
+) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+    let w = output_size.w.max(1);
+    let h = output_size.h.max(1);
+    let buf_size: Size<i32, BufferCoord> = (w, h).into();
+    let full_damage = Rectangle::from_size(output_size);
+    let copy_rect: Rectangle<i32, BufferCoord> = Rectangle::from_size(buf_size);
+    with_cached_capture_texture(renderer, Fourcc::Abgr8888, buf_size, |renderer, tex| {
+        let mut target = renderer
+            .bind(tex)
+            .map_err(|e| anyhow::anyhow!("bind offscreen failed: {e:?}"))?;
+        {
+            let mut frame = renderer
+                .render(&mut target, output_size, Transform::Normal)
+                .map_err(|e| anyhow::anyhow!("render failed: {e:?}"))?;
+            frame
+                .clear(Color32F::new(0.157, 0.161, 0.137, 1.0), &[full_damage])
+                .map_err(|e| anyhow::anyhow!("clear failed: {e:?}"))?;
+            let _ = draw_render_elements(&mut frame, 1.0, elements, &[full_damage])
+                .map_err(|e| anyhow::anyhow!("draw_render_elements failed: {e:?}"))?;
+            let _ = frame
+                .finish()
+                .map_err(|e| anyhow::anyhow!("finish failed: {e:?}"))?;
+        }
+        let mapping = renderer
+            .copy_framebuffer(&target, copy_rect, Fourcc::Abgr8888)
+            .map_err(|e| anyhow::anyhow!("copy_framebuffer failed: {e:?}"))?;
+        let pixels = renderer
+            .map_texture(&mapping)
+            .map_err(|e| anyhow::anyhow!("map_texture failed: {e:?}"))?;
+        let expected = (w as usize) * (h as usize) * 4;
+        let owned = if pixels.len() >= expected {
+            pixels[..expected].to_vec()
+        } else {
+            pixels.to_vec()
+        };
+        Ok((w as u32, h as u32, owned))
     })
 }
