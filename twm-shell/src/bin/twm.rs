@@ -160,6 +160,13 @@ impl FootDaemon {
             }
         }
         if self.child.is_none() && now >= self.retry_at {
+            // Avoid spawning a duplicate server if a live socket already exists for this session.
+            if let (Ok(xdg), Ok(disp)) = (env::var("XDG_RUNTIME_DIR"), env::var("WAYLAND_DISPLAY")) {
+                let sock = PathBuf::from(xdg).join(format!("foot-{disp}.sock"));
+                if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                    return;
+                }
+            }
             match Command::new(&self.binary)
                 .arg("--server")
                 .stdin(Stdio::null())

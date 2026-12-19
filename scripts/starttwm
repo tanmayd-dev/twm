@@ -35,12 +35,20 @@ fi
 # session, select --winit (or let a non-TTY launch select it automatically).
 backend_selected=0
 startup_selected=0
+foot_server_selected=0
 for arg in "$@"; do
     case "$arg" in
         --drm|--winit|--headless|--headless-gpu) backend_selected=1 ;;
         --startup|-s|--startup=*) startup_selected=1 ;;
+        --foot-server) foot_server_selected=1 ;;
     esac
 done
+
+# Ensure `foot --server` is supervised for this twm session so twm-terminal
+# always hits the fast `footclient` path (cleaned up cleanly on exit).
+if (( ! foot_server_selected )) && command -v foot >/dev/null 2>&1; then
+    set -- --foot-server "$@"
+fi
 
 # if (( ! startup_selected )) && command -v foot >/dev/null 2>&1; then
 #     set -- "$@" --startup foot
