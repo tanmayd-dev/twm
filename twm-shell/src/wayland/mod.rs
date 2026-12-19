@@ -247,6 +247,7 @@ pub struct WaylandState {
     pub nested_close_requested: bool,
     pub frame_seq: u64,
     pub started_at: Instant,
+    no_damage_frame_deadline: Option<Instant>,
     physical: Option<drm::PhysicalBackend>,
     nested: Option<winit::WinitGraphicsBackend<GlesRenderer>>,
     nested_damage: Option<OutputDamageTracker>,
@@ -995,6 +996,7 @@ impl WaylandState {
     }
 
     pub(super) fn record_user_activity(&mut self) {
+        self.no_damage_frame_deadline = None;
         self.idle_notifier_state.notify_activity(&self.seat);
         if self.physical.is_none() {
             return;
@@ -2643,6 +2645,7 @@ impl WaylandServer {
             nested_close_requested: false,
             frame_seq: 0,
             started_at,
+            no_damage_frame_deadline: None,
             physical,
             nested: nested_backend,
             nested_damage,
@@ -3425,16 +3428,22 @@ impl WaylandServer {
                 || has_screenshot
                 || !self.state.pending_screencopies.is_empty()
                 || !self.state.pending_ext_captures.is_empty();
+            let no_damage_wait = self
+                .state
+                .no_damage_frame_deadline
+                .and_then(|d| d.checked_duration_since(now));
+            let capture_pending = has_screenshot
+                || !self.state.pending_screencopies.is_empty()
+                || !self.state.pending_ext_captures.is_empty();
             let timeout = physical_dispatch_timeout(
                 want_frame,
                 frame_ready,
                 frame_pending,
                 animating,
-                has_screenshot
-                    || !self.state.pending_screencopies.is_empty()
-                    || !self.state.pending_ext_captures.is_empty(),
+                capture_pending,
                 self.state.active_key_repeat.is_some()
                     || self.state.has_active_gamepad_stick(),
+                no_damage_wait,
             );
             // Wait for kernel/libinput/DRM/client socket events, then flush input to clients
             // immediately before starting any GPU render or KMS fence wait.
@@ -3448,6 +3457,23 @@ impl WaylandServer {
             self.flush_wayland();
 
             let now = Instant::now();
+            if self
+                .state
+                .no_damage_frame_deadline
+                .is_some_and(|d| now >= d)
+            {
+                self.state.no_damage_frame_deadline = None;
+                let frame_time = now.duration_since(self.state.started_at).as_millis() as u32;
+                let out_clone = self.state.output.clone();
+                let seq = self.state.frame_seq;
+                protocols::complete_frame_presentation(
+                    &mut self.state,
+                    &out_clone,
+                    frame_time,
+                    seq,
+                    wp_presentation_feedback::Kind::Vsync,
+                );
+            }
             let (animating, has_screenshot) = self
                 .state
                 .shell_state
@@ -3457,11 +3483,15 @@ impl WaylandServer {
                     (s.is_animating(now), s.pending_screenshot.is_some())
                 })
                 .unwrap_or((false, false));
-            if self.state.needs_render
-                || animating
-                || has_screenshot
+            let no_damage_waiting = self
+                .state
+                .no_damage_frame_deadline
+                .is_some_and(|d| d > now);
+            let capture_pending = has_screenshot
                 || !self.state.pending_screencopies.is_empty()
-                || !self.state.pending_ext_captures.is_empty()
+                || !self.state.pending_ext_captures.is_empty();
+            if capture_pending
+                || (!no_damage_waiting && (self.state.needs_render || animating))
             {
                 let frame_ready = self
                     .state
@@ -3894,21 +3924,17 @@ impl WaylandServer {
             }
 
             if checked_ready && !presented_any && !physical.is_frame_pending() {
-                // No damage on DRM planes: don't stall clients waiting on frame callbacks.
+                // No damage on DRM planes: pace fallback frame callbacks to output refresh
+                // so unchanged/hidden clients cannot spin the compositor in a tight loop.
                 if let Some(locker) = self.state.pending_lock.take() {
                     locker.lock();
                 }
-                let frame_time = elapsed.as_millis() as u32;
-                let out_clone = self.state.output.clone();
-                let seq = self.state.frame_seq;
-                protocols::complete_frame_presentation(
-                    &mut self.state,
-                    &out_clone,
-                    frame_time,
-                    seq,
-                    wp_presentation_feedback::Kind::Vsync,
-                );
+                let refresh_interval = output_refresh_interval(&self.state.output);
+                if self.state.no_damage_frame_deadline.is_none() {
+                    self.state.no_damage_frame_deadline = Some(Instant::now() + refresh_interval);
+                }
             } else if presented_any {
+                self.state.no_damage_frame_deadline = None;
                 if let Some(locker) = self.state.pending_lock.take() {
                     locker.lock();
                 }
@@ -3917,7 +3943,9 @@ impl WaylandServer {
         if let Ok(mut s) = self.state.shell_state.lock() {
             s.direct_scanout = any_scanout;
         }
-        self.record_render_latency(render_started.elapsed());
+        if presented_any {
+            self.record_render_latency(render_started.elapsed());
+        }
         Ok(())
     }
 }
@@ -3956,6 +3984,14 @@ impl Drop for WaylandServer {
     }
 }
 
+fn output_refresh_interval(output: &Output) -> Duration {
+    let refresh_mhz = output
+        .current_mode()
+        .map(|m| m.refresh.max(1))
+        .unwrap_or(60_000);
+    Duration::from_nanos(1_000_000_000_000u64 / refresh_mhz as u64)
+}
+
 fn physical_dispatch_timeout(
     want_frame: bool,
     frame_ready: bool,
@@ -3963,8 +3999,19 @@ fn physical_dispatch_timeout(
     animating: bool,
     capture_pending: bool,
     active_repeat_or_stick: bool,
+    no_damage_wait: Option<Duration>,
 ) -> Duration {
-    if (want_frame && frame_ready) || capture_pending {
+    if capture_pending {
+        Duration::ZERO
+    } else if let Some(wait) = no_damage_wait {
+        if animating && frame_pending {
+            wait.min(Duration::from_millis(4))
+        } else if active_repeat_or_stick {
+            wait.min(Duration::from_millis(16))
+        } else {
+            wait
+        }
+    } else if want_frame && frame_ready {
         Duration::ZERO
     } else if animating && frame_pending {
         Duration::from_millis(4)
@@ -3984,31 +4031,52 @@ mod scroll_tests {
     fn physical_timeout_sleeps_when_dpms_off_or_inactive() {
         // DPMS off or VT inactive: frame_ready == false and frame_pending == false.
         assert_eq!(
-            physical_dispatch_timeout(true, false, false, false, false, false),
+            physical_dispatch_timeout(true, false, false, false, false, false, None),
             Duration::from_secs(1)
         );
         assert_eq!(
-            physical_dispatch_timeout(true, false, false, true, false, false),
+            physical_dispatch_timeout(true, false, false, true, false, false, None),
             Duration::from_secs(1)
         );
         // Ready to render now: dispatch immediately.
         assert_eq!(
-            physical_dispatch_timeout(true, true, false, false, false, false),
+            physical_dispatch_timeout(true, true, false, false, false, false, None),
             Duration::ZERO
+        );
+        // No-damage frame callback pacing: sleep until deadline even if want_frame is true.
+        assert_eq!(
+            physical_dispatch_timeout(
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                Some(Duration::from_millis(12)),
+            ),
+            Duration::from_millis(12)
         );
         // Real VBlank in flight while animating: keep short poll timeout.
         assert_eq!(
-            physical_dispatch_timeout(true, false, true, true, false, false),
+            physical_dispatch_timeout(true, false, true, true, false, false, None),
             Duration::from_millis(4)
         );
-        // Capture requested: dispatch immediately even when frame_ready is false.
+        // Capture requested: dispatch immediately even when frame_ready or pacing wait is set.
         assert_eq!(
-            physical_dispatch_timeout(true, false, false, false, true, false),
+            physical_dispatch_timeout(
+                true,
+                false,
+                false,
+                false,
+                true,
+                false,
+                Some(Duration::from_millis(12)),
+            ),
             Duration::ZERO
         );
         // Key repeat or active gamepad stick: 16ms tick.
         assert_eq!(
-            physical_dispatch_timeout(false, false, false, false, false, true),
+            physical_dispatch_timeout(false, false, false, false, false, true, None),
             Duration::from_millis(16)
         );
     }
