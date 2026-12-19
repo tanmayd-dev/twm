@@ -8,9 +8,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{
     env,
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 // ---------------------------------------------------------------------------
@@ -370,40 +370,207 @@ fn socket_path(override_path: Option<&PathBuf>) -> PathBuf {
     PathBuf::from("/tmp/twm-ipc.sock")
 }
 
+fn send_raw_bytes(sock_path: &Path, payload: &[u8]) -> Result<()> {
+    let mut stream = UnixStream::connect(sock_path)
+        .with_context(|| format!("connecting to {}", sock_path.display()))?;
+    stream.write_all(payload)?;
+
+    let mut resp = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(nl) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    resp.extend_from_slice(&chunk[..=nl]);
+                    break;
+                }
+                resp.extend_from_slice(&chunk[..n]);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    out.write_all(&resp)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn send_request_raw(sock_path: &Path, method: &str, params: Value) -> Result<()> {
+    let mut payload = Vec::with_capacity(128);
+    payload.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"#);
+    serde_json::to_writer(&mut payload, method)?;
+    payload.extend_from_slice(br#","params":"#);
+    serde_json::to_writer(&mut payload, &params)?;
+    payload.extend_from_slice(b"}\n");
+    send_raw_bytes(sock_path, &payload)
+}
+
+fn try_fast_path() -> Result<bool> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return Ok(false);
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "--socket"))
+    {
+        return Ok(false);
+    }
+
+    let slices: Vec<&str> = args.iter().map(String::as_str).collect();
+    let sock = socket_path(None);
+
+    let static_req: Option<&[u8]> = match slices.as_slice() {
+        ["get", "state"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"get_state","params":{}}
+"#),
+        ["get", "windows"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"get_windows","params":{}}
+"#),
+        ["get", "focus"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"get_focus","params":{}}
+"#),
+        ["get", "tags"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"get_tags","params":{}}
+"#),
+        ["get", "power-mode"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"get_power_mode","params":{}}
+"#),
+        ["inspect-scene"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"inspect_scene","params":{}}
+"#),
+        ["metrics"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"metrics","params":{}}
+"#),
+        ["quit"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"quit","params":{}}
+"#),
+        ["spotlight", "show"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"spotlight","params":{"op":"show"}}
+"#),
+        ["spotlight", "hide"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"spotlight","params":{"op":"hide"}}
+"#),
+        ["spotlight", "toggle"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"spotlight","params":{"op":"toggle"}}
+"#),
+        ["dock", "show"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dock","params":{"op":"show"}}
+"#),
+        ["dock", "hide"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dock","params":{"op":"hide"}}
+"#),
+        ["sysmenu"] | ["sysmenu", "toggle"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"sysmenu","params":{"op":"toggle"}}
+"#),
+        ["sysmenu", "show"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"sysmenu","params":{"op":"show"}}
+"#),
+        ["sysmenu", "hide"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"sysmenu","params":{"op":"hide"}}
+"#),
+        ["gamemode"] | ["gamemode", "status"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"gamemode","params":{"action":"status"}}
+"#),
+        ["gamemode", "enable"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"gamemode","params":{"action":"enable"}}
+"#),
+        ["gamemode", "disable"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"gamemode","params":{"action":"disable"}}
+"#),
+        ["scratchpad"] | ["scratchpad", "status"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"scratchpad","params":{"action":"status"}}
+"#),
+        ["scratchpad", "toggle"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"scratchpad","params":{"action":"toggle"}}
+"#),
+        ["dispatch", "close"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"close","id":null}}
+"#),
+        ["dispatch", "toggle-floating"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"toggle_floating","id":null}}
+"#),
+        ["dispatch", "toggle-fullscreen"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"toggle_fullscreen","id":null}}
+"#),
+        ["dispatch", "set-master"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"set_master","id":null}}
+"#),
+        ["dispatch", "scratchpad-move"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"scratchpad_move"}}
+"#),
+        ["dispatch", "scratchpad-toggle"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"scratchpad_toggle"}}
+"#),
+        ["dispatch", "toggle-tablet-confinement"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"toggle_tablet_confinement"}}
+"#),
+        ["dispatch", "focus", "next"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"focus","target":"next"}}
+"#),
+        ["dispatch", "focus", "prev"] => Some(br#"{"jsonrpc":"2.0","id":1,"method":"dispatch","params":{"action":"focus","target":"prev"}}
+"#),
+        _ => None,
+    };
+
+    if let Some(payload) = static_req {
+        send_raw_bytes(&sock, payload)?;
+        return Ok(true);
+    }
+
+    match slices.as_slice() {
+        ["dispatch", "focus", target] => {
+            send_request_raw(&sock, "dispatch", json!({"action": "focus", "target": target}))?;
+            Ok(true)
+        }
+        ["dispatch", "set-layout", layout] => {
+            send_request_raw(&sock, "dispatch", json!({"action": "set_layout", "layout": layout}))?;
+            Ok(true)
+        }
+        ["dispatch", "tag", "view", tag_str] => {
+            if let Ok(tag) = tag_str.parse::<u32>() {
+                send_request_raw(&sock, "dispatch", json!({"action": "tag", "op": "view", "tag": tag}))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ["dispatch", "tag", "toggle", tag_str] => {
+            if let Ok(tag) = tag_str.parse::<u32>() {
+                send_request_raw(&sock, "dispatch", json!({"action": "tag", "op": "toggle", "tag": tag}))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ["dispatch", "tag", "move-window", tag_str] => {
+            if let Ok(tag) = tag_str.parse::<u32>() {
+                send_request_raw(&sock, "dispatch", json!({"action": "tag", "op": "move_window", "id": null, "tag": tag}))?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        ["spotlight", "query", text] => {
+            send_request_raw(&sock, "spotlight", json!({"op": "query", "text": text}))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn send_request(sock_path: &PathBuf, method: &str, params: Value) -> Result<Value> {
-    let stream = UnixStream::connect(sock_path)
+    let mut stream = UnixStream::connect(sock_path)
         .with_context(|| format!("connecting to {}", sock_path.display()))?;
 
-    let mut writer = stream.try_clone().context("cloning stream for write")?;
-    let reader = BufReader::new(stream);
+    let mut payload = Vec::with_capacity(128);
+    payload.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"#);
+    serde_json::to_writer(&mut payload, method)?;
+    payload.extend_from_slice(br#","params":"#);
+    serde_json::to_writer(&mut payload, &params)?;
+    payload.extend_from_slice(b"}\n");
+    stream.write_all(&payload)?;
 
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
-    let mut line = serde_json::to_string(&request)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes())?;
-    writer.flush()?;
-
-    let mut response_line = String::new();
-    let mut lines = reader.lines();
-    if let Some(Ok(l)) = lines.next() {
-        response_line = l;
+    let mut resp_bytes = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(nl) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    resp_bytes.extend_from_slice(&chunk[..nl]);
+                    break;
+                }
+                resp_bytes.extend_from_slice(&chunk[..n]);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
 
     let response: Value =
-        serde_json::from_str(&response_line).context("parsing server response")?;
+        serde_json::from_slice(&resp_bytes).context("parsing server response")?;
     Ok(response)
 }
 
 fn pretty_print(value: &Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_default()
-    );
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let _ = serde_json::to_writer(&mut out, value);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +617,9 @@ fn subscribe(sock_path: &PathBuf, events: Vec<String>) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn main() -> Result<()> {
+    if try_fast_path()? {
+        return Ok(());
+    }
     let cli = Cli::parse();
     let sock = socket_path(cli.socket.as_ref());
 

@@ -11,35 +11,20 @@ use crate::wm::{
 };
 use crate::ShellState;
 use anyhow::{Context, Result};
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use serde_json::json;
 use std::{
     collections::HashMap,
     env,
-    io::{BufRead, BufReader, Write},
+    io::{Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     thread,
 };
-
-static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
-
-struct ConnGuard {
-    conn_id: u64,
-    active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        if let Ok(mut streams) = self.active_streams.lock() {
-            streams.remove(&self.conn_id);
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // IpcServer
@@ -190,6 +175,11 @@ impl Drop for IpcServer {
 // Listener loop
 // ---------------------------------------------------------------------------
 
+struct ClientConn {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+}
+
 fn listener_loop(
     listener: UnixListener,
     wake_read_fd: Option<std::os::unix::io::OwnedFd>,
@@ -203,128 +193,192 @@ fn listener_loop(
     let listener_fd = listener.as_raw_fd();
     let wake_fd = wake_read_fd.as_ref().map(|f| f.as_raw_fd()).unwrap_or(-1);
 
+    let mut clients: Vec<ClientConn> = Vec::with_capacity(8);
+    let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(16);
+    let mut read_tmp = [0u8; 4096];
+    let mut write_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut next_sub_id: u64 = 1;
+
     while !stop_flag.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::SeqCst);
-                if let Ok(s_clone) = stream.try_clone() {
-                    if let Ok(mut streams) = active_streams.lock() {
-                        streams.insert(conn_id, s_clone);
+        pollfds.clear();
+        pollfds.push(libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        if wake_fd >= 0 {
+            pollfds.push(libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let clients_start = pollfds.len();
+        for c in &clients {
+            pollfds.push(libc::pollfd {
+                fd: c.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+
+        let rc = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            warn!("IPC poll error: {err}");
+            thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+
+        if wake_fd >= 0 && (pollfds[1].revents & libc::POLLIN) != 0 {
+            let mut drain = [0u8; 64];
+            unsafe { libc::read(wake_fd, drain.as_mut_ptr().cast(), drain.len()) };
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+
+        // Accept all ready connections and process their first request immediately if available
+        if (pollfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        let mut conn = ClientConn {
+                            stream,
+                            read_buf: Vec::with_capacity(256),
+                        };
+                        match process_client_conn(
+                            &mut conn,
+                            &mut read_tmp,
+                            &mut write_buf,
+                            &state,
+                            &observer,
+                            &stop_flag,
+                            &active_streams,
+                            &conn_threads,
+                            &mut next_sub_id,
+                        ) {
+                            ClientStatus::KeepOpen => clients.push(conn),
+                            ClientStatus::Close | ClientStatus::HandedOff => {}
+                        }
                     }
-                }
-                let state = Arc::clone(&state);
-                let observer = Arc::clone(&observer);
-                let stop = Arc::clone(&stop_flag);
-                let streams_ref = Arc::clone(&active_streams);
-                if let Ok(handle) = thread::Builder::new()
-                    .name("twm-ipc-conn".to_string())
-                    .spawn(move || {
-                        handle_connection(stream, conn_id, streams_ref, state, observer, stop);
-                    })
-                {
-                    if let Ok(mut threads) = conn_threads.lock() {
-                        threads.retain(|h| !h.is_finished());
-                        threads.push(handle);
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        warn!("Transient IPC accept error: {e}");
+                        break;
                     }
                 }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if wake_fd >= 0 {
-                    let mut fds = [
-                        libc::pollfd {
-                            fd: listener_fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                        libc::pollfd {
-                            fd: wake_fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        },
-                    ];
-                    unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
-                    if (fds[1].revents & libc::POLLIN) != 0 {
-                        let mut drain = [0u8; 64];
-                        unsafe { libc::read(wake_fd, drain.as_mut_ptr().cast(), drain.len()) };
-                    }
-                } else {
-                    thread::sleep(std::time::Duration::from_millis(5));
-                }
+        }
+
+        // Service existing ready clients in reverse order so swap_remove is O(1)
+        let mut idx = clients.len();
+        while idx > 0 {
+            idx -= 1;
+            let revents = pollfds
+                .get(clients_start + idx)
+                .map(|p| p.revents)
+                .unwrap_or(0);
+            if revents == 0 {
+                continue;
             }
-            Err(e) => {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
+            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let status = process_client_conn(
+                    &mut clients[idx],
+                    &mut read_tmp,
+                    &mut write_buf,
+                    &state,
+                    &observer,
+                    &stop_flag,
+                    &active_streams,
+                    &conn_threads,
+                    &mut next_sub_id,
+                );
+                if matches!(status, ClientStatus::Close | ClientStatus::HandedOff) {
+                    clients.swap_remove(idx);
                 }
-                warn!("Transient IPC accept error: {e}");
-                thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     }
     info!("IPC listener thread exiting.");
 }
 
-// ---------------------------------------------------------------------------
-// Per-connection handler
-// ---------------------------------------------------------------------------
+enum ClientStatus {
+    KeepOpen,
+    Close,
+    HandedOff,
+}
 
-fn handle_connection(
-    stream: UnixStream,
-    conn_id: u64,
-    active_streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
-    state: Arc<Mutex<ShellState>>,
-    observer: Arc<ObserverHub>,
-    stop_flag: Arc<AtomicBool>,
-) {
-    let _guard = ConnGuard {
-        conn_id,
-        active_streams,
-    };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
-
-    let write_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to clone IPC stream: {e}");
-            return;
-        }
-    };
-    let mut writer = std::io::BufWriter::new(write_stream);
-    let reader = BufReader::new(stream);
-
-    for line in reader.lines() {
-        if stop_flag.load(Ordering::SeqCst) {
-            break;
-        }
-        let line = match line {
-            Ok(l) => l,
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                // Timeout elapsed, check stop_flag and continue
-                continue;
+#[allow(clippy::too_many_arguments)]
+fn process_client_conn(
+    conn: &mut ClientConn,
+    read_tmp: &mut [u8; 4096],
+    write_buf: &mut Vec<u8>,
+    state: &Arc<Mutex<ShellState>>,
+    observer: &Arc<ObserverHub>,
+    stop_flag: &Arc<AtomicBool>,
+    active_streams: &Arc<Mutex<HashMap<u64, UnixStream>>>,
+    conn_threads: &Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    next_sub_id: &mut u64,
+) -> ClientStatus {
+    loop {
+        match conn.stream.read(read_tmp) {
+            Ok(0) => return ClientStatus::Close,
+            Ok(n) => {
+                conn.read_buf.extend_from_slice(&read_tmp[..n]);
+                if n < read_tmp.len() {
+                    break;
+                }
             }
-            Err(_) => break,
-        };
-        if line.trim().is_empty() {
-            continue;
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return ClientStatus::Close,
         }
-        debug!("IPC << {}", line);
+    }
 
-        let request: Request = match serde_json::from_str(&line) {
-            Ok(r) => r,
+    while let Some(nl_pos) = conn.read_buf.iter().position(|&b| b == b'\n') {
+        let line_res = std::str::from_utf8(&conn.read_buf[..nl_pos]);
+        let request: Request = match line_res {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    conn.read_buf.drain(..=nl_pos);
+                    continue;
+                }
+                debug!("IPC << {}", trimmed);
+                match serde_json::from_str(trimmed) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let err = ErrorResponse::err(json!(null), -32700, format!("Parse error: {e}"));
+                        let ok = write_response_buf(&mut conn.stream, write_buf, &err).is_ok();
+                        conn.read_buf.drain(..=nl_pos);
+                        if !ok {
+                            return ClientStatus::Close;
+                        }
+                        continue;
+                    }
+                }
+            }
             Err(e) => {
                 let err = ErrorResponse::err(json!(null), -32700, format!("Parse error: {e}"));
-                let _ = write_response(&mut writer, &err);
+                let ok = write_response_buf(&mut conn.stream, write_buf, &err).is_ok();
+                conn.read_buf.drain(..=nl_pos);
+                if !ok {
+                    return ClientStatus::Close;
+                }
                 continue;
             }
         };
+        conn.read_buf.drain(..=nl_pos);
 
-        let id = request.id.clone();
-        let method = request.method.as_str();
-
-        // Handle subscribe separately — it blocks until connection drops
-        if method == method::SUBSCRIBE {
+        if request.method == method::SUBSCRIBE {
             let events_filter: Vec<String> = request
                 .params
                 .get("events")
@@ -335,23 +389,61 @@ fn handle_connection(
                         .collect()
                 })
                 .unwrap_or_default();
-
-            // Subscribe before acknowledging so no events are missed in the transition
             let sub = observer.subscribe();
-
-            // S6 / N5: acknowledge subscription before entering event loop
-            let ack = Response::ok(id, json!({"subscribed": true}));
-            if write_response(&mut writer, &ack).is_err() {
-                return;
+            let _ = conn.stream.set_nonblocking(false);
+            let ack = Response::ok(request.id, json!({"subscribed": true}));
+            if write_response_buf(&mut conn.stream, write_buf, &ack).is_err() {
+                return ClientStatus::Close;
             }
-
-            // S7: stream filtered events
-            handle_subscribe(&mut writer, sub, events_filter, &stop_flag);
-            return; // connection is now event-only
+            // Hand off the long-lived subscribe stream to its own thread.
+            let dummy = UnixStream::pair().map(|(a, _)| a);
+            let sub_stream = if let Ok(d) = dummy {
+                std::mem::replace(&mut conn.stream, d)
+            } else {
+                return ClientStatus::Close;
+            };
+            let sub_id = *next_sub_id;
+            *next_sub_id += 1;
+            if let Ok(s_clone) = sub_stream.try_clone() {
+                if let Ok(mut streams) = active_streams.lock() {
+                    streams.insert(sub_id, s_clone);
+                }
+            }
+            let stop = Arc::clone(stop_flag);
+            let streams_ref = Arc::clone(active_streams);
+            if let Ok(handle) = thread::Builder::new()
+                .name("twm-ipc-sub".to_string())
+                .spawn(move || {
+                    struct SubGuard {
+                        id: u64,
+                        streams: Arc<Mutex<HashMap<u64, UnixStream>>>,
+                    }
+                    impl Drop for SubGuard {
+                        fn drop(&mut self) {
+                            if let Ok(mut s) = self.streams.lock() {
+                                s.remove(&self.id);
+                            }
+                        }
+                    }
+                    let _guard = SubGuard {
+                        id: sub_id,
+                        streams: streams_ref,
+                    };
+                    let mut writer = std::io::BufWriter::new(sub_stream);
+                    handle_subscribe(&mut writer, sub, events_filter, &stop);
+                })
+            {
+                if let Ok(mut threads) = conn_threads.lock() {
+                    threads.retain(|h| !h.is_finished());
+                    threads.push(handle);
+                }
+            }
+            return ClientStatus::HandedOff;
         }
 
+        let ipc_started = std::time::Instant::now();
         let mutates_visual_state = !matches!(
-            method,
+            request.method.as_str(),
             method::PING
                 | method::GET_STATE
                 | method::GET_WINDOWS
@@ -363,47 +455,189 @@ fn handle_connection(
                 | method::TELEMETRY_STATUS
                 | method::TELEMETRY_FLUSH
         );
-        let ipc_started = std::time::Instant::now();
-        let method_name = request.method.clone();
-        crate::telemetry::inc(&format!("feature.ipc.{method_name}"));
-        let response = dispatch_request(request, &state, &observer);
+
+        let write_ok = if try_write_fast_response(&request, state, write_buf, &mut conn.stream) {
+            true
+        } else {
+            let method_name = request.method.clone();
+            let response = dispatch_request(request, state, observer);
+            if let Err(ref err_resp) = response {
+                crate::telemetry::record_error(
+                    "ipc_error",
+                    &format!("{method_name}: {}", err_resp.error.message),
+                );
+            }
+            if mutates_visual_state {
+                if let Ok(s) = state.lock() {
+                    s.wake_compositor();
+                }
+            }
+            match response {
+                Ok(resp) => write_response_buf(&mut conn.stream, write_buf, &resp).is_ok(),
+                Err(err_resp) => write_response_buf(&mut conn.stream, write_buf, &err_resp).is_ok(),
+            }
+        };
+
         crate::telemetry::record_latency_us(
             "ipc.request",
             ipc_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
         );
-        if let Err(ref err_resp) = response {
-            crate::telemetry::record_error(
-                "ipc_error",
-                &format!("{method_name}: {}", err_resp.error.message),
-            );
+
+        if !write_ok {
+            return ClientStatus::Close;
         }
-        if mutates_visual_state {
-            if let Ok(s) = state.lock() {
-                s.wake_compositor();
+    }
+
+    ClientStatus::KeepOpen
+}
+
+/// Zero-DOM fast path for high-frequency read-only IPC queries.
+/// Serializes straight into `write_buf` without allocating an intermediate `serde_json::Value`.
+fn try_write_fast_response(
+    req: &Request,
+    state: &Arc<Mutex<ShellState>>,
+    write_buf: &mut Vec<u8>,
+    stream: &mut UnixStream,
+) -> bool {
+    let write_header = |buf: &mut Vec<u8>, id: &serde_json::Value| {
+        buf.clear();
+        buf.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+        let _ = serde_json::to_writer(&mut *buf, id);
+        buf.extend_from_slice(br#","result":"#);
+    };
+
+    match req.method.as_str() {
+        method::PING => {
+            write_header(write_buf, &req.id);
+            write_buf.extend_from_slice(br#"{"result":"pong"}}"#);
+            write_buf.push(b'\n');
+            let _ = write_all_nonblocking(stream, write_buf);
+            true
+        }
+        method::GET_STATE => {
+            let Ok(s) = state.lock() else {
+                return false;
+            };
+            write_header(write_buf, &req.id);
+            if serde_json::to_writer(&mut *write_buf, &*s).is_err() {
+                return false;
             }
+            drop(s);
+            write_buf.extend_from_slice(b"}\n");
+            let _ = write_all_nonblocking(stream, write_buf);
+            true
         }
-        match response {
-            Ok(resp) => {
-                if write_response(&mut writer, &resp).is_err() {
-                    break;
+        method::GET_WINDOWS => {
+            let Ok(s) = state.lock() else {
+                return false;
+            };
+            write_header(write_buf, &req.id);
+            if serde_json::to_writer(&mut *write_buf, &s.windows).is_err() {
+                return false;
+            }
+            drop(s);
+            write_buf.extend_from_slice(b"}\n");
+            let _ = write_all_nonblocking(stream, write_buf);
+            true
+        }
+        method::GET_FOCUS => {
+            let Ok(s) = state.lock() else {
+                return false;
+            };
+            write_header(write_buf, &req.id);
+            if let Some(w) = s.windows.iter().find(|w| w.id == s.focused_id) {
+                if serde_json::to_writer(&mut *write_buf, w).is_err() {
+                    return false;
                 }
+            } else {
+                write_buf.extend_from_slice(br#"{"id":0,"title":null}"#);
             }
-            Err(err_resp) => {
-                if write_response(&mut writer, &err_resp).is_err() {
-                    break;
-                }
-                let _ = id; // suppress unused warning
-            }
+            drop(s);
+            write_buf.extend_from_slice(b"}\n");
+            let _ = write_all_nonblocking(stream, write_buf);
+            true
         }
+        method::GET_TAGS => {
+            let Ok(s) = state.lock() else {
+                return false;
+            };
+            let active_tags = s.active_tags;
+            let mut occupied_mask = 0u32;
+            for w in &s.windows {
+                occupied_mask |= w.tag;
+            }
+            drop(s);
+
+            write_header(write_buf, &req.id);
+            write_buf.push(b'[');
+            for t in 1u32..=crate::config::NUM_TAGS as u32 {
+                if t > 1 {
+                    write_buf.push(b',');
+                }
+                let bit = 1u32 << (t - 1);
+                let active = if (active_tags & bit) != 0 { "true" } else { "false" };
+                let occupied = if (occupied_mask & bit) != 0 { "true" } else { "false" };
+                let _ = write!(
+                    write_buf,
+                    r#"{{"tag":{t},"active":{active},"occupied":{occupied},"urgent":false}}"#
+                );
+            }
+            write_buf.extend_from_slice(b"]}\n");
+            let _ = write_all_nonblocking(stream, write_buf);
+            true
+        }
+        method::GET_POWER_MODE => {
+            let Ok(s) = state.lock() else {
+                return false;
+            };
+            write_header(write_buf, &req.id);
+            write_buf.extend_from_slice(br#"{"power_mode":"#);
+            let _ = serde_json::to_writer(&mut *write_buf, &s.power_mode);
+            let scanout = if s.direct_scanout { "true" } else { "false" };
+            drop(s);
+            let _ = write!(write_buf, r#","direct_scanout":{scanout}}}}}"#);
+            write_buf.push(b'\n');
+            let _ = write_all_nonblocking(stream, write_buf);
+            true
+        }
+        _ => false,
     }
 }
 
-fn write_response<T: serde::Serialize>(writer: &mut impl Write, value: &T) -> Result<()> {
-    let mut line = serde_json::to_string(value)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes())?;
-    writer.flush()?;
-    debug!("IPC >> {}", line.trim_end());
+fn write_all_nonblocking(stream: &mut UnixStream, mut data: &[u8]) -> std::io::Result<()> {
+    let mut retries = 0u32;
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write response",
+                ));
+            }
+            Ok(n) => {
+                data = &data[n..];
+                retries = 0;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock && retries < 200 => {
+                retries += 1;
+                std::thread::yield_now();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_response_buf<T: serde::Serialize>(
+    stream: &mut UnixStream,
+    buf: &mut Vec<u8>,
+    value: &T,
+) -> Result<()> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, value)?;
+    buf.push(b'\n');
+    write_all_nonblocking(stream, buf)?;
     Ok(())
 }
 
