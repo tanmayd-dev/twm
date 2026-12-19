@@ -3415,31 +3415,27 @@ impl WaylandServer {
                     (s.is_animating(now), s.pending_screenshot.is_some())
                 })
                 .unwrap_or((false, false));
-            let frame_pending = self
+            let (frame_ready, frame_pending) = self
                 .state
                 .physical
                 .as_ref()
-                .is_some_and(|p| p.is_frame_pending());
+                .map_or((false, false), |p| (p.frame_ready(), p.is_frame_pending()));
             let want_frame = self.state.needs_render
                 || animating
                 || has_screenshot
                 || !self.state.pending_screencopies.is_empty()
                 || !self.state.pending_ext_captures.is_empty();
-            let timeout = if (want_frame && !frame_pending)
-                || has_screenshot
-                || !self.state.pending_screencopies.is_empty()
-                || !self.state.pending_ext_captures.is_empty()
-            {
-                Duration::ZERO
-            } else if animating {
-                Duration::from_millis(4)
-            } else if self.state.active_key_repeat.is_some()
-                || self.state.has_active_gamepad_stick()
-            {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_secs(1)
-            };
+            let timeout = physical_dispatch_timeout(
+                want_frame,
+                frame_ready,
+                frame_pending,
+                animating,
+                has_screenshot
+                    || !self.state.pending_screencopies.is_empty()
+                    || !self.state.pending_ext_captures.is_empty(),
+                self.state.active_key_repeat.is_some()
+                    || self.state.has_active_gamepad_stick(),
+            );
             // Wait for kernel/libinput/DRM/client socket events, then flush input to clients
             // immediately before starting any GPU render or KMS fence wait.
             let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
@@ -3960,9 +3956,62 @@ impl Drop for WaylandServer {
     }
 }
 
+fn physical_dispatch_timeout(
+    want_frame: bool,
+    frame_ready: bool,
+    frame_pending: bool,
+    animating: bool,
+    capture_pending: bool,
+    active_repeat_or_stick: bool,
+) -> Duration {
+    if (want_frame && frame_ready) || capture_pending {
+        Duration::ZERO
+    } else if animating && frame_pending {
+        Duration::from_millis(4)
+    } else if active_repeat_or_stick {
+        Duration::from_millis(16)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 #[cfg(test)]
 mod scroll_tests {
-    use super::FingerAxisFilter;
+    use super::{physical_dispatch_timeout, FingerAxisFilter};
+    use std::time::Duration;
+
+    #[test]
+    fn physical_timeout_sleeps_when_dpms_off_or_inactive() {
+        // DPMS off or VT inactive: frame_ready == false and frame_pending == false.
+        assert_eq!(
+            physical_dispatch_timeout(true, false, false, false, false, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            physical_dispatch_timeout(true, false, false, true, false, false),
+            Duration::from_secs(1)
+        );
+        // Ready to render now: dispatch immediately.
+        assert_eq!(
+            physical_dispatch_timeout(true, true, false, false, false, false),
+            Duration::ZERO
+        );
+        // Real VBlank in flight while animating: keep short poll timeout.
+        assert_eq!(
+            physical_dispatch_timeout(true, false, true, true, false, false),
+            Duration::from_millis(4)
+        );
+        // Capture requested: dispatch immediately even when frame_ready is false.
+        assert_eq!(
+            physical_dispatch_timeout(true, false, false, false, true, false),
+            Duration::ZERO
+        );
+        // Key repeat or active gamepad stick: 16ms tick.
+        assert_eq!(
+            physical_dispatch_timeout(false, false, false, false, false, true),
+            Duration::from_millis(16)
+        );
+    }
 
     #[test]
     fn finger_scroll_clamps_release_spike_but_preserves_smooth_flick() {
