@@ -82,7 +82,7 @@ impl Default for SysMonState {
             processes: Vec::new(),
             sort_by: SysMonSort::Cpu,
             hovered_row: None,
-            prev_cpu_times: read_proc_stat_totals(),
+            prev_cpu_times: None,
             prev_proc_ticks: HashMap::new(),
             last_proc_total_jiffies: None,
         }
@@ -395,15 +395,8 @@ impl SysMonState {
         }
     }
 
-    pub fn bar_text(&self) -> String {
-        let gpu = match self.gpu_percent {
-            Some(p) => format!("{p:>3}%"),
-            None => " --%".to_string(),
-        };
-        format!(
-            "CPU {:>3}% MEM {:>3}% GPU {}",
-            self.cpu_percent, self.mem_percent, gpu
-        )
+    pub fn bar_text(&self) -> &'static str {
+        "SYS"
     }
 
     pub fn toggle(&mut self, output_w: i32, bar_h: i32) {
@@ -499,17 +492,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bar_text_has_fixed_length() {
+    fn bar_text_is_compact_label() {
         let mut s = SysMonState::default();
-        assert_eq!(s.bar_text().chars().count(), 26);
+        assert_eq!(s.bar_text(), "SYS");
         s.cpu_percent = 100;
         s.mem_percent = 99;
         s.gpu_percent = Some(100);
-        assert_eq!(s.bar_text().chars().count(), 26);
-        s.cpu_percent = 4;
-        s.mem_percent = 8;
-        s.gpu_percent = Some(0);
-        assert_eq!(s.bar_text().chars().count(), 26);
+        assert_eq!(s.bar_text(), "SYS");
+        assert!(s.prev_cpu_times.is_none());
     }
 
     #[test]

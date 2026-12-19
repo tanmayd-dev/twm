@@ -102,18 +102,7 @@ fn widget_palette(widget: &crate::ui::bar::BarWidget, index: usize) -> ([u8; 4],
                 ([0x2a, 0x37, 0x22, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg)
             }
         }
-        "twm-sysmon" => {
-            let high = widget
-                .text
-                .split_whitespace()
-                .filter_map(|t| t.trim_end_matches('%').parse::<u32>().ok())
-                .any(|p| p >= 85);
-            if high {
-                ([0x3c, 0x24, 0x2d, 0xff], [0xf9, 0x26, 0x72, 0xff], [0xff, 0xd8, 0xe0, 0xff])
-            } else {
-                ([0x22, 0x35, 0x2e, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg)
-            }
-        }
+        "twm-sysmon" => ([0x22, 0x35, 0x2e, 0xff], [0xa6, 0xe2, 0x2e, 0xff], fg),
         "twm-clock" => ([0x37, 0x34, 0x24, 0xff], [0xe6, 0xdb, 0x74, 0xff], fg),
         "twm-nightlight" => {
             if widget.text.contains("OFF") {

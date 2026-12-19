@@ -1364,6 +1364,16 @@ impl WaylandState {
         if let Ok(mut shell) = self.shell_state.lock() {
             shell.output_size = [output_width, output_height];
             let scale = shell.anim_scale();
+            // Snapshot popup visibility before outside-click auto-hide so clicking
+            // an open popup's own bar button toggles it closed instead of re-opening.
+            let was_volume_open = shell.volume_popup.visible;
+            let was_brightness_open = shell.brightness_popup.visible;
+            let was_battery_open = shell.battery_popup.visible;
+            let was_clock_open = shell.clock_popup.visible;
+            let was_nightlight_open = shell.night_light.visible;
+            let was_wifi_open = shell.network_popup.visible;
+            let was_bt_open = shell.bt_popup.visible;
+            let was_sysmon_open = shell.sysmon.visible;
             if let Some(notif_id) = shell.notifications.item_at(x, y) {
                 shell.notifications.close(notif_id);
                 self.needs_render = true;
@@ -1741,25 +1751,22 @@ impl WaylandState {
                             match launch.as_deref() {
                                 Some("twm:volume") => {
                                     launch = None;
-                                    let was = shell.volume_popup.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_volume_open {
                                         shell.volume_popup.toggle(output_width, bh);
                                     }
                                 }
                                 Some("twm:brightness") => {
                                     launch = None;
-                                    let was = shell.brightness_popup.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_brightness_open {
                                         shell.brightness_popup.toggle(output_width, bh);
                                     }
                                 }
                                 Some("twm:battery") => {
                                     launch = None;
-                                    let was = shell.battery_popup.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_battery_open {
                                         let pct = shell.battery.percent;
                                         let chg = shell.battery.state == crate::ui::battery::BatteryChargeState::Charging;
                                         shell.battery_popup.toggle(output_width, bh, pct, chg);
@@ -1767,17 +1774,15 @@ impl WaylandState {
                                 }
                                 Some("twm:clock") => {
                                     launch = None;
-                                    let was = shell.clock_popup.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_clock_open {
                                         shell.clock_popup.toggle(output_width, bh);
                                     }
                                 }
                                 Some("twm:nightlight") => {
                                     launch = None;
-                                    let was = shell.night_light.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_nightlight_open {
                                         shell.night_light.toggle_popup(output_width, bh);
                                     }
                                 }
@@ -1797,27 +1802,24 @@ impl WaylandState {
                                 }
                                 Some("twm:wifi") => {
                                     launch = None;
-                                    let was = shell.network_popup.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_wifi_open {
                                         shell.network_popup.toggle(output_width, bh);
                                         refresh_wifi = shell.network_popup.visible;
                                     }
                                 }
                                 Some("twm:bt") => {
                                     launch = None;
-                                    let was = shell.bt_popup.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_bt_open {
                                         shell.bt_popup.toggle(output_width, bh);
                                         refresh_bt = shell.bt_popup.visible;
                                     }
                                 }
                                 Some("twm:sysmon") => {
                                     launch = None;
-                                    let was = shell.sysmon.visible;
                                     shell.hide_bar_popups();
-                                    if !was {
+                                    if !was_sysmon_open {
                                         shell.sysmon.toggle(output_width, bh);
                                     }
                                 }
@@ -3021,9 +3023,11 @@ impl WaylandServer {
                     let event_triggered = tick_count == 0 || cur_seq != last_seq;
                     last_seq = cur_seq;
                     let force_volume = event_triggered || (!pactl_running && tick_count.is_multiple_of(15));
-                    if let Ok(shell_arc) = shell_holder.lock().map(|g| Arc::clone(&*g)) {
-                        refresh_status_widgets(&shell_arc, force_volume, &mut cache);
-                    }
+                    let next_wait = if let Ok(shell_arc) = shell_holder.lock().map(|g| Arc::clone(&*g)) {
+                        refresh_status_widgets(&shell_arc, force_volume, event_triggered, &mut cache)
+                    } else {
+                        std::time::Duration::from_secs(60)
+                    };
                     tick_count = tick_count.wrapping_add(1);
                     let (lock, cvar) = &*refresh_pair;
                     let Ok(guard) = lock.lock() else {
@@ -3036,7 +3040,7 @@ impl WaylandServer {
                         continue;
                     }
                     let (guard, _) = cvar
-                        .wait_timeout(guard, std::time::Duration::from_secs(2))
+                        .wait_timeout(guard, next_wait)
                         .unwrap_or_else(|e| e.into_inner());
                     if guard.stop {
                         return;
