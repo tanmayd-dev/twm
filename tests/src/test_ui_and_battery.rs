@@ -140,9 +140,8 @@ fn test_ui_components_dock_spotlight_and_battery_perimeter() -> Result<()> {
     Ok(())
 }
 
-/// Requires external `wl-copy` and `wl-paste` binaries. Run explicitly with `--ignored`.
+/// Requires external `wl-copy` and `wl-paste` binaries (installed on this machine).
 #[test]
-#[ignore = "requires external wl-copy and wl-paste binaries"]
 fn test_clipboard_wl_copy_and_history() -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
