@@ -14,13 +14,24 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(super) fn spawn_portal_backend(shell_state: Arc<Mutex<ShellState>>) {
+    if session_bus_path().is_none() {
+        warn!("twm portal D-Bus disabled: DBUS_SESSION_BUS_ADDRESS not set");
+        return;
+    }
     std::thread::Builder::new()
         .name("twm-portal-dbus".to_string())
-        .spawn(move || loop {
-            if let Err(err) = run_portal_loop(&shell_state) {
-                warn!("twm portal D-Bus loop exited: {err:#}");
+        .spawn(move || {
+            let mut backoff_secs = 4u64;
+            for attempt in 1..=5 {
+                if let Err(err) = run_portal_loop(&shell_state) {
+                    warn!("twm portal D-Bus loop exited (attempt {attempt}/5): {err:#}");
+                    if attempt == 5 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(32);
+                }
             }
-            std::thread::sleep(Duration::from_secs(4));
         })
         .ok();
 }
@@ -281,7 +292,7 @@ fn skip_dbus_value(cur: &mut Cursor<'_>, sig: &str, end: usize) -> bool {
     match sig {
         "b" | "i" | "u" => cur.read_u32().is_some(),
         "y" => {
-            if cur.pos + 1 <= end {
+            if cur.pos < end {
                 cur.pos += 1;
                 true
             } else {
@@ -310,7 +321,7 @@ fn skip_dbus_value(cur: &mut Cursor<'_>, sig: &str, end: usize) -> bool {
         "g" => {
             if cur.pos < end {
                 let len = cur.buf[cur.pos] as usize;
-                if cur.pos + 1 + len + 1 <= end {
+                if cur.pos + 1 + len < end {
                     cur.pos += 1 + len + 1;
                     true
                 } else {

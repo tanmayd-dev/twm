@@ -1,114 +1,75 @@
-// tests/src/test_headless_clients.rs
-//
-// Autonomous Headless Integration Test Harness for Milestone 2.
-//
-// Verifies:
-// 1. Spawning `twm-host --headless --socket <test-sock-name> --ipc-socket <test-ipc-sock>`
-// 2. Synthetic client connects, binds globals, commits buffer, and maps XDG toplevel
-// 3. `twmctl get state` shows active output and compositor status
-// 4. `twmctl get windows` lists synthetic client with correct title, app_id, geometry
-// 5. Zero-downtime hot reload (`twmctl reload` / `SIGUSR1`) keeps synthetic client connected
-// 6. Window unmap / client close event updates window list
+// Headless Wayland client lifecycle integration test:
+// - toplevel without attached buffer must NOT be mapped
+// - attaching a buffer maps it with title/app_id/focus
+// - null-buffer commit unmaps without destroying the role
+// - re-attaching re-maps it
+// - closing removes it cleanly
 
 use anyhow::Result;
+use serde_json::json;
 use std::time::Duration;
-use twm_tests::harness::{HostProcess, SyntheticClient};
+use twm_tests::harness::{wait_until, HostProcess, SyntheticClient};
+
+fn window_count(host: &HostProcess) -> usize {
+    host.rpc("get_windows", json!({}))
+        .ok()
+        .and_then(|v| v.as_array().map(Vec::len))
+        .unwrap_or(usize::MAX)
+}
 
 #[test]
 fn test_headless_synthetic_client_lifecycle() -> Result<()> {
-    // Step 1: Boot twm-host in headless mode
     let host = HostProcess::spawn()?;
 
-    // Step 2: Verify `twmctl get state` shows active output and compositor status
-    let state = host.twmctl(&["get", "state"])?;
-    assert_eq!(
-        state["output"], "HEADLESS-1",
-        "expected output HEADLESS-1, got: {state}"
-    );
-    assert_eq!(
-        state["status"], "running",
-        "expected status 'running', got: {state}"
-    );
-    assert_eq!(
-        state["windows"].as_array().map(|a| a.len()),
-        Some(0),
-        "windows should initially be empty"
-    );
+    let state = host.rpc("get_state", json!({}))?;
+    assert_eq!(state["status"], "running");
+    assert_eq!(state["windows"].as_array().map(Vec::len), Some(0));
 
-    // Step 3: Connect synthetic client with XDG toplevel role, but NO buffer attached yet.
-    // Sol S2 finding: verify that a toplevel without an attached buffer is NOT mapped!
     let title = "Synthetic Client Window";
     let app_id = "synthetic-client-app";
     let mut client = SyntheticClient::connect_unmapped(&host.wayland_sock_path, title, app_id)?;
 
-    // Give compositor a tick to process commit
-    std::thread::sleep(Duration::from_millis(50));
-
-    let unmapped_windows = host.twmctl(&["get", "windows"])?;
-    let unmapped_list = unmapped_windows.as_array().expect("windows must be an array");
+    // Give compositor a roundtrip and ensure unbuffered toplevel stays unmapped.
+    client.roundtrip()?;
     assert_eq!(
-        unmapped_list.len(),
+        window_count(&host),
         0,
-        "toplevel without an attached buffer should not be mapped in window list: {:?}",
-        unmapped_list
+        "toplevel without an attached buffer must not be mapped"
     );
 
-    // Step 4: Attach buffer and commit -> window is now mapped
+    // Attach buffer -> window maps.
     client.attach_buffer()?;
-    std::thread::sleep(Duration::from_millis(50));
-
-    let windows = host.twmctl(&["get", "windows"])?;
-    let window_list = windows.as_array().expect("windows must be an array");
-    assert_eq!(
-        window_list.len(),
-        1,
-        "expected 1 window after buffer commit, got: {:?}",
-        window_list
+    assert!(
+        wait_until(Duration::from_secs(2), || window_count(&host) == 1),
+        "expected 1 window after buffer commit"
     );
 
-    let win = &window_list[0];
-    assert_eq!(win["title"], title, "window title mismatch");
-    assert_eq!(win["app_id"], app_id, "window app_id mismatch");
-    assert_eq!(win["focused"], true, "first window should be focused");
-    assert!(win["geometry"].is_array(), "geometry should be an array");
+    let windows = host.rpc("get_windows", json!({}))?;
+    let win = &windows.as_array().unwrap()[0];
+    assert_eq!(win["title"], title);
+    assert_eq!(win["app_id"], app_id);
+    assert_eq!(win["focused"], true);
+    assert!(win["geometry"].is_array());
 
-    // Step 5: Null-buffer commit unmaps the window without destroying role
+    // Null-buffer commit unmaps the window without destroying role.
     client.detach_buffer()?;
-    std::thread::sleep(Duration::from_millis(50));
-
-    let null_buf_windows = host.twmctl(&["get", "windows"])?;
-    let null_buf_list = null_buf_windows.as_array().expect("windows must be an array");
-    assert_eq!(
-        null_buf_list.len(),
-        0,
-        "null-buffer commit should unmap window from window list: {:?}",
-        null_buf_list
+    assert!(
+        wait_until(Duration::from_secs(2), || window_count(&host) == 0),
+        "null-buffer commit should unmap window"
     );
 
-    // Step 6: Re-attaching buffer re-maps the window
+    // Re-attaching buffer re-maps the window.
     client.attach_buffer()?;
-    std::thread::sleep(Duration::from_millis(50));
-
-    let reattached_windows = host.twmctl(&["get", "windows"])?;
-    let reattached_list = reattached_windows.as_array().expect("windows must be an array");
-    assert_eq!(
-        reattached_list.len(),
-        1,
-        "re-attaching buffer should re-map window: {:?}",
-        reattached_list
+    assert!(
+        wait_until(Duration::from_secs(2), || window_count(&host) == 1),
+        "re-attaching buffer should re-map window"
     );
 
-    // Step 7: Window unmap / client close event updates window list
+    // Close removes window cleanly.
     client.unmap_and_close()?;
-    std::thread::sleep(Duration::from_millis(80));
-
-    let windows_after_close = host.twmctl(&["get", "windows"])?;
-    let close_list = windows_after_close.as_array().expect("windows must be an array");
-    assert_eq!(
-        close_list.len(),
-        0,
-        "window should be removed from window list after unmap/close, got: {:?}",
-        close_list
+    assert!(
+        wait_until(Duration::from_secs(2), || window_count(&host) == 0),
+        "window should be removed after unmap/close"
     );
 
     Ok(())

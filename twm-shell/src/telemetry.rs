@@ -303,8 +303,11 @@ pub fn inc_by(name: &str, delta: u64) {
         return;
     }
     if let Ok(mut s) = store().try_lock() {
-        let entry = s.counts.entry(name.to_string()).or_insert(0);
-        *entry = entry.saturating_add(delta);
+        if let Some(entry) = s.counts.get_mut(name) {
+            *entry = entry.saturating_add(delta);
+        } else {
+            s.counts.insert(name.to_string(), delta);
+        }
         s.dirty = true;
     }
 }
@@ -323,7 +326,13 @@ pub fn set_active_layout(layout: &str) {
 /// Record a latency sample (in microseconds) for a named operation.
 pub fn record_latency_us(op: &str, us: u64) {
     if let Ok(mut s) = store().try_lock() {
-        s.latencies.entry(op.to_string()).or_default().record(us);
+        if let Some(stats) = s.latencies.get_mut(op) {
+            stats.record(us);
+        } else {
+            let mut stats = LatencyStats::default();
+            stats.record(us);
+            s.latencies.insert(op.to_string(), stats);
+        }
         s.dirty = true;
     }
 }
@@ -356,7 +365,7 @@ pub fn record_error(category: &str, message: &str) {
 }
 
 /// Fast periodic check called from `twm_shell_tick`.
-/// Only acquires the mutex once every `FLUSH_INTERVAL_SECS`.
+/// Only acquires the mutex once every `FLUSH_INTERVAL_SECS` and writes off-thread.
 pub fn maybe_flush() {
     if !PERSIST_ACTIVE.load(Ordering::Relaxed) {
         return;
@@ -370,8 +379,27 @@ pub fn maybe_flush() {
         .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
     {
-        if let Ok(mut s) = store().try_lock() {
-            s.flush_to_disk();
+        let pending = if let Ok(mut s) = store().try_lock() {
+            if !s.persist_enabled {
+                None
+            } else if let Some(chunk) = s.take_chunk() {
+                s.total_flushed_chunks = s.total_flushed_chunks.saturating_add(1);
+                Some((s.data_dir.clone(), chunk))
+            } else {
+                s.last_flush = Instant::now();
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((dir, chunk)) = pending {
+            let _ = std::thread::Builder::new()
+                .name("twm-telemetry-flush".into())
+                .spawn(move || {
+                    if let Err(e) = write_chunk_to_dir(&dir, &chunk) {
+                        eprintln!("twm telemetry flush error: {e}");
+                    }
+                });
         }
     }
 }

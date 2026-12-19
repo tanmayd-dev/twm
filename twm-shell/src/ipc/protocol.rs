@@ -105,6 +105,10 @@ pub mod method {
     pub const SYSMENU: &str = "sysmenu";
     pub const TELEMETRY_STATUS: &str = "telemetry_status";
     pub const TELEMETRY_FLUSH: &str = "telemetry_flush";
+    pub const SNAPSHOT: &str = "snapshot";
+    pub const OVERLAY: &str = "overlay";
+    pub const WAIT_FOR: &str = "wait_for";
+    pub const SPAWN: &str = "spawn";
 }
 
 // ---------------------------------------------------------------------------
@@ -123,6 +127,8 @@ pub enum DispatchAction {
     Tag(TagAction),
     ToggleTabletConfinement,
     SetGeometry { id: Option<u32>, geometry: [i32; 4] },
+    ScratchpadMove,
+    ScratchpadToggle,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -140,6 +146,7 @@ pub enum LayoutKind {
     Float,
     Monocle,
     Grid,
+    Dwindle,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -188,6 +195,8 @@ pub enum OskAction {
 pub struct InjectKeyParams {
     pub keysym: String,
     pub state: KeyState,
+    #[serde(default)]
+    pub modifiers: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

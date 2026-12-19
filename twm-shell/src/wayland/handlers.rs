@@ -79,9 +79,9 @@ impl CompositorHandler for WaylandState {
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
         self.popup_manager.commit(surface);
-        self.needs_render = true;
 
         if get_role(surface) == Some(LAYER_SURFACE_ROLE) {
+            self.needs_render = true;
             let layer_surface = {
                 let map = layer_map_for_output(&self.output);
                 map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
@@ -114,15 +114,30 @@ impl CompositorHandler for WaylandState {
                 .unwrap_or(false);
 
             if has_buffer {
-                if !self.window_map.contains_key(surface) {
-                    self.register_toplevel_surface(surface);
-                } else {
+                if let Some(&id) = self.window_map.get(surface) {
                     self.update_window_from_surface(surface);
+                    let visible = self
+                        .shell_state
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.windows.iter().find(|w| w.id == id).map(|w| w.visible))
+                        .unwrap_or(true);
+                    if visible {
+                        self.needs_render = true;
+                    }
+                } else {
+                    self.register_toplevel_surface(surface);
+                    self.needs_render = true;
                 }
             } else if self.window_map.contains_key(surface) {
                 self.unregister_toplevel(surface);
+                self.needs_render = true;
             }
+            return;
         }
+
+        // Non-toplevel surfaces (popups, subsurfaces, cursor, dnd, lock, X11 override-redirect).
+        self.needs_render = true;
     }
 }
 

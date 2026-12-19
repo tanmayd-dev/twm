@@ -25,7 +25,7 @@ if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
     install -d -m 0700 "$XDG_RUNTIME_DIR"
 fi
 
-twm_bin="${TWM_BIN:-${TWM_HOST_BIN:-$default_twm}}"
+twm_bin="${TWM_BIN:-$default_twm}"
 if [[ ! -x "$twm_bin" ]]; then
     echo "starttwm: twm is not installed at $twm_bin; run scripts/install.sh" >&2
     exit 127

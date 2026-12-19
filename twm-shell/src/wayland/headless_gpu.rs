@@ -86,7 +86,7 @@ impl HeadlessGpuState {
 
         let buf_size: Size<i32, BufferCoord> = (width.max(1), height.max(1)).into();
         let target_tex: GlesTexture = renderer
-            .create_buffer(Fourcc::Abgr8888, buf_size)
+            .create_buffer(Fourcc::Argb8888, buf_size)
             .map_err(|e| anyhow!("failed to allocate offscreen texture: {e:?}"))?;
 
         let damage_tracker = OutputDamageTracker::from_output(output);

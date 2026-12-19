@@ -6,7 +6,9 @@
 use serde::Serialize;
 use std::hint::black_box;
 use std::time::Instant;
-use twm_shell::ui::render::{render_frame, write_png_rgba};
+use twm_shell::ui::render::{
+    decode_png_rgba, downsample_rgba_premul, render_frame, render_frame_into, write_png_rgba,
+};
 use twm_shell::ui::spotlight::SpotlightState;
 use twm_shell::ui::sysmenu::{fuzzy_score, SysMenuItem, SysMenuState};
 use twm_shell::wm::layout::{calculate_geometries_with_gaps, LayoutKind};
@@ -123,24 +125,26 @@ fn make_windows(count: usize) -> Vec<WindowEntry> {
 }
 
 fn make_shell_state(win_count: usize) -> ShellState {
-    let mut state = ShellState::default();
-    state.active_tags = 1;
-    state.output_size = [1920, 1080];
-    state.windows = make_windows(win_count);
-    state.focused_id = 1;
-    state.focus_stack = (1..=win_count as u32).rev().collect();
-    state.outputs = vec![
-        OutputLayoutInfo {
-            name: "eDP-1".into(),
-            rect: [0, 0, 1920, 1080],
-            work_area: Some([0, 28, 1920, 1052]),
-        },
-        OutputLayoutInfo {
-            name: "HDMI-A-1".into(),
-            rect: [1920, 0, 2560, 1440],
-            work_area: Some([1920, 0, 2560, 1440]),
-        },
-    ];
+    let mut state = ShellState {
+        active_tags: 1,
+        output_size: [1920, 1080],
+        windows: make_windows(win_count),
+        focused_id: 1,
+        focus_stack: (1..=win_count as u32).rev().collect(),
+        outputs: vec![
+            OutputLayoutInfo {
+                name: "eDP-1".into(),
+                rect: [0, 0, 1920, 1080],
+                work_area: Some([0, 28, 1920, 1052]),
+            },
+            OutputLayoutInfo {
+                name: "HDMI-A-1".into(),
+                rect: [1920, 0, 2560, 1440],
+                work_area: Some([1920, 0, 2560, 1440]),
+            },
+        ],
+        ..ShellState::default()
+    };
     state.bar.visible = true;
     state.bar.geometry = [0, 0, 1920, 28];
     state
@@ -196,13 +200,34 @@ fn main() {
         black_box(buf);
     }));
 
+    let mut reusable_buf = Vec::with_capacity(1920 * 1080 * 4);
+    results.push(bench("render_frame_into_1080p_reused", "Rendering", 3, 25, || {
+        render_frame_into(&mut reusable_buf, black_box(&base_state), 1920, 1080);
+        black_box(reusable_buf.len());
+    }));
+
     // -----------------------------------------------------------------------
-    // 2. PNG Encoding (1920x1080 RGBA -> PNG)
+    // 2. PNG Encoding & Decoding (1920x1080 RGBA -> PNG -> RGBA -> thumbnail)
     // -----------------------------------------------------------------------
     let rgba_1080p = render_frame(&spotlight_state, 1920, 1080);
     let tmp_png = tempfile::NamedTempFile::new().expect("temp png");
     results.push(bench("write_png_rgba_1080p", "PNG Encoding", 2, 12, || {
         write_png_rgba(1920, 1080, black_box(&rgba_1080p), tmp_png.path()).unwrap();
+    }));
+    let png_bytes = std::fs::read(tmp_png.path()).expect("read encoded png");
+    println!(
+        "{:<42} | size {:>9} bytes",
+        "write_png_rgba_1080p_output_size",
+        png_bytes.len()
+    );
+    results.push(bench("decode_png_rgba_1080p", "PNG Decoding", 2, 10, || {
+        let decoded = decode_png_rgba(black_box(&png_bytes)).unwrap();
+        black_box(decoded.2.len());
+    }));
+    let (_, _, decoded_rgba) = decode_png_rgba(&png_bytes).unwrap();
+    results.push(bench("downsample_rgba_premul_1080p_to_256", "PNG Decoding", 2, 10, || {
+        let thumb = downsample_rgba_premul(black_box(&decoded_rgba), 1920, 1080, 256, 144);
+        black_box(thumb.2.len());
     }));
 
     // -----------------------------------------------------------------------

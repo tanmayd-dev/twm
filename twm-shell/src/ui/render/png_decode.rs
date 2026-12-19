@@ -43,7 +43,7 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
             b"PLTE" => {
                 palette.clear();
-                for rgb in chunk.chunks_exact(3) {
+                for rgb in chunk.as_chunks::<3>().0 {
                     palette.push([rgb[0], rgb[1], rgb[2], 255]);
                 }
             }
@@ -87,23 +87,73 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let filter = src_row[0];
         let src = &src_row[1..];
         let dst_off = y * row_bytes;
-        for x in 0..row_bytes {
-            let a = if x >= bpp { unfilt[dst_off + x - bpp] } else { 0 };
-            let b = if y > 0 { unfilt[(y - 1) * row_bytes + x] } else { 0 };
-            let c = if x >= bpp && y > 0 {
-                unfilt[(y - 1) * row_bytes + x - bpp]
-            } else {
-                0
-            };
-            let recon = match filter {
-                0 => src[x],
-                1 => src[x].wrapping_add(a),
-                2 => src[x].wrapping_add(b),
-                3 => src[x].wrapping_add(((a as u16 + b as u16) >> 1) as u8),
-                4 => src[x].wrapping_add(paeth(a, b, c)),
-                _ => return None,
-            };
-            unfilt[dst_off + x] = recon;
+        match filter {
+            0 => {
+                unfilt[dst_off..dst_off + row_bytes].copy_from_slice(src);
+            }
+            1 => {
+                let first = bpp.min(row_bytes);
+                unfilt[dst_off..dst_off + first].copy_from_slice(&src[..first]);
+                for x in first..row_bytes {
+                    let a = unfilt[dst_off + x - bpp];
+                    unfilt[dst_off + x] = src[x].wrapping_add(a);
+                }
+            }
+            2 => {
+                if y == 0 {
+                    unfilt[dst_off..dst_off + row_bytes].copy_from_slice(src);
+                } else {
+                    let prev_off = (y - 1) * row_bytes;
+                    for x in 0..row_bytes {
+                        let b = unfilt[prev_off + x];
+                        unfilt[dst_off + x] = src[x].wrapping_add(b);
+                    }
+                }
+            }
+            3 => {
+                let first = bpp.min(row_bytes);
+                if y == 0 {
+                    unfilt[dst_off..dst_off + first].copy_from_slice(&src[..first]);
+                    for x in first..row_bytes {
+                        let a = unfilt[dst_off + x - bpp];
+                        unfilt[dst_off + x] = src[x].wrapping_add(a >> 1);
+                    }
+                } else {
+                    let prev_off = (y - 1) * row_bytes;
+                    for x in 0..first {
+                        let b = unfilt[prev_off + x];
+                        unfilt[dst_off + x] = src[x].wrapping_add(b >> 1);
+                    }
+                    for x in first..row_bytes {
+                        let a = unfilt[dst_off + x - bpp] as u16;
+                        let b = unfilt[prev_off + x] as u16;
+                        unfilt[dst_off + x] = src[x].wrapping_add(((a + b) >> 1) as u8);
+                    }
+                }
+            }
+            4 => {
+                let first = bpp.min(row_bytes);
+                if y == 0 {
+                    unfilt[dst_off..dst_off + first].copy_from_slice(&src[..first]);
+                    for x in first..row_bytes {
+                        let a = unfilt[dst_off + x - bpp];
+                        unfilt[dst_off + x] = src[x].wrapping_add(a);
+                    }
+                } else {
+                    let prev_off = (y - 1) * row_bytes;
+                    for x in 0..first {
+                        let b = unfilt[prev_off + x];
+                        unfilt[dst_off + x] = src[x].wrapping_add(b);
+                    }
+                    for x in first..row_bytes {
+                        let a = unfilt[dst_off + x - bpp];
+                        let b = unfilt[prev_off + x];
+                        let c = unfilt[prev_off + x - bpp];
+                        unfilt[dst_off + x] = src[x].wrapping_add(paeth(a, b, c));
+                    }
+                }
+            }
+            _ => return None,
         }
     }
 
@@ -116,7 +166,7 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         2 => {
-            for rgb in unfilt.chunks_exact(3) {
+            for rgb in unfilt.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
         }
@@ -127,7 +177,7 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         4 => {
-            for ga in unfilt.chunks_exact(2) {
+            for ga in unfilt.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
         }
@@ -166,12 +216,13 @@ pub fn downsample_rgba_premul(
             let mut a = 0u32;
             let mut cnt = 0u32;
             for sy in sy0..sy1 {
+                let row_base = (sy * sw) as usize;
                 for sx in sx0..sx1 {
-                    let off = ((sy * sw + sx) * 4) as usize;
+                    let off = (row_base + sx as usize) * 4;
                     let pa = src[off + 3] as u32;
-                    r += (src[off] as u32 * pa + 127) / 255;
-                    g += (src[off + 1] as u32 * pa + 127) / 255;
-                    b += (src[off + 2] as u32 * pa + 127) / 255;
+                    r += div255(src[off] as u32 * pa);
+                    g += div255(src[off + 1] as u32 * pa);
+                    b += div255(src[off + 2] as u32 * pa);
                     a += pa;
                     cnt += 1;
                 }
@@ -184,6 +235,11 @@ pub fn downsample_rgba_premul(
         }
     }
     (tw, th, out)
+}
+
+#[inline]
+fn div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
 }
 
 #[inline]
@@ -204,41 +260,70 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 struct BitReader<'a> {
     data: &'a [u8],
     byte: usize,
-    bit: u8,
+    buf: u64,
+    bits: u8,
 }
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, byte: 0, bit: 0 }
+        Self {
+            data,
+            byte: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        while self.bits <= 56 && self.byte < self.data.len() {
+            self.buf |= (self.data[self.byte] as u64) << self.bits;
+            self.byte += 1;
+            self.bits += 8;
+        }
     }
 
     #[inline]
     fn read_bit(&mut self) -> Option<u32> {
-        if self.byte >= self.data.len() {
-            return None;
+        if self.bits == 0 {
+            self.refill();
+            if self.bits == 0 {
+                return None;
+            }
         }
-        let b = (self.data[self.byte] >> self.bit) & 1;
-        self.bit += 1;
-        if self.bit == 8 {
-            self.bit = 0;
-            self.byte += 1;
-        }
-        Some(b as u32)
+        let b = (self.buf & 1) as u32;
+        self.buf >>= 1;
+        self.bits -= 1;
+        Some(b)
     }
 
+    #[inline]
     fn read_bits(&mut self, n: u8) -> Option<u32> {
-        let mut val = 0u32;
-        for i in 0..n {
-            val |= self.read_bit()? << i;
+        if n == 0 {
+            return Some(0);
         }
+        if self.bits < n {
+            self.refill();
+            if self.bits < n {
+                return None;
+            }
+        }
+        let mask = (1u64 << n) - 1;
+        let val = (self.buf & mask) as u32;
+        self.buf >>= n;
+        self.bits -= n;
         Some(val)
     }
 
     fn align_byte(&mut self) {
-        if self.bit != 0 {
-            self.bit = 0;
-            self.byte += 1;
-        }
+        let drop_bits = self.bits & 7;
+        self.buf >>= drop_bits;
+        self.bits -= drop_bits;
+        // Return any buffered whole bytes so `self.byte` reflects the exact unread position.
+        let buffered_bytes = (self.bits >> 3) as usize;
+        self.byte = self.byte.saturating_sub(buffered_bytes);
+        self.buf = 0;
+        self.bits = 0;
     }
 
     fn read_u16_le(&mut self) -> Option<u16> {
@@ -252,9 +337,26 @@ impl<'a> BitReader<'a> {
     }
 }
 
+const HUFF_FAST_BITS: usize = 9;
+const HUFF_FAST_SIZE: usize = 1 << HUFF_FAST_BITS;
+const HUFF_FAST_MASK: usize = HUFF_FAST_SIZE - 1;
+
 struct HuffTable {
     counts: [u16; 16],
     symbols: Vec<u16>,
+    /// Fast LUT for codes with length <= `HUFF_FAST_BITS`:
+    /// `0` = miss (length > `HUFF_FAST_BITS`), else `(len << 16) | symbol`.
+    fast: Box<[u32; HUFF_FAST_SIZE]>,
+}
+
+#[inline]
+fn reverse_bits(mut code: u32, len: usize) -> usize {
+    let mut rev = 0usize;
+    for _ in 0..len {
+        rev = (rev << 1) | (code & 1) as usize;
+        code >>= 1;
+    }
+    rev
 }
 
 impl HuffTable {
@@ -275,6 +377,7 @@ impl HuffTable {
             total += counts[len];
         }
         let mut symbols = vec![0u16; total as usize];
+        let mut fast = Box::new([0u32; HUFF_FAST_SIZE]);
         for (sym, &l) in lengths.iter().enumerate() {
             if l > 0 {
                 let idx = offsets[l as usize] as usize;
@@ -282,11 +385,47 @@ impl HuffTable {
                 symbols[idx] = sym as u16;
             }
         }
-        Some(Self { counts, symbols })
+        // Populate fast lookup table for lengths 1..=HUFF_FAST_BITS.
+        let mut code = 0u32;
+        let mut sym_idx = 0usize;
+        for (len, &count) in counts.iter().enumerate().take(HUFF_FAST_BITS + 1).skip(1) {
+            for _ in 0..(count as usize) {
+                let sym = symbols[sym_idx] as u32;
+                sym_idx += 1;
+                let rev = reverse_bits(code, len);
+                let step = 1usize << len;
+                let packed = ((len as u32) << 16) | sym;
+                let mut i = rev;
+                while i < HUFF_FAST_SIZE {
+                    fast[i] = packed;
+                    i += step;
+                }
+                code += 1;
+            }
+            code <<= 1;
+        }
+        Some(Self {
+            counts,
+            symbols,
+            fast,
+        })
     }
 
     #[inline]
     fn decode(&self, br: &mut BitReader<'_>) -> Option<u16> {
+        if (br.bits as usize) < HUFF_FAST_BITS {
+            br.refill();
+        }
+        let peek = (br.buf as usize) & HUFF_FAST_MASK;
+        let entry = self.fast[peek];
+        if entry != 0 {
+            let len = (entry >> 16) as u8;
+            if br.bits >= len {
+                br.buf >>= len;
+                br.bits -= len;
+                return Some((entry & 0xffff) as u16);
+            }
+        }
         let mut code = 0i32;
         let mut first = 0i32;
         let mut index = 0i32;
@@ -311,7 +450,7 @@ fn inflate_zlib(data: &[u8], expected_len: usize) -> Option<Vec<u8>> {
     }
     let cmf = data[0];
     let flg = data[1];
-    if (cmf & 0x0f) != 8 || ((cmf as u16 * 256 + flg as u16) % 31) != 0 {
+    if (cmf & 0x0f) != 8 || !(cmf as u16 * 256 + flg as u16).is_multiple_of(31) {
         return None;
     }
     let fdict = (flg & 0x20) != 0;
@@ -349,6 +488,8 @@ fn inflate_zlib(data: &[u8], expected_len: usize) -> Option<Vec<u8>> {
             }
             out.extend_from_slice(&br.data[br.byte..br.byte + len]);
             br.byte += len;
+            br.buf = 0;
+            br.bits = 0;
         } else if btype == 1 || btype == 2 {
             let (lit_tbl, dist_tbl) = if btype == 1 {
                 let mut lit_lens = [8u8; 288];

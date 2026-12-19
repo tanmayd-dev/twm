@@ -49,6 +49,7 @@ pub struct NotificationState {
 }
 
 impl NotificationState {
+    #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
         app_name: String,

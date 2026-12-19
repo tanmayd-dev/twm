@@ -227,17 +227,36 @@ impl VolumePopupState {
     }
 
     pub fn refresh_from_system(&mut self) {
-        if let Some((pct, muted)) = read_wpctl_volume("@DEFAULT_AUDIO_SINK@") {
+        let (sink_vol, mic_vol, sinks, apps) = std::thread::scope(|scope| {
+            let h_sink_vol = scope.spawn(|| read_wpctl_volume("@DEFAULT_AUDIO_SINK@"));
+            let h_mic_vol = scope.spawn(|| read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@"));
+            let h_sinks = scope.spawn(read_pactl_sinks);
+            let h_apps = scope.spawn(read_pactl_sink_inputs);
+            (
+                h_sink_vol.join().ok().flatten(),
+                h_mic_vol.join().ok().flatten(),
+                h_sinks.join().unwrap_or_default(),
+                h_apps.join().unwrap_or_default(),
+            )
+        });
+        if let Some((pct, muted)) = sink_vol {
             self.volume_pct = pct;
             self.muted = muted;
         }
-        if let Some((pct, muted)) = read_wpctl_volume("@DEFAULT_AUDIO_SOURCE@") {
+        if let Some((pct, muted)) = mic_vol {
             self.mic_pct = pct;
             self.mic_muted = muted;
         }
-        self.sink_name = read_sink_description().unwrap_or_else(|| "Audio Output".to_string());
-        self.sinks = read_pactl_sinks();
-        self.apps = read_pactl_sink_inputs();
+        // Derive default sink description from `pactl -f json list sinks` instead of
+        // spawning an extra `wpctl inspect` subprocess.
+        self.sink_name = sinks
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| sinks.first())
+            .map(|s| s.description.clone())
+            .unwrap_or_else(|| "Audio Output".to_string());
+        self.sinks = sinks;
+        self.apps = apps;
     }
 
     pub fn set_volume(&mut self, pct: u32) {
@@ -322,31 +341,6 @@ fn read_wpctl_volume(target: &str) -> Option<(u32, bool)> {
     Some((pct, muted))
 }
 
-fn read_sink_description() -> Option<String> {
-    let out = Command::new("wpctl")
-        .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for key in ["node.description", "node.nick", "device.description"] {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with(key) || trimmed.contains(key) {
-                if let Some((_, val)) = trimmed.split_once('=') {
-                    let clean = val.trim().trim_matches('"').trim();
-                    if !clean.is_empty() {
-                        return Some(clean.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 fn read_default_sink_name() -> Option<String> {
     let out = Command::new("pactl")
         .args(["get-default-sink"])
@@ -373,11 +367,7 @@ fn parse_volume_pct_from_json(vol_obj: Option<&serde_json::Value>) -> u32 {
             }
         }
     }
-    if count > 0 {
-        (sum / count).min(150)
-    } else {
-        100
-    }
+    sum.checked_div(count).map_or(100, |v| v.min(150))
 }
 
 fn read_pactl_sinks() -> Vec<AudioSink> {

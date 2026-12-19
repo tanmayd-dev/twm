@@ -8,15 +8,19 @@
 
 use crate::{ShellState, WindowEntry};
 
-/// Read the parent PID (`ppid`) of `pid` from `/proc/<pid>/stat`.
-pub fn read_ppid(pid: i32) -> Option<i32> {
+/// Read the parent PID (`ppid`) of `pid` from `/proc/<pid>/stat` using a reusable buffer.
+fn read_ppid_buf(pid: i32, buf: &mut String) -> Option<i32> {
+    use std::io::Read;
     if pid <= 1 {
         return None;
     }
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let path = format!("/proc/{pid}/stat");
+    let mut f = std::fs::File::open(path).ok()?;
+    buf.clear();
+    f.read_to_string(buf).ok()?;
     // Field 2 (comm) is wrapped in parentheses and may contain spaces or ')'.
     // Find the last ')' so we parse fields 3+ safely.
-    let after_comm = stat.rsplit_once(')')?.1.trim_start();
+    let after_comm = buf.rsplit_once(')')?.1.trim_start();
     // Fields after ')': state (0), ppid (1), ...
     let mut fields = after_comm.split_whitespace();
     let _state = fields.next()?;
@@ -24,12 +28,19 @@ pub fn read_ppid(pid: i32) -> Option<i32> {
     (ppid > 0).then_some(ppid)
 }
 
+/// Read the parent PID (`ppid`) of `pid` from `/proc/<pid>/stat`.
+pub fn read_ppid(pid: i32) -> Option<i32> {
+    let mut buf = String::with_capacity(256);
+    read_ppid_buf(pid, &mut buf)
+}
+
 /// Collect ancestor PIDs of `pid` (excluding `pid` itself) up to PID 1.
 pub fn ancestor_pids(pid: i32) -> Vec<i32> {
-    let mut ancestors = Vec::new();
+    let mut ancestors = Vec::with_capacity(8);
+    let mut buf = String::with_capacity(256);
     let mut current = pid;
     for _ in 0..32 {
-        let Some(ppid) = read_ppid(current) else {
+        let Some(ppid) = read_ppid_buf(current, &mut buf) else {
             break;
         };
         if ppid <= 1 || ppid == current || ancestors.contains(&ppid) {
@@ -41,35 +52,56 @@ pub fn ancestor_pids(pid: i32) -> Vec<i32> {
     ancestors
 }
 
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+#[inline]
+fn ends_with_dot_term_ignore_ascii_case(app_id: &str, term: &str) -> bool {
+    if app_id.len() <= term.len() {
+        return false;
+    }
+    let split = app_id.len() - term.len();
+    app_id.as_bytes()[split - 1] == b'.' && app_id[split..].eq_ignore_ascii_case(term)
+}
+
 /// Return true if `app_id` matches one of the configured terminal identifiers
 /// or a `swallow` window rule.
 pub fn is_terminal_swallower(app_id: &str, title: &str) -> bool {
-    let app_lower = app_id.to_ascii_lowercase();
-    let title_lower = title.to_ascii_lowercase();
     for rule in crate::config::WINDOW_RULES {
-        let m = rule.matcher.to_ascii_lowercase();
-        if (app_lower.contains(&m) || title_lower.contains(&m)) && rule.swallow == Some(true) {
+        if rule.swallow == Some(true)
+            && (contains_ignore_ascii_case(app_id, rule.matcher)
+                || contains_ignore_ascii_case(title, rule.matcher))
+        {
             return true;
         }
     }
-    !app_lower.is_empty()
-        && crate::config::SWALLOW_TERMINALS
-            .iter()
-            .any(|term| app_lower == *term || app_lower.ends_with(&format!(".{term}")))
+    !app_id.is_empty()
+        && crate::config::SWALLOW_TERMINALS.iter().any(|term| {
+            app_id.eq_ignore_ascii_case(term) || ends_with_dot_term_ignore_ascii_case(app_id, term)
+        })
 }
 
 fn is_swallow_excluded(app_id: &str, title: &str) -> bool {
-    let app_lower = app_id.to_ascii_lowercase();
-    let title_lower = title.to_ascii_lowercase();
-    if crate::config::SWALLOW_EXCLUDE
-        .iter()
-        .any(|ex| !ex.is_empty() && (app_lower.contains(ex) || title_lower.contains(ex)))
-    {
+    if crate::config::SWALLOW_EXCLUDE.iter().any(|ex| {
+        !ex.is_empty()
+            && (contains_ignore_ascii_case(app_id, ex) || contains_ignore_ascii_case(title, ex))
+    }) {
         return true;
     }
     crate::config::WINDOW_RULES.iter().any(|rule| {
-        let m = rule.matcher.to_ascii_lowercase();
-        rule.swallow == Some(false) && (app_lower.contains(&m) || title_lower.contains(&m))
+        rule.swallow == Some(false)
+            && (contains_ignore_ascii_case(app_id, rule.matcher)
+                || contains_ignore_ascii_case(title, rule.matcher))
     })
 }
 
@@ -135,9 +167,27 @@ pub fn try_swallow_with_ancestors(
 
 /// Convenience wrapper that reads `/proc/<pid>/stat` ancestors for `new_entry.pid`.
 pub fn try_swallow_on_map(state: &mut ShellState, new_entry: &mut WindowEntry) -> bool {
+    if !crate::config::SWALLOW_ENABLE {
+        return false;
+    }
     let Some(pid) = new_entry.pid else {
         return false;
     };
+    if is_terminal_swallower(&new_entry.app_id, &new_entry.title)
+        || is_swallow_excluded(&new_entry.app_id, &new_entry.title)
+    {
+        return false;
+    }
+    let has_terminal = state.windows.iter().any(|w| {
+        w.id != new_entry.id
+            && w.swallowed_by.is_none()
+            && !w.scratchpad
+            && w.pid.is_some()
+            && is_terminal_swallower(&w.app_id, &w.title)
+    });
+    if !has_terminal {
+        return false;
+    }
     let started = std::time::Instant::now();
     let ancestors = ancestor_pids(pid);
     let swallowed = try_swallow_with_ancestors(state, new_entry, &ancestors);

@@ -7,6 +7,15 @@ use std::sync::{Arc, Mutex};
 
 pub const GAME_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
 
+fn game_debounce_duration() -> std::time::Duration {
+    if let Ok(raw) = std::env::var("TWM_GAME_DEBOUNCE_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    GAME_DEBOUNCE
+}
+
 pub fn is_game_app(app_id: &str) -> bool {
     let app = app_id.to_ascii_lowercase();
     app == "pineconemc"
@@ -82,11 +91,12 @@ pub fn start_game_detection(
         let observer = Arc::clone(observer);
         let reason = app_id.to_string();
         std::thread::spawn(move || {
-            std::thread::sleep(GAME_DEBOUNCE);
+            let debounce = game_debounce_duration();
+            std::thread::sleep(debounce);
             let changed = if let Ok(mut s) = state.lock() {
                 if s.game_candidate.as_deref() == Some(&reason)
                     && s.game_candidate_since
-                        .map(|t| t.elapsed() >= GAME_DEBOUNCE)
+                        .map(|t| t.elapsed() >= debounce)
                         .unwrap_or(false)
                 {
                     s.power_mode = "game".to_string();

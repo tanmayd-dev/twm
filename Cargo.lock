@@ -1966,10 +1966,8 @@ name = "twm-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nix",
  "serde_json",
  "tempfile",
- "twm-shell",
  "wayland-client",
  "wayland-protocols",
 ]

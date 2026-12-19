@@ -84,19 +84,20 @@ impl BarState {
         self.widgets.len() != initial_len
     }
 
-    /// Return tag indicators 1..9 with active & occupied states.
+    /// Return tag indicators 1..9 with active & occupied states (single pass over windows).
     pub fn tag_indicators(
         &self,
         active_tags: u32,
         windows: &[crate::WindowEntry],
     ) -> Vec<TagIndicator> {
+        let occupied_mask = windows.iter().fold(0u32, |acc, w| acc | w.tag);
         (1u32..=crate::config::NUM_TAGS as u32)
             .map(|t| {
                 let bit = 1u32 << (t - 1);
                 TagIndicator {
                     tag: t,
                     active: (active_tags & bit) != 0,
-                    occupied: windows.iter().any(|w| (w.tag & bit) != 0),
+                    occupied: (occupied_mask & bit) != 0,
                     urgent: false,
                 }
             })
@@ -110,9 +111,17 @@ impl BarState {
         active_tags: u32,
         windows: &[crate::WindowEntry],
     ) -> Vec<TagIndicator> {
-        self.tag_indicators(active_tags, windows)
-            .into_iter()
-            .filter(|t| t.tag <= crate::config::FREE_TAGS)
+        let occupied_mask = windows.iter().fold(0u32, |acc, w| acc | w.tag);
+        (1u32..=crate::config::FREE_TAGS)
+            .map(|t| {
+                let bit = 1u32 << (t - 1);
+                TagIndicator {
+                    tag: t,
+                    active: (active_tags & bit) != 0,
+                    occupied: (occupied_mask & bit) != 0,
+                    urgent: false,
+                }
+            })
             .collect()
     }
 
@@ -133,12 +142,18 @@ pub fn widget_label(widget: &BarWidget) -> String {
     widget.icon.as_deref().unwrap_or("").to_owned() + &widget.text
 }
 
+/// Character count of the exact label shown for a bar widget (zero allocations).
+#[inline]
+pub fn widget_label_char_len(widget: &BarWidget) -> usize {
+    widget.icon.as_deref().map_or(0, |s| s.chars().count()) + widget.text.chars().count()
+}
+
 /// Right-align bar widgets before the close button.
 pub fn widgets_start_x(width: i32, widgets: &[BarWidget]) -> i32 {
     let total_width: i32 = widgets
         .iter()
         .map(|widget| {
-            let box_w = (widget_label(widget).chars().count() as i32 * 6 + 12).max(28);
+            let box_w = (widget_label_char_len(widget) as i32 * 6 + 12).max(28);
             box_w + 4
         })
         .sum();
@@ -163,7 +178,7 @@ pub fn widget_rects(width: i32, bar_height: i32, widgets: &[BarWidget]) -> Vec<(
     let mut x = widgets_start_x(width, widgets);
     let mut out = Vec::with_capacity(widgets.len());
     for (idx, widget) in widgets.iter().enumerate() {
-        let label_len = widget_label(widget).chars().count() as i32;
+        let label_len = widget_label_char_len(widget) as i32;
         let box_w = (label_len * 6 + 12).max(28);
         if x + box_w > width - 32 {
             break;

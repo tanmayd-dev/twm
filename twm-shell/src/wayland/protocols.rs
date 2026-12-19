@@ -139,7 +139,7 @@ struct PresentationParams<'a> {
     output: &'a Output,
     frame_time_ms: u32,
     presented_at: Duration,
-    refresh_ns: u32,
+    refresh: Refresh,
     seq: u64,
     kind: wp_presentation_feedback::Kind,
 }
@@ -185,12 +185,11 @@ fn complete_surface_tree(
                 .get::<PresentationFeedbackCachedState>();
             let callbacks = &mut pres_guard.current().callbacks;
             if !callbacks.is_empty() {
-                let refresh = Refresh::fixed(Duration::from_nanos(params.refresh_ns as u64));
                 for fb in callbacks.drain(..) {
                     fb.presented(
                         params.output,
                         params.presented_at,
-                        refresh,
+                        params.refresh,
                         params.seq,
                         params.kind,
                     );
@@ -218,7 +217,7 @@ pub(super) fn complete_frame_presentation(
         output,
         frame_time_ms,
         presented_at,
-        refresh_ns,
+        refresh: Refresh::fixed(Duration::from_nanos(refresh_ns as u64)),
         seq,
         kind,
     };

@@ -210,13 +210,13 @@ fn page_size_kb() -> u64 {
     })
 }
 
-fn parse_proc_stat_line(stat_str: &str) -> Option<(String, u64, u64)> {
+fn parse_proc_stat_line(stat_str: &str) -> Option<(&str, u64, u64)> {
     let open = stat_str.find('(')?;
     let close = stat_str.rfind(')')?;
     if close <= open {
         return None;
     }
-    let comm = stat_str[open + 1..close].to_string();
+    let comm = &stat_str[open + 1..close];
     let rest = stat_str.get(close + 2..)?;
     let mut fields = rest.split_whitespace();
     // Fields after ") ": 0=state, ..., 11=utime, 12=stime, ..., 21=rss
@@ -224,6 +224,16 @@ fn parse_proc_stat_line(stat_str: &str) -> Option<(String, u64, u64)> {
     let stime: u64 = fields.next()?.parse().ok()?;
     let rss_pages: u64 = fields.nth(8)?.parse().ok()?;
     Some((comm, utime.saturating_add(stime), rss_pages))
+}
+
+#[inline]
+fn parse_pid_bytes(bytes: &[u8]) -> Option<i32> {
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    let pid = s.parse::<i32>().ok()?;
+    (pid > 0).then_some(pid)
 }
 
 fn sample_processes_from_proc(
@@ -234,27 +244,35 @@ fn sample_processes_from_proc(
     d_total_jiffies: u64,
     prev_ticks: &mut HashMap<i32, u64>,
 ) -> Vec<ProcessEntry> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     let page_kb = page_size_kb();
     let mut next_ticks = HashMap::with_capacity(prev_ticks.len().max(128));
-    let mut list = Vec::with_capacity(128);
+    let mut list: Vec<ProcessEntry> = Vec::with_capacity(128);
+    let mut stat_buf = String::with_capacity(512);
+    let mut path_buf = PathBuf::with_capacity(32);
 
     for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        let fname = entry.file_name();
+        let Some(pid) = parse_pid_bytes(fname.as_bytes()) else {
             continue;
         };
-        let Ok(pid) = name.parse::<i32>() else {
+        path_buf.clear();
+        path_buf.push("/proc");
+        path_buf.push(&fname);
+        path_buf.push("stat");
+        let Ok(mut f) = std::fs::File::open(&path_buf) else {
             continue;
         };
-        if pid <= 0 {
+        stat_buf.clear();
+        if f.read_to_string(&mut stat_buf).is_err() {
             continue;
         }
-        let Ok(stat_str) = std::fs::read_to_string(entry.path().join("stat")) else {
-            continue;
-        };
-        let Some((comm, ticks, rss_pages)) = parse_proc_stat_line(&stat_str) else {
+        let Some((comm, ticks, rss_pages)) = parse_proc_stat_line(&stat_buf) else {
             continue;
         };
         next_ticks.insert(pid, ticks);
@@ -274,12 +292,17 @@ fn sample_processes_from_proc(
         } else {
             0.0
         };
-        list.push(ProcessEntry { pid, cpu, mem, comm });
+        list.push(ProcessEntry {
+            pid,
+            cpu,
+            mem,
+            comm: comm.to_string(),
+        });
     }
 
     *prev_ticks = next_ticks;
 
-    list.sort_by(|a, b| match sort_by {
+    let cmp = |a: &ProcessEntry, b: &ProcessEntry| match sort_by {
         SysMonSort::Cpu => b
             .cpu
             .partial_cmp(&a.cpu)
@@ -290,8 +313,12 @@ fn sample_processes_from_proc(
             .partial_cmp(&a.mem)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal)),
-    });
-    list.truncate(limit);
+    };
+    if list.len() > limit && limit > 0 {
+        list.select_nth_unstable_by(limit, cmp);
+        list.truncate(limit);
+    }
+    list.sort_by(cmp);
     list
 }
 
@@ -321,11 +348,11 @@ impl SysMonState {
             let pct = if let Some((prev_total, prev_idle)) = self.prev_cpu_times {
                 let d_total = total.saturating_sub(prev_total);
                 let d_idle = idle.saturating_sub(prev_idle);
-                if d_total > 0 {
-                    Some(((d_total.saturating_sub(d_idle)).saturating_mul(100) / d_total).min(100) as u8)
-                } else {
-                    None
-                }
+                d_total
+                    .saturating_sub(d_idle)
+                    .saturating_mul(100)
+                    .checked_div(d_total)
+                    .map(|v| v.min(100) as u8)
             } else {
                 None
             };

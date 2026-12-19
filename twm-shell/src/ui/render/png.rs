@@ -152,14 +152,14 @@ fn write_chunk<W: Write>(out: &mut W, chunk_type: &[u8; 4], data: &[u8]) -> Resu
 fn adler32_update(mut s1: u32, mut s2: u32, data: &[u8]) -> (u32, u32) {
     // 5552 is the largest n such that 255*n*(n+1)/2 + (n+1)*(65521-1) <= 2^32-1.
     for chunk in data.chunks(5552) {
-        let mut chunks16 = chunk.chunks_exact(16);
-        for c in &mut chunks16 {
+        let (chunks16, rem) = chunk.as_chunks::<16>();
+        for c in chunks16 {
             for &b in c {
                 s1 += b as u32;
                 s2 += s1;
             }
         }
-        for &b in chunks16.remainder() {
+        for &b in rem {
             s1 += b as u32;
             s2 += s1;
         }
@@ -176,8 +176,8 @@ fn crc32_init() -> u32 {
 
 #[inline]
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, rem) = data.as_chunks::<8>();
+    for c in chunks {
         let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
         let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
         crc = CRC32_TABLES[7][(lo & 0xff) as usize]
@@ -189,7 +189,7 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
             ^ CRC32_TABLES[1][((hi >> 16) & 0xff) as usize]
             ^ CRC32_TABLES[0][(hi >> 24) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         crc = CRC32_TABLES[0][((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     crc

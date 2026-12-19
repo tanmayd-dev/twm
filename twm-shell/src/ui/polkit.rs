@@ -30,6 +30,7 @@ pub struct PolkitPromptState {
 }
 
 impl PolkitPromptState {
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         output_w: i32,

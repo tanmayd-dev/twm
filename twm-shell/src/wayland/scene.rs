@@ -273,8 +273,23 @@ pub(super) fn build_scene_elements_for_output(
                         windows_buf.push((slot, geom));
                     }
                 }
+                // Precompute MRU rank map once so sorting is O(N log N) instead of O(N^2 log N).
+                let mru_ranks: std::collections::HashMap<u32, usize> = shell
+                    .focus_stack
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &fid)| (fid, idx))
+                    .collect();
                 windows_buf.sort_by_key(|(s, _)| {
-                    window_sort_key(s.id, s.floating, s.fullscreen, &shell.focus_stack)
+                    let tier = if s.fullscreen {
+                        0
+                    } else if s.floating {
+                        1
+                    } else {
+                        2
+                    };
+                    let mru = mru_ranks.get(&s.id).copied().unwrap_or(usize::MAX);
+                    (tier, mru)
                 });
                 (overlays, bar_dock, bw)
             }
@@ -313,12 +328,16 @@ pub(super) fn build_scene_elements_for_output(
             ));
         }
     }
-    for (window, geom) in &windows_buf {
-        let Some(toplevel_surface) = state.window_wl_surface(window.id) else {
-            continue;
-        };
+    // Resolve each visible window's WlSurface once and reuse for both popups and window rendering.
+    let window_surfaces: Vec<_> = windows_buf
+        .iter()
+        .filter_map(|&(window, geom)| {
+            state.window_wl_surface(window.id).map(|surf| (window, geom, surf))
+        })
+        .collect();
+    for (window, geom, toplevel_surface) in &window_surfaces {
         let client_rect = crate::wm::client_geometry_with_border(*geom, window.fullscreen, border_width);
-        for (popup, rel_loc) in PopupManager::popups_for_surface(&toplevel_surface) {
+        for (popup, rel_loc) in PopupManager::popups_for_surface(toplevel_surface) {
             let offset = surface_geometry_offset(popup.wl_surface());
             elements.extend(render_elements_from_surface_tree::<
                 GlesRenderer,
@@ -341,10 +360,7 @@ pub(super) fn build_scene_elements_for_output(
 
     // Windows in front-to-back Z-order: borders frame each window right before
     // its surface so borders never overlap higher-Z floating windows or client pixels.
-    for &(window, geom) in windows_buf.iter() {
-        let Some(surface) = state.window_wl_surface(window.id) else {
-            continue;
-        };
+    for (window, geom, surface) in &window_surfaces {
         let local_geom = [
             geom[0] - output_loc.0,
             geom[1] - output_loc.1,
@@ -363,13 +379,13 @@ pub(super) fn build_scene_elements_for_output(
         }
         let client_rect =
             crate::wm::client_geometry_with_border(local_geom, window.fullscreen, border_width);
-        let offset = surface_geometry_offset(&surface);
+        let offset = surface_geometry_offset(surface);
         elements.extend(render_elements_from_surface_tree::<
             GlesRenderer,
             drm::SurfaceElement,
         >(
             renderer,
-            &surface,
+            surface,
             (client_rect[0] - offset.x, client_rect[1] - offset.y),
             1.0,
             window.alpha,

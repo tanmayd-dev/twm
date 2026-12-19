@@ -61,12 +61,8 @@ for w in wins:
         fi
         ;;
     screen)
-        if command -v grim >/dev/null 2>&1 && grim "$file" 2>/dev/null; then
-            save_clip "$file"
-        else
-            twmctl screenshot --output "$file" >/dev/null
-            save_clip "$file"
-        fi
+        twmctl screenshot --output "$file" >/dev/null
+        save_clip "$file"
         ;;
     *)
         echo "usage: $(basename "$0") [region|window|screen]" >&2

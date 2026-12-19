@@ -9,30 +9,92 @@ use crate::ui::notifications::NotificationUrgency;
 use crate::ShellState;
 use log::{info, warn};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+struct NotifyWake {
+    lock: Mutex<u64>,
+    cvar: Condvar,
+}
+
+impl NotifyWake {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(0),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        if let Ok(mut seq) = self.lock.lock() {
+            *seq = seq.wrapping_add(1);
+            self.cvar.notify_one();
+        }
+    }
+}
+
 pub(super) fn spawn_notification_daemon(shell_state: Arc<Mutex<ShellState>>) {
+    if parse_unix_bus_path().is_none() {
+        warn!("twm notification D-Bus disabled: DBUS_SESSION_BUS_ADDRESS has no unix:path=...");
+        return;
+    }
+    let wake = Arc::new(NotifyWake::new());
+    let exp_wake = Arc::clone(&wake);
+    let exp_shell = Arc::clone(&shell_state);
     std::thread::Builder::new()
-        .name("twm-notify-dbus".to_string())
-        .spawn(move || {
-            // Expiration timer thread
-            let exp_shell = Arc::clone(&shell_state);
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(250));
-                let now = Instant::now();
-                if let Ok(mut shell) = exp_shell.lock() {
+        .name("twm-notify-expire".to_string())
+        .spawn(move || loop {
+            let (next_deadline, observed_seq) = {
+                let seq = exp_wake.lock.lock().map(|g| *g).unwrap_or(0);
+                let deadline = if let Ok(mut shell) = exp_shell.lock() {
+                    let now = Instant::now();
                     if shell.notifications.prune_expired(now) {
                         shell.wake_compositor();
                     }
+                    shell
+                        .notifications
+                        .items
+                        .iter()
+                        .filter_map(|n| n.expires_at)
+                        .min()
+                } else {
+                    None
+                };
+                (deadline, seq)
+            };
+            let Ok(guard) = exp_wake.lock.lock() else {
+                return;
+            };
+            if *guard != observed_seq {
+                continue;
+            }
+            match next_deadline {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if !wait.is_zero() {
+                        let _ = exp_wake.cvar.wait_timeout(guard, wait);
+                    }
                 }
-            });
+                None => {
+                    drop(exp_wake.cvar.wait(guard));
+                }
+            }
+        })
+        .ok();
 
-            loop {
-                if let Err(err) = run_dbus_loop(&shell_state) {
-                    warn!("twm notification D-Bus loop exited: {err:#}");
+    std::thread::Builder::new()
+        .name("twm-notify-dbus".to_string())
+        .spawn(move || {
+            let mut backoff_secs = 3u64;
+            for attempt in 1..=5 {
+                if let Err(err) = run_dbus_loop(&shell_state, &wake) {
+                    warn!("twm notification D-Bus loop exited (attempt {attempt}/5): {err:#}");
+                    if attempt == 5 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(30);
                 }
-                std::thread::sleep(Duration::from_secs(3));
             }
         })
         .ok();
@@ -72,7 +134,10 @@ fn percent_decode(s: &str) -> String {
     out
 }
 
-fn run_dbus_loop(shell_state: &Arc<Mutex<ShellState>>) -> anyhow::Result<()> {
+fn run_dbus_loop(
+    shell_state: &Arc<Mutex<ShellState>>,
+    wake: &NotifyWake,
+) -> anyhow::Result<()> {
     let Some(bus_path) = parse_unix_bus_path() else {
         anyhow::bail!("DBUS_SESSION_BUS_ADDRESS has no unix:path=...");
     };
@@ -136,7 +201,7 @@ fn run_dbus_loop(shell_state: &Arc<Mutex<ShellState>>) -> anyhow::Result<()> {
                 Some(build_method_return(serial, msg.serial, dest, "ssss", &body))
             }
             ("org.freedesktop.Notifications", "Notify") | ("", "Notify") => {
-                let id = handle_notify(shell_state, &msg);
+                let id = handle_notify(shell_state, &msg, wake);
                 let mut body = Vec::new();
                 body.extend_from_slice(&id.to_le_bytes());
                 Some(build_method_return(serial, msg.serial, dest, "u", &body))
@@ -182,7 +247,11 @@ fn run_dbus_loop(shell_state: &Arc<Mutex<ShellState>>) -> anyhow::Result<()> {
     }
 }
 
-fn handle_notify(shell_state: &Arc<Mutex<ShellState>>, msg: &DbusMessage) -> u32 {
+fn handle_notify(
+    shell_state: &Arc<Mutex<ShellState>>,
+    msg: &DbusMessage,
+    wake: &NotifyWake,
+) -> u32 {
     let mut cur = Cursor::new(&msg.body, msg.le);
     let app_name = cur.read_string().unwrap_or_default();
     let replaces_id = cur.read_u32().unwrap_or(0);
@@ -208,6 +277,8 @@ fn handle_notify(shell_state: &Arc<Mutex<ShellState>>, msg: &DbusMessage) -> u32
             .notifications
             .layout(ow, crate::config::BAR_HEIGHT as i32);
         shell.wake_compositor();
+        drop(shell);
+        wake.signal();
         id
     } else {
         1

@@ -41,7 +41,6 @@ Included modular scripts in [`scripts/modules/`](../scripts/modules/):
 - `twm-terminal`: Launches `footclient` when `foot --server` is running, otherwise `foot`.
 - `twm-nvim`: Opens empty `nvim`, a project under `~/.local/src`, fuzzy-find (`FzfLua files`), or notes (`today`/`index`).
 - `twm-opencode`: Launches `antigravity` in `~/.local/src` or `oc-select`.
-- `twm-clipmenu`: Clipboard history picker / delete helper.
 
 To add or override a script without recompiling, drop an executable script into `~/.config/twm/scripts/<name>` or add it to `scripts/modules/` and re-run `./scripts/install.sh`.
 

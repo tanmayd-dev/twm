@@ -91,6 +91,7 @@ fn hash_panel_key(w: i32, h: i32) -> u64 {
     hash_i32(key, h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_animated_overlay<F>(
     elements: &mut Vec<SurfaceElement>,
     renderer: &mut GlesRenderer,
@@ -657,9 +658,11 @@ pub(crate) fn render_foreground_overlays(
         if !state.clock_popup.visible { caches.clock_popup = None; }
         if visible_notifs.is_empty() { caches.notifications = None; }
         if !state.lockscreen.locked { caches.lockscreen = None; }
-        caches
-            .window_borders
-            .retain(|id, _| state.windows.iter().any(|w| w.id == *id));
+        if caches.window_borders.len() > state.windows.len() {
+            let live_ids: std::collections::HashSet<u32> =
+                state.windows.iter().map(|w| w.id).collect();
+            caches.window_borders.retain(|id, _| live_ids.contains(id));
+        }
     });
     elements
 }
@@ -698,27 +701,34 @@ fn draw_ppm_wallpaper(buf: &mut [u8], dst_w: i32, dst_h: i32, bytes: &[u8]) {
     let dw = dst_w as usize;
     let dh = dst_h as usize;
     if src_w == dw && src_h == dh {
-        for (i, chunk) in rgb.chunks_exact(3).enumerate() {
-            let off = i * 4;
-            if off + 3 < buf.len() {
-                buf[off] = chunk[0];
-                buf[off + 1] = chunk[1];
-                buf[off + 2] = chunk[2];
-                buf[off + 3] = 0xff;
-            }
+        for (rgb_px, dst_px) in rgb.as_chunks::<3>().0.iter().zip(buf.as_chunks_mut::<4>().0.iter_mut()) {
+            dst_px[0] = rgb_px[0];
+            dst_px[1] = rgb_px[1];
+            dst_px[2] = rgb_px[2];
+            dst_px[3] = 0xff;
         }
-    } else {
+    } else if dw > 0 && dh > 0 {
+        // Fixed-point 16.16 DDA scaling avoids 2 integer divisions per pixel.
+        let x_step = (((src_w as u64) << 16) / dw as u64) as usize;
+        let y_step = (((src_h as u64) << 16) / dh as u64) as usize;
+        let row_bytes = dw * 4;
+        let mut sy_fp = 0usize;
         for y in 0..dh {
-            let sy = (y * src_h) / dh.max(1);
-            for x in 0..dw {
-                let sx = (x * src_w) / dw.max(1);
-                let si = (sy * src_w + sx) * 3;
-                let di = (y * dw + x) * 4;
-                if si + 2 < rgb.len() && di + 3 < buf.len() {
-                    buf[di] = rgb[si];
-                    buf[di + 1] = rgb[si + 1];
-                    buf[di + 2] = rgb[si + 2];
-                    buf[di + 3] = 0xff;
+            let sy = (sy_fp >> 16).min(src_h - 1);
+            sy_fp += y_step;
+            let src_row_off = sy * src_w * 3;
+            let dst_row_off = y * row_bytes;
+            let dst_row = &mut buf[dst_row_off..dst_row_off + row_bytes];
+            let mut sx_fp = 0usize;
+            for dst_px in dst_row.as_chunks_mut::<4>().0.iter_mut() {
+                let sx = (sx_fp >> 16).min(src_w - 1);
+                sx_fp += x_step;
+                let si = src_row_off + sx * 3;
+                if si + 2 < rgb.len() {
+                    dst_px[0] = rgb[si];
+                    dst_px[1] = rgb[si + 1];
+                    dst_px[2] = rgb[si + 2];
+                    dst_px[3] = 0xff;
                 }
             }
         }
@@ -893,12 +903,24 @@ fn blit_padded_overlay<F>(
 }
 
 pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u8> {
-    let mut buffer = vec![0u8; (width * height * 4) as usize];
+    let mut buffer = Vec::new();
+    render_frame_into(&mut buffer, state, width, height);
+    buffer
+}
+
+pub fn render_frame_into(
+    buffer: &mut Vec<u8>,
+    state: &crate::ShellState,
+    width: u32,
+    height: u32,
+) {
+    let needed = (width * height * 4) as usize;
+    buffer.resize(needed, 0);
     let size = (width, height);
     let now = std::time::Instant::now();
 
     fill_rect(
-        &mut buffer,
+        buffer,
         size,
         [0, 0, width as i32, height as i32],
         [0x28, 0x29, 0x23, 0xff],
@@ -908,7 +930,7 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         if crate::wm::is_entry_visible(w, state.active_tags) {
             let [wx, wy, ww, wh] = w.geometry;
             fill_rect(
-                &mut buffer,
+                buffer,
                 size,
                 [wx, wy, ww, wh],
                 [0x1e, 0x1f, 0x1a, 0xff],
@@ -920,7 +942,7 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
                 [0x49, 0x48, 0x3e, 0xff]
             };
             draw_border(
-                &mut buffer,
+                buffer,
                 size,
                 [wx, wy, ww, wh],
                 crate::config::BORDER_WIDTH as i32,
@@ -938,7 +960,7 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
             .map(|w| w.title.as_str())
             .unwrap_or("");
         rasterize_bar(
-            &mut buffer,
+            buffer,
             bw.min(width as i32),
             bh.min(height as i32),
             state,
@@ -956,37 +978,37 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
     let mut overlay_scratch = Vec::new();
 
     if state.dock.is_visible(visible_windows_count) {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.dock.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.dock.geometry, |sub, bw, bh| {
             rasterize_dock(sub, bw, bh, SHADOW_PAD, state, now);
         });
     }
 
     if state.spotlight.visible {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.spotlight.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.spotlight.geometry, |sub, bw, bh| {
             rasterize_spotlight(sub, bw, bh, SHADOW_PAD, state, now);
         });
     }
 
     if state.sysmenu.visible {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.sysmenu.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.sysmenu.geometry, |sub, bw, bh| {
             rasterize_sysmenu(sub, bw, bh, SHADOW_PAD, state, now);
         });
     }
 
     if state.tag_grid.visible {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.tag_grid.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.tag_grid.geometry, |sub, bw, bh| {
             rasterize_tag_grid(sub, bw, bh, SHADOW_PAD, state);
         });
     }
 
     if state.emoji.visible {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.emoji.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.emoji.geometry, |sub, bw, bh| {
             rasterize_emoji(sub, bw, bh, SHADOW_PAD, state);
         });
     }
 
     if state.clipboard.visible {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.clipboard.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.clipboard.geometry, |sub, bw, bh| {
             rasterize_clipboard(sub, bw, bh, SHADOW_PAD, state);
         });
     }
@@ -995,7 +1017,7 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         let thickness = state.battery.perimeter_border.thickness_px as i32;
         let red = [0xf9, 0x26, 0x72, 0xff];
         draw_border(
-            &mut buffer,
+            buffer,
             size,
             [0, 0, width as i32, height as i32],
             thickness,
@@ -1007,20 +1029,18 @@ pub fn render_frame(state: &crate::ShellState, width: u32, height: u32) -> Vec<u
         let [cx, cy] = state.radial_menu.center;
         let r = (state.radial_menu.radius as i32).max(60);
         let rect = [cx - r, cy - r, r * 2, r * 2];
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, rect, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, rect, |sub, bw, bh| {
             rasterize_radial(sub, bw, bh, SHADOW_PAD, &state.radial_menu);
         });
     }
 
     if state.osk.visible {
-        blit_padded_overlay(&mut buffer, size, &mut overlay_scratch, state.osk.geometry, |sub, bw, bh| {
+        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.osk.geometry, |sub, bw, bh| {
             rasterize_osk(sub, bw, bh, SHADOW_PAD, &state.osk);
         });
     }
 
     if state.lockscreen.locked {
-        rasterize_lockscreen(&mut buffer, width as i32, height as i32, state);
+        rasterize_lockscreen(buffer, width as i32, height as i32, state);
     }
-
-    buffer
 }

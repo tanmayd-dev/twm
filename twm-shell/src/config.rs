@@ -105,18 +105,7 @@ pub const POINTER_SPEED: f64 = 0.0;
 /// Enable process-tree terminal window swallowing.
 pub const SWALLOW_ENABLE: bool = true;
 /// Terminal `app_id`s eligible to be swallowed by child GUI windows.
-pub const SWALLOW_TERMINALS: &[&str] = &[
-    "foot",
-    "footclient",
-    "kitty",
-    "alacritty",
-    "wezterm",
-    "org.wezfurlong.wezterm",
-    "ghostty",
-    "com.mitchellh.ghostty",
-    "st",
-    "st-256color",
-];
+pub const SWALLOW_TERMINALS: &[&str] = &["foot", "footclient"];
 /// `app_id` or title substrings excluded from swallowing.
 pub const SWALLOW_EXCLUDE: &[&str] = &[];
 

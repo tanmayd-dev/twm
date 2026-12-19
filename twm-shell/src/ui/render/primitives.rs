@@ -217,34 +217,15 @@ fn blend_pixel_slice(dst: &mut [u8], src_straight: [u8; 4], sa_u8: u8) {
 }
 
 #[inline]
-pub(super) fn blend_pixel_premul(
-    buffer: &mut [u8],
-    screen_w: usize,
-    screen_h: usize,
-    px: i32,
-    py: i32,
-    src_straight: [u8; 4],
-    cov: f32,
-) {
-    if px < 0 || py < 0 || px >= screen_w as i32 || py >= screen_h as i32 {
-        return;
-    }
-    let sa_f = (src_straight[3] as f32) * cov.clamp(0.0, 1.0);
-    if sa_f <= 0.4 {
-        return;
-    }
-    let sa_u8 = (sa_f + 0.5).min(255.0) as u8;
-    let offset = (py as usize * screen_w + px as usize) * 4;
-    blend_pixel_slice(&mut buffer[offset..offset + 4], src_straight, sa_u8);
-}
-
-#[inline]
 pub(super) fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    let dx = qx.max(0.0);
+    let dy = qy.max(0.0);
+    (dx * dx + dy * dy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_sdf_box(
     buffer: &mut [u8],
     sw: usize,
@@ -322,6 +303,7 @@ pub(super) fn fill_rounded_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_sdf_box(
     buffer: &mut [u8],
     sw: usize,
@@ -432,6 +414,7 @@ pub(super) fn stroke_rounded_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shadow_sdf_box(
     buffer: &mut [u8],
     sw: usize,
@@ -558,15 +541,28 @@ pub(super) fn draw_top_specular(
     let [x, y, w, h] = rect;
     let inset_x = (radius.ceil() as i32).max(2).min(w / 3);
     let line_w = (w - inset_x * 2).max(0);
-    if line_w <= 0 || h <= 4 {
+    let py = y + 1;
+    let sw = screen_size.0 as i32;
+    let sh = screen_size.1 as i32;
+    if line_w <= 0 || h <= 4 || alpha == 0 || py < 0 || py >= sh {
         return;
     }
-    let sw = screen_size.0 as usize;
-    let sh = screen_size.1 as usize;
-    for px in (x + inset_x)..(x + inset_x + line_w) {
-        let t = ((px - x - inset_x) as f32 / line_w as f32) * std::f32::consts::PI;
-        let edge_fade = t.sin().powf(0.45);
-        blend_pixel_premul(buffer, sw, sh, px, y + 1, [255, 255, 255, alpha], edge_fade);
+    let x_start = x + inset_x;
+    let x0 = x_start.max(0);
+    let x1 = (x_start + line_w).min(sw);
+    if x0 >= x1 {
+        return;
+    }
+    let inv_w = std::f32::consts::PI / line_w as f32;
+    let alpha_f = alpha as f32;
+    let row_off = (py as usize * screen_size.0 as usize + x0 as usize) * 4;
+    let row = &mut buffer[row_off..row_off + (x1 - x0) as usize * 4];
+    for (i, px) in (x0..x1).enumerate() {
+        let t = (px - x_start) as f32 * inv_w;
+        // `sqrt(sin(t))` closely matches `sin(t).powf(0.45)` at a fraction of the cost.
+        let edge_fade = t.sin().max(0.0).sqrt();
+        let sa = (alpha_f * edge_fade + 0.5).min(255.0) as u8;
+        blend_pixel_slice(&mut row[i * 4..i * 4 + 4], [255, 255, 255, alpha], sa);
     }
 }
 
@@ -696,7 +692,7 @@ pub(super) fn blend_rect_alpha(
 
     for py in y0..y1 {
         let row_start = py * stride + x_off;
-        for p in buffer[row_start..row_start + row_len].chunks_exact_mut(4) {
+        for p in buffer[row_start..row_start + row_len].as_chunks_mut::<4>().0.iter_mut() {
             p[0] = div255(sr + p[0] as u32 * inv);
             p[1] = div255(sg + p[1] as u32 * inv);
             p[2] = div255(sb + p[2] as u32 * inv);
@@ -719,31 +715,64 @@ pub(super) fn draw_text(
     scale: i32,
     color: [u8; 4],
 ) {
+    if color[3] == 0 {
+        return;
+    }
     let scale = scale.max(1);
-    let sw = screen_size.0 as usize;
-    let sh = screen_size.1 as usize;
+    let sw = screen_size.0 as i32;
+    let sh = screen_size.1 as i32;
+    let stride = screen_size.0 as usize * 4;
+    let opaque = color[3] == 255;
+    let sa = color[3];
     for ch in value.chars() {
         let rows = glyph(ch);
-        for (row_idx, &bits) in rows.iter().enumerate() {
-            for col in 0..5 {
-                if bits & (1 << (4 - col)) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            blend_pixel_premul(
-                                buffer,
-                                sw,
-                                sh,
-                                x + col * scale + sx,
-                                y + row_idx as i32 * scale + sy,
-                                color,
-                                1.0,
-                            );
+        if x + 5 * scale > 0 && x < sw {
+            for (row_idx, &bits) in rows.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let py_base = y + row_idx as i32 * scale;
+                let sy0 = (-py_base).max(0);
+                let sy1 = scale.min(sh - py_base);
+                if sy0 >= sy1 {
+                    continue;
+                }
+                for col in 0..5 {
+                    if bits & (1 << (4 - col)) == 0 {
+                        continue;
+                    }
+                    let px_base = x + col * scale;
+                    let sx0 = px_base.max(0);
+                    let sx1 = (px_base + scale).min(sw);
+                    if sx0 >= sx1 {
+                        continue;
+                    }
+                    let span_bytes = (sx1 - sx0) as usize * 4;
+                    let x_off = sx0 as usize * 4;
+                    if opaque {
+                        for sy in sy0..sy1 {
+                            let row_start = (py_base + sy) as usize * stride + x_off;
+                            let bytes = &mut buffer[row_start..row_start + span_bytes];
+                            for p in bytes.as_chunks_mut::<4>().0.iter_mut() {
+                                p.copy_from_slice(&color);
+                            }
+                        }
+                    } else {
+                        for sy in sy0..sy1 {
+                            let row_start = (py_base + sy) as usize * stride + x_off;
+                            let bytes = &mut buffer[row_start..row_start + span_bytes];
+                            for p in bytes.as_chunks_mut::<4>().0.iter_mut() {
+                                blend_pixel_slice(p, color, sa);
+                            }
                         }
                     }
                 }
             }
         }
         x += 6 * scale;
+        if x >= sw {
+            break;
+        }
     }
 }
 
@@ -893,7 +922,12 @@ pub(super) fn blit_premul(
         let d_start = (dst_y + sy) as usize * dst_stride + dx_off;
         let s_row = &src[s_start..s_start + span];
         let d_row = &mut dst[d_start..d_start + span];
-        for (sp, dp) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+        for (sp, dp) in s_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             let sa = sp[3];
             if sa == 0 {
                 continue;
@@ -928,11 +962,19 @@ pub(super) fn fill_rect(buffer: &mut [u8], screen_size: (u32, u32), rect: [i32; 
     let stride = screen_w as usize * 4;
     let row_len = (x1 - x0) * 4;
     let x_off = x0 * 4;
+    let packed = u32::from_ne_bytes(color);
 
     for py in y0..y1 {
         let row_start = py * stride + x_off;
-        for px in buffer[row_start..row_start + row_len].chunks_exact_mut(4) {
-            px.copy_from_slice(&color);
+        let row = &mut buffer[row_start..row_start + row_len];
+        // SAFETY: `align_to_mut::<u32>` checks alignment at runtime and is sound for `u8` -> `u32`.
+        let (prefix, middle, suffix) = unsafe { row.align_to_mut::<u32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            middle.fill(packed);
+        } else {
+            for px in row.as_chunks_mut::<4>().0.iter_mut() {
+                px.copy_from_slice(&color);
+            }
         }
     }
 }

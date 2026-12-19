@@ -132,6 +132,8 @@ twmctl get windows
 twmctl get tags
 twmctl dispatch set-layout dwindle
 twmctl subscribe window_mapped tag_changed
+twmctl screenshot --output shot.png
+twmctl record --output demo.mp4 --duration 5
 ```
 
 ---
@@ -139,3 +141,4 @@ twmctl subscribe window_mapped tag_changed
 ## Documentation
 
 - [Configuration & Customization Guide](docs/CONFIGURATION.md)
+- [Agent Guide](AGENTS.md)

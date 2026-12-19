@@ -454,7 +454,7 @@ impl WaylandState {
     }
 
     fn sync_gamepad_devices_if_needed(&mut self) {
-        if self.last_gamepad_scan.elapsed() < Duration::from_millis(500) {
+        if self.last_gamepad_scan.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_gamepad_scan = Instant::now();
@@ -1727,37 +1727,37 @@ impl WaylandState {
                         }
                         handled = true;
                     }
-                } else if {
-                    let [lx, _, lw, _] = crate::ui::bar::layout_pill_rect(bh);
-                    x >= lx as f64 && x < (lx + lw) as f64
-                } {
-                    shell
-                        .ui_anim
-                        .trigger_press(crate::ui::HoverTarget::BarLayout, now, scale);
-                    handled = true;
                 } else {
-                    for (idx, [wx, wy, ww, wh]) in
-                        crate::ui::bar::widget_rects(output_width, bh, &shell.bar.widgets)
-                    {
-                        if x >= wx as f64
-                            && x < (wx + ww) as f64
-                            && y >= wy as f64
-                            && y < (wy + wh) as f64
+                    let [lx, _, lw, _] = crate::ui::bar::layout_pill_rect(bh);
+                    let in_layout_pill = x >= lx as f64 && x < (lx + lw) as f64;
+                    if in_layout_pill {
+                        shell
+                            .ui_anim
+                            .trigger_press(crate::ui::HoverTarget::BarLayout, now, scale);
+                        handled = true;
+                    } else {
+                        for (idx, [wx, wy, ww, wh]) in
+                            crate::ui::bar::widget_rects(output_width, bh, &shell.bar.widgets)
                         {
-                            shell
-                                .ui_anim
-                                .trigger_press(crate::ui::HoverTarget::BarWidget(idx), now, scale);
-                            launch = shell.bar.widgets[idx].click.clone();
-                            match launch.as_deref() {
-                                Some("twm:volume") => {
-                                    launch = None;
-                                    shell.hide_bar_popups();
-                                    if !was_volume_open {
-                                        shell.volume_popup.toggle(output_width, bh);
+                            if x >= wx as f64
+                                && x < (wx + ww) as f64
+                                && y >= wy as f64
+                                && y < (wy + wh) as f64
+                            {
+                                shell
+                                    .ui_anim
+                                    .trigger_press(crate::ui::HoverTarget::BarWidget(idx), now, scale);
+                                launch = shell.bar.widgets[idx].click.clone();
+                                match launch.as_deref() {
+                                    Some("twm:volume") => {
+                                        launch = None;
+                                        shell.hide_bar_popups();
+                                        if !was_volume_open {
+                                            shell.volume_popup.toggle(output_width, bh);
+                                        }
                                     }
-                                }
-                                Some("twm:brightness") => {
-                                    launch = None;
+                                    Some("twm:brightness") => {
+                                        launch = None;
                                     shell.hide_bar_popups();
                                     if !was_brightness_open {
                                         shell.brightness_popup.toggle(output_width, bh);
@@ -1856,6 +1856,7 @@ impl WaylandState {
                             handled = true;
                             break;
                         }
+                    }
                     }
                 }
             } else {
@@ -3280,7 +3281,7 @@ impl WaylandServer {
             } else if self.state.active_key_repeat.is_some() {
                 Duration::from_millis(16)
             } else {
-                Duration::from_millis(250)
+                Duration::from_secs(1)
             };
 
             let _ = self
@@ -3355,7 +3356,7 @@ impl WaylandServer {
             } else if self.state.active_key_repeat.is_some() {
                 Duration::from_millis(16)
             } else {
-                Duration::from_millis(250)
+                Duration::from_secs(1)
             };
 
             let _ = self.event_loop.dispatch(Some(timeout), &mut self.state);
@@ -3437,7 +3438,7 @@ impl WaylandServer {
             {
                 Duration::from_millis(16)
             } else {
-                Duration::from_millis(250)
+                Duration::from_secs(1)
             };
             // Wait for kernel/libinput/DRM/client socket events, then flush input to clients
             // immediately before starting any GPU render or KMS fence wait.
@@ -3537,9 +3538,6 @@ impl WaylandServer {
             let ext_captures = std::mem::take(&mut self.state.pending_ext_captures);
             let elapsed = self.started_at.elapsed();
             let age = if self.state.nested_has_presented {
-                let _ = backend
-                    .bind()
-                    .map_err(|e| anyhow!("Failed to bind nested framebuffer: {e}"))?;
                 backend.buffer_age().unwrap_or(0)
             } else {
                 0
@@ -3574,34 +3572,50 @@ impl WaylandServer {
             drop(framebuffer);
 
             for pending in screencopies {
-                let copy_elements = build_scene_elements_for_output(
-                    renderer,
-                    &mut self.state,
-                    &out_clone,
-                    (0, 0),
-                    size.w,
-                    size.h,
-                    pending.overlay_cursor,
-                );
-                screencopy::complete_screencopy(renderer, size, &copy_elements, &pending, elapsed);
+                if pending.overlay_cursor {
+                    screencopy::complete_screencopy(renderer, size, &elements, &pending, elapsed);
+                } else {
+                    let copy_elements = build_scene_elements_for_output(
+                        renderer,
+                        &mut self.state,
+                        &out_clone,
+                        (0, 0),
+                        size.w,
+                        size.h,
+                        false,
+                    );
+                    screencopy::complete_screencopy(
+                        renderer,
+                        size,
+                        &copy_elements,
+                        &pending,
+                        elapsed,
+                    );
+                }
             }
             for pending in ext_captures {
-                let copy_elements = build_scene_elements_for_output(
-                    renderer,
-                    &mut self.state,
-                    &out_clone,
-                    (0, 0),
-                    size.w,
-                    size.h,
-                    pending.overlay_cursor,
-                );
-                ext_image_copy_capture::complete_ext_capture(
-                    renderer,
-                    size,
-                    &copy_elements,
-                    &pending,
-                    elapsed,
-                );
+                if pending.overlay_cursor {
+                    ext_image_copy_capture::complete_ext_capture(
+                        renderer, size, &elements, &pending, elapsed,
+                    );
+                } else {
+                    let copy_elements = build_scene_elements_for_output(
+                        renderer,
+                        &mut self.state,
+                        &out_clone,
+                        (0, 0),
+                        size.w,
+                        size.h,
+                        false,
+                    );
+                    ext_image_copy_capture::complete_ext_capture(
+                        renderer,
+                        size,
+                        &copy_elements,
+                        &pending,
+                        elapsed,
+                    );
+                }
             }
             if has_screenshot {
                 fulfill_pending_screenshot(renderer, &mut self.state, &out_clone, (0, 0), size);
@@ -3671,40 +3685,60 @@ impl WaylandServer {
             let _ = gpu.render_frame(&elements, self.state.session_locked)?;
 
             for pending in screencopies {
-                let copy_elements = build_scene_elements_for_output(
-                    &mut gpu.renderer,
-                    &mut self.state,
-                    &out_clone,
-                    (0, 0),
-                    size.w,
-                    size.h,
-                    pending.overlay_cursor,
-                );
-                screencopy::complete_screencopy(
-                    &mut gpu.renderer,
-                    size,
-                    &copy_elements,
-                    &pending,
-                    elapsed,
-                );
+                if pending.overlay_cursor {
+                    screencopy::complete_screencopy(
+                        &mut gpu.renderer,
+                        size,
+                        &elements,
+                        &pending,
+                        elapsed,
+                    );
+                } else {
+                    let copy_elements = build_scene_elements_for_output(
+                        &mut gpu.renderer,
+                        &mut self.state,
+                        &out_clone,
+                        (0, 0),
+                        size.w,
+                        size.h,
+                        false,
+                    );
+                    screencopy::complete_screencopy(
+                        &mut gpu.renderer,
+                        size,
+                        &copy_elements,
+                        &pending,
+                        elapsed,
+                    );
+                }
             }
             for pending in ext_captures {
-                let copy_elements = build_scene_elements_for_output(
-                    &mut gpu.renderer,
-                    &mut self.state,
-                    &out_clone,
-                    (0, 0),
-                    size.w,
-                    size.h,
-                    pending.overlay_cursor,
-                );
-                ext_image_copy_capture::complete_ext_capture(
-                    &mut gpu.renderer,
-                    size,
-                    &copy_elements,
-                    &pending,
-                    elapsed,
-                );
+                if pending.overlay_cursor {
+                    ext_image_copy_capture::complete_ext_capture(
+                        &mut gpu.renderer,
+                        size,
+                        &elements,
+                        &pending,
+                        elapsed,
+                    );
+                } else {
+                    let copy_elements = build_scene_elements_for_output(
+                        &mut gpu.renderer,
+                        &mut self.state,
+                        &out_clone,
+                        (0, 0),
+                        size.w,
+                        size.h,
+                        false,
+                    );
+                    ext_image_copy_capture::complete_ext_capture(
+                        &mut gpu.renderer,
+                        size,
+                        &copy_elements,
+                        &pending,
+                        elapsed,
+                    );
+                }
             }
             if has_screenshot {
                 fulfill_pending_screenshot(
@@ -3745,8 +3779,7 @@ impl WaylandServer {
         };
         let render_started = Instant::now();
         let mut any_scanout = false;
-        let result = (|| -> Result<()> {
-            let screencopies = std::mem::take(&mut self.state.pending_screencopies);
+        let screencopies = std::mem::take(&mut self.state.pending_screencopies);
             let ext_captures = std::mem::take(&mut self.state.pending_ext_captures);
             let elapsed = self.started_at.elapsed();
             for pending in screencopies {
@@ -3830,38 +3863,26 @@ impl WaylandServer {
 
             let mut presented_any = false;
             let mut checked_ready = false;
-            struct OutputRenderTarget {
-                index: usize,
-                output: Output,
-                location: (i32, i32),
-                size: (i32, i32),
-            }
-            let output_meta: Vec<OutputRenderTarget> = physical
-                .outputs()
-                .iter()
-                .enumerate()
-                .map(|(index, o)| OutputRenderTarget {
-                    index,
-                    output: o.output.clone(),
-                    location: o.location,
-                    size: o.size,
-                })
-                .collect();
-            for target in output_meta {
-                if !physical.output_frame_ready(target.index) {
+            let output_count = physical.outputs().len();
+            for index in 0..output_count {
+                if !physical.output_frame_ready(index) {
                     continue;
                 }
                 checked_ready = true;
+                let (out_obj, out_loc, out_size) = {
+                    let o = &physical.outputs()[index];
+                    (o.output.clone(), o.location, o.size)
+                };
                 let elements = build_scene_elements_for_output(
                     &mut physical.renderer,
                     &mut self.state,
-                    &target.output,
-                    target.location,
-                    target.size.0,
-                    target.size.1,
+                    &out_obj,
+                    out_loc,
+                    out_size.0,
+                    out_size.1,
                     true,
                 );
-                match physical.present_output(target.index, &elements) {
+                match physical.present_output(index, &elements) {
                     Ok((queued, scanout)) => {
                         if queued {
                             presented_any = true;
@@ -3896,16 +3917,12 @@ impl WaylandServer {
                     locker.lock();
                 }
             }
-            Ok(())
-        })();
         self.state.physical = Some(physical);
-        if result.is_ok() {
-            if let Ok(mut s) = self.state.shell_state.lock() {
-                s.direct_scanout = any_scanout;
-            }
-            self.record_render_latency(render_started.elapsed());
+        if let Ok(mut s) = self.state.shell_state.lock() {
+            s.direct_scanout = any_scanout;
         }
-        result
+        self.record_render_latency(render_started.elapsed());
+        Ok(())
     }
 }
 

@@ -16,9 +16,11 @@ impl std::str::FromStr for LayoutKind {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_lowercase().as_str() {
-            "tile" | "[]=" | "tiled" => Ok(LayoutKind::Tile),
-            other => Err(format!("Unknown layout: {other}")),
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("tile") || t == "[]=" || t.eq_ignore_ascii_case("tiled") {
+            Ok(LayoutKind::Tile)
+        } else {
+            Err(format!("Unknown layout: {t}"))
         }
     }
 }

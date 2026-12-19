@@ -1138,12 +1138,30 @@ fn spawn_shell_command(
         .unwrap_or("shell");
     crate::telemetry::inc(&format!("feature.spawn.{cmd_tag}"));
     let wake = status_refresh.map(Arc::clone);
-    match Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .stdin(Stdio::null())
-        .spawn()
-    {
+    let needs_shell = command.bytes().any(|b| {
+        matches!(
+            b,
+            b'|' | b'&' | b';' | b'>' | b'<' | b'$' | b'`' | b'(' | b')' | b'\'' | b'"' | b'\\' | b'*' | b'?' | b'~' | b'\n'
+        )
+    });
+    let spawn_result = if needs_shell {
+        Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(Stdio::null())
+            .spawn()
+    } else {
+        let mut parts = command.split_whitespace();
+        if let Some(prog) = parts.next() {
+            Command::new(prog)
+                .args(parts)
+                .stdin(Stdio::null())
+                .spawn()
+        } else {
+            return;
+        }
+    };
+    match spawn_result {
         Ok(mut child) => {
             let cmd_owned = command.to_string();
             std::thread::spawn(move || {

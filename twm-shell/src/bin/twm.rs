@@ -98,78 +98,23 @@ struct Supervisor {
     run_autostart: bool,
 }
 
-#[derive(serde::Serialize, Clone)]
-struct FootStatus {
-    status: String,
-    pid: Option<u32>,
-    restart_count: u64,
-    uptime_seconds: u64,
-    enabled: bool,
-    binary: String,
-    memory_rss_kib: Option<u64>,
-    backend_tick_latencies_us: LatencySummary,
-    frame_drops: u64,
-    host_rss_kib: Option<u64>,
-}
-
-#[derive(serde::Serialize, Clone)]
-struct LatencySummary {
-    min: u64,
-    avg: u64,
-    p99: u64,
-    samples: usize,
-}
-
 struct FootDaemon {
     enabled: bool,
     binary: PathBuf,
     child: Option<Child>,
-    started: Option<Instant>,
-    restarts: u64,
-    status_path: PathBuf,
-    control_path: PathBuf,
     retry_at: Instant,
-    status_written_at: Instant,
-    frame_latencies_us: std::collections::VecDeque<u64>,
-    frame_drops: u64,
+    next_check_at: Instant,
 }
 
 impl FootDaemon {
-    fn new(enabled: bool, binary: PathBuf, ipc_path: &str) -> Self {
+    fn new(enabled: bool, binary: PathBuf) -> Self {
+        let now = Instant::now();
         Self {
             enabled,
             binary,
             child: None,
-            started: None,
-            restarts: 0,
-            status_path: PathBuf::from(format!("{ipc_path}.foot.json")),
-            control_path: PathBuf::from(format!("{ipc_path}.foot.command")),
-            retry_at: Instant::now(),
-            status_written_at: Instant::now() - Duration::from_secs(10),
-            frame_latencies_us: std::collections::VecDeque::with_capacity(600),
-            frame_drops: 0,
-        }
-    }
-
-    fn command(&mut self, action: &str) {
-        match action {
-            "start" => {
-                self.enabled = true;
-                self.retry_at = Instant::now();
-                self.status_written_at = Instant::now() - Duration::from_secs(20);
-            }
-            "stop" => {
-                self.enabled = false;
-                self.terminate();
-                self.status_written_at = Instant::now() - Duration::from_secs(20);
-            }
-            "restart" => {
-                self.enabled = true;
-                self.terminate();
-                self.retry_at = Instant::now();
-                self.status_written_at = Instant::now() - Duration::from_secs(20);
-            }
-            _ => {}
+            retry_at: now,
+            next_check_at: now,
         }
     }
 
@@ -182,7 +127,6 @@ impl FootDaemon {
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
                 if matches!(child.try_wait(), Ok(Some(_))) {
-                    self.started = None;
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -190,29 +134,32 @@ impl FootDaemon {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.started = None;
     }
 
+    #[inline]
     fn tick(&mut self) {
-        if let Ok(action) = std::fs::read_to_string(&self.control_path) {
-            let _ = std::fs::remove_file(&self.control_path);
-            self.command(action.trim());
+        if !self.enabled {
+            return;
         }
+        let now = Instant::now();
+        if now < self.next_check_at {
+            return;
+        }
+        self.next_check_at = now + Duration::from_secs(1);
+
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(Some(_)) => {
                     self.child = None;
-                    self.started = None;
                 }
-                Ok(None) => {}
+                Ok(None) => return,
                 Err(e) => {
                     warn!("Failed checking foot server process: {e}");
                     self.child = None;
-                    self.started = None;
                 }
             }
         }
-        if self.enabled && self.child.is_none() && Instant::now() >= self.retry_at {
+        if self.child.is_none() && now >= self.retry_at {
             match Command::new(&self.binary)
                 .arg("--server")
                 .stdin(Stdio::null())
@@ -223,76 +170,12 @@ impl FootDaemon {
                 Ok(child) => {
                     info!("Started foot server (pid {})", child.id());
                     self.child = Some(child);
-                    self.started = Some(Instant::now());
-                    self.restarts += 1;
                 }
                 Err(e) => {
                     warn!("Could not start foot server {}: {e}", self.binary.display());
-                    self.retry_at = Instant::now() + Duration::from_secs(2);
+                    self.retry_at = now + Duration::from_secs(2);
                 }
             }
-        }
-        // Status is consumed by control clients; write immediately on first tick or
-        // when enabled/commanded, otherwise avoid waking disk I/O every second.
-        let min_interval = if self.enabled {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(10)
-        };
-        if self.status_written_at.elapsed() < min_interval {
-            return;
-        }
-        self.status_written_at = Instant::now();
-        let status = self.snapshot();
-        if let Ok(data) = serde_json::to_vec(&status) {
-            let temp = self.status_path.with_extension("tmp");
-            if std::fs::write(&temp, data).is_ok() {
-                let _ = std::fs::rename(temp, &self.status_path);
-            }
-        }
-    }
-
-    fn record_backend_tick(&mut self, latency: Duration) {
-        let latency_us = latency.as_micros().min(u64::MAX as u128) as u64;
-        if self.frame_latencies_us.len() >= 600 {
-            self.frame_latencies_us.pop_front();
-        }
-        self.frame_latencies_us.push_back(latency_us);
-    }
-
-    #[allow(dead_code)]
-    fn record_frame_deadline_miss(&mut self) {
-        self.frame_drops = self.frame_drops.saturating_add(1);
-    }
-
-    fn snapshot(&self) -> FootStatus {
-        let pid = self.child.as_ref().map(Child::id);
-        let mut samples: Vec<u64> = self.frame_latencies_us.iter().copied().collect();
-        samples.sort_unstable();
-        let backend_tick_latencies_us = LatencySummary {
-            min: samples.first().copied().unwrap_or(0),
-            avg: if samples.is_empty() {
-                0
-            } else {
-                samples.iter().sum::<u64>() / samples.len() as u64
-            },
-            p99: samples
-                .get(samples.len().saturating_sub(1).saturating_mul(99) / 100)
-                .copied()
-                .unwrap_or(0),
-            samples: samples.len(),
-        };
-        FootStatus {
-            status: if pid.is_some() { "running" } else { "stopped" }.into(),
-            pid,
-            restart_count: self.restarts,
-            uptime_seconds: self.started.map(|at| at.elapsed().as_secs()).unwrap_or(0),
-            enabled: self.enabled,
-            binary: self.binary.display().to_string(),
-            memory_rss_kib: pid.and_then(process_rss_kib),
-            backend_tick_latencies_us,
-            frame_drops: self.frame_drops,
-            host_rss_kib: process_rss_kib(std::process::id()),
         }
     }
 }
@@ -300,15 +183,7 @@ impl FootDaemon {
 impl Drop for FootDaemon {
     fn drop(&mut self) {
         self.terminate();
-        let _ = std::fs::remove_file(&self.status_path);
-        let _ = std::fs::remove_file(&self.control_path);
     }
-}
-
-fn process_rss_kib(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let pages = stat.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-    Some(pages.saturating_mul(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as u64) / 1024)
 }
 
 impl Supervisor {
@@ -363,7 +238,7 @@ impl Supervisor {
             wayland_sock.clone()
         };
         env::set_var("TWM_IPC_SOCKET", &ipc_sock);
-        let foot = FootDaemon::new(foot_server, foot_bin, &ipc_sock);
+        let foot = FootDaemon::new(foot_server, foot_bin);
 
         Ok(Supervisor {
             backend_mode,
@@ -426,31 +301,27 @@ impl Supervisor {
             }
         }
 
-        let mut foot_check_at = Instant::now() - Duration::from_secs(1);
+        let mut startup_check_at = Instant::now() + Duration::from_secs(1);
 
         loop {
-            let tick_started = Instant::now();
-            if foot_check_at.elapsed() >= Duration::from_millis(50) {
-                foot_check_at = Instant::now();
-                self.foot.tick();
-                if let Some(ref mut child) = startup_child {
+            self.foot.tick();
+            if let Some(ref mut child) = startup_child {
+                let now = Instant::now();
+                if now >= startup_check_at {
+                    startup_check_at = now + Duration::from_secs(1);
                     if let Ok(Some(_)) = child.try_wait() {
                         startup_child = None;
                     }
                 }
             }
             // Check quit
-            if QUIT_REQUESTED.load(Ordering::SeqCst) || quit_flag.load(Ordering::SeqCst) {
+            if QUIT_REQUESTED.load(Ordering::Relaxed) || quit_flag.load(Ordering::Relaxed) {
                 info!("Shutdown requested — exiting.");
                 break;
             }
 
             // Drive compositor tick
-            let frame_started = Instant::now();
             shell.tick();
-            self.foot.record_backend_tick(frame_started.elapsed());
-
-            let _ = tick_started;
         }
 
         if let Some(mut child) = startup_child.take() {

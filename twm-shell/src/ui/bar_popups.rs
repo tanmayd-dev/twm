@@ -131,9 +131,9 @@ impl BrightnessPopupState {
                     std::fs::read_to_string(p.join("max_brightness")),
                 ) {
                     if let (Ok(c), Ok(m)) = (cur.trim().parse::<u64>(), max.trim().parse::<u64>()) {
-                        if m > 0 {
-                            self.brightness_pct =
-                                ((c.saturating_mul(100) + m / 2) / m).min(100) as u32;
+                        if let Some(pct) = c.saturating_mul(100).saturating_add(m / 2).checked_div(m)
+                        {
+                            self.brightness_pct = pct.min(100) as u32;
                             self.device_name = entry.file_name().to_string_lossy().into_owned();
                             return;
                         }
@@ -149,6 +149,20 @@ impl BrightnessPopupState {
     pub fn set_brightness(&mut self, pct: u32) {
         let clamped = pct.clamp(1, 100);
         self.brightness_pct = clamped;
+        // Fast path: write sysfs backlight directly without spawning `brightnessctl`.
+        if !self.device_name.is_empty() && self.device_name != "backlight" {
+            let dir = std::path::Path::new("/sys/class/backlight").join(&self.device_name);
+            if let Ok(max_str) = std::fs::read_to_string(dir.join("max_brightness")) {
+                if let Ok(max) = max_str.trim().parse::<u64>() {
+                    if max > 0 {
+                        let target = ((max.saturating_mul(clamped as u64) + 50) / 100).max(1).min(max);
+                        if std::fs::write(dir.join("brightness"), target.to_string()).is_ok() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         let mut cmd = Command::new("brightnessctl");
         cmd.args(["set", &format!("{clamped}%")]);
         super::spawn_command_bg(cmd);

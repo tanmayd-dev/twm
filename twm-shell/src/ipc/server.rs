@@ -452,6 +452,9 @@ fn process_client_conn(
                 | method::GET_POWER_MODE
                 | method::METRICS
                 | method::INSPECT_SCENE
+                | method::SNAPSHOT
+                | method::WAIT_FOR
+                | method::SPAWN
                 | method::TELEMETRY_STATUS
                 | method::TELEMETRY_FLUSH
         );
@@ -659,11 +662,11 @@ fn handle_subscribe(
                 if !events_filter.is_empty() && !events_filter.iter().any(|f| f == name) {
                     continue;
                 }
-                // Emit as a plain NDJSON object (not JSON-RPC envelope, per PLAN.md)
+                // Emit as a plain NDJSON object (not JSON-RPC envelope)
                 let mut json = match serde_json::to_string(&json!({
                     "event": name,
                     "timestamp": timestamp_ms(),
-                    "data": serde_json::to_value(&event).unwrap_or(json!(null)),
+                    "data": serde_json::to_value(&*event).unwrap_or(json!(null)),
                 })) {
                     Ok(j) => j,
                     Err(_) => continue,
@@ -921,31 +924,48 @@ fn dispatch_request(
             let mut s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
             })?;
-            let render_started = std::time::Instant::now();
-            let _frame = crate::ui::render::render_frame(&s, 1920, 1080);
-            let render_us = render_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            s.scene_composition_latencies_us.push(render_us);
-            if s.scene_composition_latencies_us.len() > 600 {
-                s.scene_composition_latencies_us.remove(0);
+            let action = req
+                .params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("get");
+            if action == "reset" {
+                s.scene_composition_latencies_us.clear();
+                s.render_latencies_us.clear();
+                return Ok(Response::ok(id, json!({"success": true, "reset": true})));
+            }
+            let sample = req
+                .params
+                .get("sample")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let [ow, oh] = s.output_size;
+            if sample {
+                let render_started = std::time::Instant::now();
+                let _frame = crate::ui::render::render_frame(&s, ow.max(1) as u32, oh.max(1) as u32);
+                let render_us = render_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                s.scene_composition_latencies_us.push(render_us);
+                if s.scene_composition_latencies_us.len() > 600 {
+                    s.scene_composition_latencies_us.remove(0);
+                }
             }
             let mut composition_samples = s.scene_composition_latencies_us.clone();
             composition_samples.sort_unstable();
+            let pct = |samples: &[u64], p: usize| -> u64 {
+                samples
+                    .get(samples.len().saturating_sub(1).saturating_mul(p) / 100)
+                    .copied()
+                    .unwrap_or(0)
+            };
             let composition_min = composition_samples.first().copied().unwrap_or(0);
             let composition_avg = if composition_samples.is_empty() {
                 0
             } else {
                 composition_samples.iter().sum::<u64>() / composition_samples.len() as u64
             };
-            let composition_p99 = composition_samples
-                .get(
-                    composition_samples
-                        .len()
-                        .saturating_sub(1)
-                        .saturating_mul(99)
-                        / 100,
-                )
-                .copied()
-                .unwrap_or(0);
+            let composition_p50 = pct(&composition_samples, 50);
+            let composition_p95 = pct(&composition_samples, 95);
+            let composition_p99 = pct(&composition_samples, 99);
             let foot_path = s
                 .socket_path
                 .as_ref()
@@ -959,14 +979,15 @@ fn dispatch_request(
                 r_samples.sort_unstable();
                 let r_min = r_samples.first().copied().unwrap_or(0);
                 let r_avg = r_samples.iter().sum::<u64>() / r_samples.len() as u64;
-                let r_p99 = r_samples
-                    .get(r_samples.len().saturating_sub(1).saturating_mul(99) / 100)
-                    .copied()
-                    .unwrap_or(0);
+                let r_p50 = pct(&r_samples, 50);
+                let r_p95 = pct(&r_samples, 95);
+                let r_p99 = pct(&r_samples, 99);
                 json!({
                     "available": true,
                     "min": r_min,
                     "avg": r_avg,
+                    "p50": r_p50,
+                    "p95": r_p95,
                     "p99": r_p99,
                     "samples": r_samples.len(),
                 })
@@ -975,6 +996,8 @@ fn dispatch_request(
                     "available": false,
                     "min": null,
                     "avg": null,
+                    "p50": null,
+                    "p95": null,
                     "p99": null,
                     "samples": 0,
                     "reason": "backend does not expose presented frame rendering",
@@ -989,8 +1012,20 @@ fn dispatch_request(
             Ok(Response::ok(
                 id,
                 json!({
+                    "output_size": s.output_size,
+                    "gpu_backend_active": s.gpu_backend_active,
+                    "backend_mode": s.backend_mode,
+                    "sampled": sample,
                     "render_latencies_us": gpu_render,
-                    "scene_composition_latencies_us": {"available": true, "min": composition_min, "avg": composition_avg, "p99": composition_p99, "samples": composition_samples.len()},
+                    "scene_composition_latencies_us": {
+                        "available": !composition_samples.is_empty(),
+                        "min": composition_min,
+                        "avg": composition_avg,
+                        "p50": composition_p50,
+                        "p95": composition_p95,
+                        "p99": composition_p99,
+                        "samples": composition_samples.len(),
+                    },
                     "render_latency_us": {"available": s.gpu_backend_active && !s.render_latencies_us.is_empty(), "min": gpu_render["min"], "avg": gpu_render["avg"], "p99": gpu_render["p99"]},
                     "backend_tick_latencies_us": foot["backend_tick_latencies_us"],
                     "direct_scanout": actual_scanout,
@@ -998,7 +1033,7 @@ fn dispatch_request(
                     "direct_scanout_detail": {"active": actual_scanout, "requested": s.direct_scanout, "mode": if actual_scanout { "direct_kms" } else { "composited" }, "reason": scanout_reason},
                     "frame_drops": foot["frame_drops"],
                     "frame_drop_source": "host event-loop misses against its 16ms frame deadline; presentation timestamps are unavailable",
-                    "scene_composition_latency_source": "on-demand CPU scene composition per metrics request; not frame presentation",
+                    "scene_composition_latency_source": "on-demand CPU scene composition (only recorded when sample=true)",
                     "memory": {"host_rss_kib": foot["host_rss_kib"], "shell_rss_kib": foot["host_rss_kib"], "shell_rss_shared_with_host": true, "foot_server_rss_kib": foot["memory_rss_kib"], "scratchpad_rss_kib": null, "scratchpad_rss_available": false, "scratchpad_prewarmed": s.scratchpad.prewarmed, "scratchpad_memory_note": "scratchpad is an in-process eligibility state and does not own a child process"},
                     "foot_daemon": foot,
                     "input": {"gamepad_mode": s.gamepad_mode, "tablet_confined": s.tablet_confined, "injection_active": s.input_injection_active},
@@ -1071,11 +1106,15 @@ fn dispatch_request(
                 1
             };
             let dock_visible = s.dock.is_visible(visible_windows.len());
+            let now = std::time::Instant::now();
             Ok(Response::ok(
                 id,
                 json!({
                     "output": s.output,
-                    "resolution": [1920, 1080],
+                    "resolution": s.output_size,
+                    "outputs": s.outputs,
+                    "work_area": s.work_area,
+                    "animations_active": s.is_animating(now),
                     "bar": {
                         "geometry": s.bar.geometry,
                         "visible": s.bar.visible,
@@ -1092,6 +1131,10 @@ fn dispatch_request(
                     "master_factor": s.mfact,
                     "windows": visible_windows,
                     "all_windows": s.windows,
+                    "notifications": {
+                        "count": s.notifications.items.len(),
+                        "items": s.notifications.items,
+                    },
                     "overlays": {
                         "spotlight": {
                             "visible": s.spotlight.visible,
@@ -1119,6 +1162,68 @@ fn dispatch_request(
                             "selected_index": s.sysmenu.selected_index,
                             "selected_id": s.sysmenu.selected_id(),
                         },
+                        "clipboard": {
+                            "visible": s.clipboard.visible,
+                            "geometry": s.clipboard.geometry,
+                            "selected_index": s.clipboard.selected_index,
+                        },
+                        "tag_grid": {
+                            "visible": s.tag_grid.visible,
+                            "geometry": s.tag_grid.geometry,
+                            "selected_index": s.tag_grid.selected_index,
+                        },
+                        "emoji": {
+                            "visible": s.emoji.visible,
+                            "geometry": s.emoji.geometry,
+                            "selected_index": s.emoji.selected_index,
+                        },
+                        "file_picker": {
+                            "visible": s.file_picker.visible,
+                        },
+                        "share_picker": {
+                            "visible": s.share_picker.visible,
+                        },
+                        "volume_popup": {
+                            "visible": s.volume_popup.visible,
+                            "geometry": s.volume_popup.geometry,
+                        },
+                        "brightness_popup": {
+                            "visible": s.brightness_popup.visible,
+                            "geometry": s.brightness_popup.geometry,
+                        },
+                        "battery_popup": {
+                            "visible": s.battery_popup.visible,
+                            "geometry": s.battery_popup.geometry,
+                        },
+                        "clock_popup": {
+                            "visible": s.clock_popup.visible,
+                            "geometry": s.clock_popup.geometry,
+                        },
+                        "network_popup": {
+                            "visible": s.network_popup.visible,
+                            "geometry": s.network_popup.geometry,
+                            "selected_index": s.network_popup.selected_index,
+                        },
+                        "bt_popup": {
+                            "visible": s.bt_popup.visible,
+                            "geometry": s.bt_popup.geometry,
+                        },
+                        "sysmon": {
+                            "visible": s.sysmon.visible,
+                            "geometry": s.sysmon.geometry,
+                        },
+                        "night_light": {
+                            "visible": s.night_light.visible,
+                            "enabled": s.night_light.enabled,
+                            "kelvin": s.night_light.kelvin,
+                            "geometry": s.night_light.geometry,
+                        },
+                        "lockscreen": {
+                            "locked": s.lockscreen.locked,
+                        },
+                        "polkit_prompt": {
+                            "visible": s.polkit_prompt.visible,
+                        },
                     },
                 }),
             ))
@@ -1131,6 +1236,82 @@ fn dispatch_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("/tmp/twm-screenshot.png")
                 .to_string();
+            let region = req
+                .params
+                .get("region")
+                .and_then(|v| v.as_array())
+                .and_then(|a| {
+                    if a.len() == 4 {
+                        Some([
+                            a[0].as_i64()? as i32,
+                            a[1].as_i64()? as i32,
+                            a[2].as_i64()? as i32,
+                            a[3].as_i64()? as i32,
+                        ])
+                    } else {
+                        None
+                    }
+                });
+            let window_id = req
+                .params
+                .get("window_id")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let crop_rect = if region.is_some() {
+                region
+            } else if let Some(wid) = window_id {
+                let s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                s.windows.iter().find(|w| w.id == wid).map(|w| w.geometry)
+            } else {
+                None
+            };
+
+            if let Some(rect) = crop_rect {
+                let s = state.lock().map_err(|_| {
+                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+                })?;
+                let ow = s.output_size[0].max(1) as u32;
+                let oh = s.output_size[1].max(1) as u32;
+                let rgba = crate::ui::render::render_frame(&s, ow, oh);
+                let cx = rect[0].max(0).min(ow as i32) as usize;
+                let cy = rect[1].max(0).min(oh as i32) as usize;
+                let cw = rect[2].max(1).min(ow as i32 - cx as i32) as usize;
+                let ch = rect[3].max(1).min(oh as i32 - cy as i32) as usize;
+                let mut cropped = Vec::with_capacity(cw * ch * 4);
+                let stride = ow as usize * 4;
+                for row in cy..(cy + ch) {
+                    let start = row * stride + cx * 4;
+                    let end = start + cw * 4;
+                    cropped.extend_from_slice(&rgba[start..end]);
+                }
+                return match crate::ui::render::png::write_png_rgba(
+                    cw as u32,
+                    ch as u32,
+                    &cropped,
+                    std::path::Path::new(&output_path),
+                ) {
+                    Ok(()) => Ok(Response::ok(
+                        id,
+                        json!({
+                            "success": true,
+                            "output": output_path,
+                            "width": cw,
+                            "height": ch,
+                            "source": "cpu_fallback",
+                            "cropped": true,
+                            "region": [cx, cy, cw, ch],
+                        }),
+                    )),
+                    Err(e) => Err(ErrorResponse::err(
+                        id,
+                        -32603,
+                        format!("Screenshot capture failed: {e}"),
+                    )),
+                };
+            }
+
             let pending_req = {
                 let mut s = state.lock().map_err(|_| {
                     ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
@@ -1148,7 +1329,7 @@ fn dispatch_request(
                 }
             };
             if let Some(pending) = pending_req {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
                 while std::time::Instant::now() < deadline {
                     if let Ok(guard) = pending.lock() {
                         if let Some(res) = guard.result.clone() {
@@ -1160,6 +1341,7 @@ fn dispatch_request(
                                         "output": output_path,
                                         "width": width,
                                         "height": height,
+                                        "source": "gpu",
                                     }),
                                 )),
                                 Err(e) => Err(ErrorResponse::err(
@@ -1170,7 +1352,7 @@ fn dispatch_request(
                             };
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(std::time::Duration::from_millis(4));
                 }
             }
             let s = state.lock().map_err(|_| {
@@ -1184,6 +1366,7 @@ fn dispatch_request(
                         "output": output_path,
                         "width": s.output_size[0],
                         "height": s.output_size[1],
+                        "source": "cpu_fallback",
                     }),
                 )),
                 Err(e) => Err(ErrorResponse::err(
@@ -1201,23 +1384,32 @@ fn dispatch_request(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let pressed = req.params.get("state").and_then(|v| v.as_str()) == Some("press");
-            let modifiers = match req
+            let state_str = req
+                .params
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("press");
+            let pressed = state_str == "press";
+            let mod_str = req
                 .params
                 .get("modifiers")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "logo" | "super" => crate::input::KeyModifiers::LOGO,
-                "logo+shift" | "super+shift" => crate::input::KeyModifiers::LOGO_SHIFT,
-                "logo+ctrl" | "super+ctrl" => crate::input::KeyModifiers::LOGO_CTRL,
-                "logo+ctrl+shift" | "super+ctrl+shift" => {
-                    crate::input::KeyModifiers::LOGO_CTRL_SHIFT
+                .to_ascii_lowercase();
+            let mut logo = false;
+            let mut ctrl = false;
+            let mut shift = false;
+            let mut alt = false;
+            for part in mod_str.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+                match part {
+                    "logo" | "super" | "meta" | "mod4" => logo = true,
+                    "ctrl" | "control" => ctrl = true,
+                    "shift" => shift = true,
+                    "alt" | "mod1" => alt = true,
+                    _ => {}
                 }
-                _ => crate::input::KeyModifiers::NONE,
-            };
+            }
+            let modifiers = crate::input::KeyModifiers::new(logo, ctrl, shift, alt);
             let consumed = if pressed {
                 let mut shell = state.lock().map_err(|_| {
                     ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
@@ -1225,11 +1417,20 @@ fn dispatch_request(
                 shell.input_injection_active = true;
                 crate::input::process_key_event(&mut shell, observer, &keysym, modifiers)
             } else {
+                if let Ok(mut shell) = state.lock() {
+                    shell.input_injection_active = false;
+                }
                 false
             };
             Ok(Response::ok(
                 id,
-                json!({"success": true, "keysym": keysym, "state": if pressed { "press" } else { "release" }, "consumed": consumed}),
+                json!({
+                    "success": true,
+                    "keysym": keysym,
+                    "state": if pressed { "press" } else { "release" },
+                    "modifiers": mod_str,
+                    "consumed": consumed,
+                }),
             ))
         }
 
@@ -1308,23 +1509,82 @@ fn dispatch_request(
             let x = req.params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = req.params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let click = req.params.get("click").and_then(|v| v.as_u64());
-            if click.is_some() {
-                let mut s = state.lock().map_err(|_| {
-                    ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
-                })?;
+            let ptr_state = req
+                .params
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or(if click.is_some() { "click" } else { "motion" });
+            let in_rect = |r: [i32; 4]| {
+                x >= r[0] as f64
+                    && x < (r[0] + r[2]) as f64
+                    && y >= r[1] as f64
+                    && y < (r[1] + r[3]) as f64
+            };
+            let mut hit = "none".to_string();
+            let is_click = matches!(ptr_state, "click" | "press");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            if is_click {
                 if s.bar.is_close_button_hit(x, y) && s.focused_id != 0 {
                     let focused_id = s.focused_id;
                     info!("Close button [X] clicked at ({x}, {y}); queuing close for window #{focused_id}");
                     s.pending_closes.push(focused_id);
                     s.pending_configures = true;
+                    hit = "bar_close_button".to_string();
+                } else if s.spotlight.visible && in_rect(s.spotlight.geometry) {
+                    hit = "spotlight".to_string();
+                } else if s.sysmenu.visible && in_rect(s.sysmenu.geometry) {
+                    hit = "sysmenu".to_string();
+                } else if s.osk.visible && in_rect(s.osk.geometry) {
+                    hit = "osk".to_string();
+                } else if s.night_light.visible && in_rect(s.night_light.geometry) {
+                    if in_rect(s.night_light.toggle_btn_rect()) {
+                        s.night_light.toggle();
+                        hit = "night_light_toggle".to_string();
+                    } else {
+                        hit = "night_light_popup".to_string();
+                    }
+                } else if s.volume_popup.visible && in_rect(s.volume_popup.geometry) {
+                    hit = "volume_popup".to_string();
+                } else if s.brightness_popup.visible && in_rect(s.brightness_popup.geometry) {
+                    hit = "brightness_popup".to_string();
+                } else if s.battery_popup.visible && in_rect(s.battery_popup.geometry) {
+                    hit = "battery_popup".to_string();
+                } else if s.clock_popup.visible && in_rect(s.clock_popup.geometry) {
+                    hit = "clock_popup".to_string();
+                } else if s.network_popup.visible && in_rect(s.network_popup.geometry) {
+                    hit = "network_popup".to_string();
+                } else if s.bt_popup.visible && in_rect(s.bt_popup.geometry) {
+                    hit = "bt_popup".to_string();
+                } else if s.sysmon.visible && in_rect(s.sysmon.geometry) {
+                    hit = "sysmon".to_string();
+                } else if s.bar.visible && in_rect(s.bar.geometry) {
+                    hit = "bar".to_string();
+                } else {
+                    let target_id = s
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|w| is_window_visible(w.tag, s.active_tags) && in_rect(w.geometry))
+                        .map(|w| w.id);
+                    if let Some(wid) = target_id {
+                        update_focus(&mut s, observer, Some(wid));
+                        hit = format!("window:{wid}");
+                    }
                 }
             }
-            if let Ok(mut s) = state.lock() {
-                s.input_injection_active = click.is_some();
-            }
+            s.input_injection_active = is_click;
             Ok(Response::ok(
                 id,
-                json!({"success": true, "x": x, "y": y, "click": click}),
+                json!({
+                    "success": true,
+                    "x": x,
+                    "y": y,
+                    "click": click,
+                    "state": ptr_state,
+                    "hit": hit,
+                }),
             ))
         }
 
@@ -1611,6 +1871,571 @@ fn dispatch_request(
         method::TELEMETRY_FLUSH => {
             let flushed = crate::telemetry::flush_now();
             Ok(Response::ok(id, json!({ "success": true, "flushed": flushed })))
+        }
+
+        method::SNAPSHOT => {
+            let s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            let now = std::time::Instant::now();
+            let visible_count = s
+                .windows
+                .iter()
+                .filter(|w| is_window_visible(w.tag, s.active_tags))
+                .count();
+            let windows: Vec<serde_json::Value> = s
+                .windows
+                .iter()
+                .map(|w| {
+                    json!({
+                        "id": w.id,
+                        "app_id": w.app_id,
+                        "title": w.title,
+                        "geometry": w.geometry,
+                        "tag": w.tag,
+                        "visible": is_window_visible(w.tag, s.active_tags),
+                        "floating": w.floating,
+                        "fullscreen": w.fullscreen,
+                        "focused": w.id == s.focused_id,
+                    })
+                })
+                .collect();
+            let overlays = vec![
+                json!({"name": "spotlight", "visible": s.spotlight.visible, "geometry": s.spotlight.geometry}),
+                json!({"name": "dock", "visible": s.dock.is_visible(visible_count), "geometry": s.dock.geometry}),
+                json!({"name": "radial_menu", "visible": s.radial_menu.visible, "center": s.radial_menu.center, "radius": s.radial_menu.radius, "selected_slice": s.radial_menu.selected_slice}),
+                json!({"name": "osk", "visible": s.osk.visible, "geometry": s.osk.geometry, "selected_key": s.osk.selected_key}),
+                json!({"name": "sysmenu", "visible": s.sysmenu.visible, "geometry": s.sysmenu.geometry, "selected_index": s.sysmenu.selected_index, "selected_id": s.sysmenu.selected_id()}),
+                json!({"name": "clipboard", "visible": s.clipboard.visible, "geometry": s.clipboard.geometry, "selected_index": s.clipboard.selected_index}),
+                json!({"name": "tag_grid", "visible": s.tag_grid.visible, "geometry": s.tag_grid.geometry, "selected_index": s.tag_grid.selected_index}),
+                json!({"name": "emoji", "visible": s.emoji.visible, "geometry": s.emoji.geometry, "selected_index": s.emoji.selected_index}),
+                json!({"name": "volume_popup", "visible": s.volume_popup.visible, "geometry": s.volume_popup.geometry}),
+                json!({"name": "brightness_popup", "visible": s.brightness_popup.visible, "geometry": s.brightness_popup.geometry}),
+                json!({"name": "battery_popup", "visible": s.battery_popup.visible, "geometry": s.battery_popup.geometry}),
+                json!({"name": "clock_popup", "visible": s.clock_popup.visible, "geometry": s.clock_popup.geometry}),
+                json!({"name": "network_popup", "visible": s.network_popup.visible, "geometry": s.network_popup.geometry, "selected_index": s.network_popup.selected_index}),
+                json!({"name": "bt_popup", "visible": s.bt_popup.visible, "geometry": s.bt_popup.geometry}),
+                json!({"name": "sysmon", "visible": s.sysmon.visible, "geometry": s.sysmon.geometry}),
+                json!({"name": "night_light", "visible": s.night_light.visible, "enabled": s.night_light.enabled, "kelvin": s.night_light.kelvin, "geometry": s.night_light.geometry}),
+                json!({"name": "lockscreen", "visible": s.lockscreen.locked}),
+                json!({"name": "polkit_prompt", "visible": s.polkit_prompt.visible}),
+            ];
+            Ok(Response::ok(
+                id,
+                json!({
+                    "output": s.output,
+                    "output_size": s.output_size,
+                    "active_tags": s.active_tags,
+                    "focused_id": s.focused_id,
+                    "layout": s.layout,
+                    "animations_active": s.is_animating(now),
+                    "bar": {
+                        "visible": s.bar.visible,
+                        "geometry": s.bar.geometry,
+                        "widgets": s.bar.widgets,
+                    },
+                    "notifications": s.notifications.items,
+                    "windows": windows,
+                    "overlays": overlays,
+                }),
+            ))
+        }
+
+        method::OVERLAY => {
+            let name = req
+                .params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ErrorResponse::err(id.clone(), -32602, "Missing parameter 'name'"))?
+                .to_ascii_lowercase();
+            let op = req
+                .params
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let mut s = state.lock().map_err(|_| {
+                ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
+            })?;
+            let [ow, oh] = s.output_size;
+            let bar_h = s.effective_bar_height() as i32;
+            let visible_count = s
+                .windows
+                .iter()
+                .filter(|w| is_window_visible(w.tag, s.active_tags))
+                .count();
+            let (is_popup, vis) = match name.as_str() {
+                "spotlight" => {
+                    match op {
+                        "show" => s.spotlight.show(),
+                        "hide" => s.spotlight.hide(),
+                        "toggle" => s.spotlight.toggle(),
+                        _ => {}
+                    }
+                    (false, s.spotlight.visible)
+                }
+                "dock" => {
+                    match op {
+                        "show" => s.dock.show(),
+                        "hide" => s.dock.hide(),
+                        "toggle" => s.dock.toggle(visible_count),
+                        _ => {}
+                    }
+                    (false, s.dock.is_visible(visible_count))
+                }
+                "radial_menu" | "radial-menu" => {
+                    match op {
+                        "show" => {
+                            let center = [ow / 2, oh / 2];
+                            s.radial_menu.show(center);
+                        }
+                        "hide" => s.radial_menu.hide(),
+                        "toggle" => {
+                            if s.radial_menu.visible {
+                                s.radial_menu.hide();
+                            } else {
+                                s.radial_menu.show([ow / 2, oh / 2]);
+                            }
+                        }
+                        _ => {}
+                    }
+                    (false, s.radial_menu.visible)
+                }
+                "osk" => {
+                    match op {
+                        "show" => s.osk.show(),
+                        "hide" => s.osk.hide(),
+                        "toggle" => s.osk.toggle(),
+                        _ => {}
+                    }
+                    (false, s.osk.visible)
+                }
+                "sysmenu" => {
+                    s.sysmenu.reposition(ow, oh);
+                    match op {
+                        "show" => s.sysmenu.show(),
+                        "hide" => s.sysmenu.hide(),
+                        "toggle" => s.sysmenu.toggle(),
+                        _ => {}
+                    }
+                    (false, s.sysmenu.visible)
+                }
+                "clipboard" => {
+                    match op {
+                        "show" => s.clipboard.open(false, ow, oh),
+                        "hide" => s.clipboard.hide(),
+                        "toggle" => {
+                            if s.clipboard.visible {
+                                s.clipboard.hide();
+                            } else {
+                                s.clipboard.open(false, ow, oh);
+                            }
+                        }
+                        _ => {}
+                    }
+                    (false, s.clipboard.visible)
+                }
+                "tag_grid" | "tag-grid" => {
+                    match op {
+                        "show" => {
+                            if !s.tag_grid.visible {
+                                let active = s.active_tags;
+                                s.tag_grid.toggle(active, ow, oh);
+                            }
+                        }
+                        "hide" => s.tag_grid.hide(),
+                        "toggle" => {
+                            let active = s.active_tags;
+                            s.tag_grid.toggle(active, ow, oh);
+                        }
+                        _ => {}
+                    }
+                    (false, s.tag_grid.visible)
+                }
+                "emoji" => {
+                    match op {
+                        "show" => {
+                            if !s.emoji.visible {
+                                s.emoji.toggle(ow, oh);
+                            }
+                        }
+                        "hide" => s.emoji.hide(),
+                        "toggle" => s.emoji.toggle(ow, oh),
+                        _ => {}
+                    }
+                    (false, s.emoji.visible)
+                }
+                "volume_popup" | "volume" => {
+                    match op {
+                        "show" => {
+                            if !s.volume_popup.visible {
+                                s.volume_popup.toggle(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.volume_popup.hide(),
+                        "toggle" => s.volume_popup.toggle(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.volume_popup.visible)
+                }
+                "brightness_popup" | "brightness" => {
+                    match op {
+                        "show" => {
+                            if !s.brightness_popup.visible {
+                                s.brightness_popup.toggle(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.brightness_popup.hide(),
+                        "toggle" => s.brightness_popup.toggle(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.brightness_popup.visible)
+                }
+                "battery_popup" | "battery" => {
+                    let pct = s.battery.percent;
+                    let charging = matches!(
+                        s.battery.state,
+                        crate::ui::battery::BatteryChargeState::Charging
+                    );
+                    match op {
+                        "show" => {
+                            if !s.battery_popup.visible {
+                                s.battery_popup.toggle(ow, bar_h, pct, charging);
+                            }
+                        }
+                        "hide" => s.battery_popup.hide(),
+                        "toggle" => s.battery_popup.toggle(ow, bar_h, pct, charging),
+                        _ => {}
+                    }
+                    (true, s.battery_popup.visible)
+                }
+                "clock_popup" | "clock" => {
+                    match op {
+                        "show" => {
+                            if !s.clock_popup.visible {
+                                s.clock_popup.toggle(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.clock_popup.hide(),
+                        "toggle" => s.clock_popup.toggle(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.clock_popup.visible)
+                }
+                "network_popup" | "network" => {
+                    match op {
+                        "show" => {
+                            if !s.network_popup.visible {
+                                s.network_popup.toggle(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.network_popup.hide(),
+                        "toggle" => s.network_popup.toggle(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.network_popup.visible)
+                }
+                "bt_popup" | "bt" | "bluetooth" => {
+                    match op {
+                        "show" => {
+                            if !s.bt_popup.visible {
+                                s.bt_popup.toggle(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.bt_popup.hide(),
+                        "toggle" => s.bt_popup.toggle(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.bt_popup.visible)
+                }
+                "sysmon" => {
+                    match op {
+                        "show" => {
+                            if !s.sysmon.visible {
+                                s.sysmon.toggle(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.sysmon.hide(),
+                        "toggle" => s.sysmon.toggle(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.sysmon.visible)
+                }
+                "night_light" | "night-light" => {
+                    match op {
+                        "show" => {
+                            if !s.night_light.visible {
+                                s.night_light.toggle_popup(ow, bar_h);
+                            }
+                        }
+                        "hide" => s.night_light.hide_popup(),
+                        "toggle" => s.night_light.toggle_popup(ow, bar_h),
+                        _ => {}
+                    }
+                    (true, s.night_light.visible)
+                }
+                "lockscreen" => {
+                    match op {
+                        "show" => s.lockscreen.lock(),
+                        "hide" => s.lockscreen.unlock(),
+                        "toggle" => {
+                            if s.lockscreen.locked {
+                                s.lockscreen.unlock();
+                            } else {
+                                s.lockscreen.lock();
+                            }
+                        }
+                        _ => {}
+                    }
+                    (false, s.lockscreen.locked)
+                }
+                other => {
+                    return Err(ErrorResponse::err(
+                        id,
+                        -32602,
+                        format!("Unknown overlay: {other}"),
+                    ));
+                }
+            };
+            if matches!(op, "show" | "hide" | "toggle") {
+                s.wake_compositor();
+                drop(s);
+                if is_popup {
+                    observer.broadcast(TwmEvent::PopupChanged {
+                        name: name.clone(),
+                        visible: vis,
+                    });
+                } else {
+                    observer.broadcast(TwmEvent::OverlayChanged {
+                        name: name.clone(),
+                        visible: vis,
+                    });
+                }
+            }
+            Ok(Response::ok(
+                id,
+                json!({"success": true, "name": name, "op": op, "visible": vis}),
+            ))
+        }
+
+        method::WAIT_FOR => {
+            let kind = req
+                .params
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("idle");
+            let timeout_ms = req
+                .params
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000);
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            match kind {
+                "event" => {
+                    let target = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let sub = observer.subscribe();
+                    loop {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            return Err(ErrorResponse::err(
+                                id,
+                                -32001,
+                                format!("Timed out after {timeout_ms}ms waiting for event '{target}'"),
+                            ));
+                        }
+                        let wait = (deadline - now).min(std::time::Duration::from_millis(50));
+                        match sub.rx.recv_timeout(wait) {
+                            Ok(ev) if target.is_empty() || ev.name() == target => {
+                                return Ok(Response::ok(
+                                    id,
+                                    json!({
+                                        "success": true,
+                                        "event": ev.name(),
+                                        "data": serde_json::to_value(&*ev).unwrap_or(json!(null)),
+                                    }),
+                                ));
+                            }
+                            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err(ErrorResponse::err(id, -32603, "Event hub disconnected"));
+                            }
+                        }
+                    }
+                }
+                "window" => {
+                    let app_id = req.params.get("app_id").and_then(|v| v.as_str());
+                    let title = req.params.get("title").and_then(|v| v.as_str());
+                    let wid = req
+                        .params
+                        .get("id")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let gone = req
+                        .params
+                        .get("gone")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    loop {
+                        if let Ok(s) = state.lock() {
+                            let found = s.windows.iter().find(|w| {
+                                let ok_id = wid.is_none_or(|x| w.id == x);
+                                let ok_app = app_id.is_none_or(|a| w.app_id.contains(a));
+                                let ok_title = title.is_none_or(|t| w.title.contains(t));
+                                ok_id && ok_app && ok_title
+                            });
+                            if gone && found.is_none() {
+                                return Ok(Response::ok(id, json!({"success": true, "gone": true})));
+                            }
+                            if let Some(w) = found {
+                                if !gone {
+                                    return Ok(Response::ok(
+                                        id,
+                                        json!({"success": true, "window": w}),
+                                    ));
+                                }
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(ErrorResponse::err(
+                                id,
+                                -32001,
+                                format!("Timed out after {timeout_ms}ms waiting for window"),
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                "overlay" => {
+                    let target = req
+                        .params
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let want = req
+                        .params
+                        .get("visible")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    loop {
+                        if let Ok(s) = state.lock() {
+                            let vis_count = s
+                                .windows
+                                .iter()
+                                .filter(|w| is_window_visible(w.tag, s.active_tags))
+                                .count();
+                            let cur = match target.as_str() {
+                                "spotlight" => Some(s.spotlight.visible),
+                                "dock" => Some(s.dock.is_visible(vis_count)),
+                                "radial_menu" | "radial-menu" => Some(s.radial_menu.visible),
+                                "osk" => Some(s.osk.visible),
+                                "sysmenu" => Some(s.sysmenu.visible),
+                                "clipboard" => Some(s.clipboard.visible),
+                                "tag_grid" | "tag-grid" => Some(s.tag_grid.visible),
+                                "emoji" => Some(s.emoji.visible),
+                                "volume_popup" | "volume" => Some(s.volume_popup.visible),
+                                "brightness_popup" | "brightness" => Some(s.brightness_popup.visible),
+                                "battery_popup" | "battery" => Some(s.battery_popup.visible),
+                                "clock_popup" | "clock" => Some(s.clock_popup.visible),
+                                "network_popup" | "network" => Some(s.network_popup.visible),
+                                "bt_popup" | "bt" | "bluetooth" => Some(s.bt_popup.visible),
+                                "sysmon" => Some(s.sysmon.visible),
+                                "night_light" | "night-light" => Some(s.night_light.visible),
+                                "lockscreen" => Some(s.lockscreen.locked),
+                                _ => None,
+                            };
+                            match cur {
+                                Some(v) if v == want => {
+                                    return Ok(Response::ok(
+                                        id,
+                                        json!({"success": true, "name": target, "visible": v}),
+                                    ));
+                                }
+                                None => {
+                                    return Err(ErrorResponse::err(
+                                        id,
+                                        -32602,
+                                        format!("Unknown overlay: {target}"),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(ErrorResponse::err(
+                                id,
+                                -32001,
+                                format!("Timed out after {timeout_ms}ms waiting for overlay '{target}' visible={want}"),
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+                "idle" => loop {
+                    if let Ok(s) = state.lock() {
+                        if !s.is_animating(std::time::Instant::now()) && !s.pending_configures {
+                            return Ok(Response::ok(id, json!({"success": true, "idle": true})));
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ErrorResponse::err(
+                            id,
+                            -32001,
+                            format!("Timed out after {timeout_ms}ms waiting for idle"),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                },
+                other => Err(ErrorResponse::err(
+                    id,
+                    -32602,
+                    format!("Unknown wait_for kind: {other}"),
+                )),
+            }
+        }
+
+        method::SPAWN => {
+            let args: Vec<String> = if let Some(arr) = req.params.get("cmd").and_then(|v| v.as_array())
+            {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            } else if let Some(s) = req.params.get("cmd").and_then(|v| v.as_str()) {
+                vec!["sh".to_string(), "-c".to_string(), s.to_string()]
+            } else {
+                return Err(ErrorResponse::err(id, -32602, "Missing parameter 'cmd'"));
+            };
+            if args.is_empty() {
+                return Err(ErrorResponse::err(id, -32602, "Empty command"));
+            }
+            if let Some(tag) = req.params.get("tag").and_then(|v| v.as_u64()) {
+                if let Ok(mut s) = state.lock() {
+                    let prev = s.active_tags;
+                    let next = tag_to_mask(tag as u32);
+                    s.active_tags = next;
+                    drop(s);
+                    observer.broadcast(TwmEvent::TagChanged {
+                        previous: prev,
+                        current: next,
+                    });
+                }
+            }
+            let mut cmd = std::process::Command::new(&args[0]);
+            cmd.args(&args[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            match cmd.spawn() {
+                Ok(child) => Ok(Response::ok(
+                    id,
+                    json!({"success": true, "pid": child.id(), "cmd": args}),
+                )),
+                Err(e) => Err(ErrorResponse::err(
+                    id,
+                    -32603,
+                    format!("Failed to spawn '{}': {e}", args[0]),
+                )),
+            }
         }
 
         unknown => Err(ErrorResponse::err(

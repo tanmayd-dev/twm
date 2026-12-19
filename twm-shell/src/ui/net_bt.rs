@@ -292,20 +292,43 @@ fn query_wifi_state(rescan: bool) -> (bool, Vec<WifiNetwork>) {
 }
 
 fn query_bt_state() -> (bool, Vec<BtDevice>) {
-    let mut powered = false;
-    if let Ok(out) = Command::new("bluetoothctl").arg("show").output() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        powered = s.lines().any(|l| l.trim() == "Powered: yes");
-    }
-    let mut devs = Vec::new();
-    if let Ok(out) = Command::new("bluetoothctl").args(["devices", "Paired"]).output() {
+    let (powered, paired_out) = std::thread::scope(|scope| {
+        let h_show = scope.spawn(|| {
+            Command::new("bluetoothctl")
+                .arg("show")
+                .output()
+                .ok()
+                .is_some_and(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|l| l.trim() == "Powered: yes")
+                })
+        });
+        let h_paired = scope.spawn(|| Command::new("bluetoothctl").args(["devices", "Paired"]).output().ok());
+        (
+            h_show.join().unwrap_or(false),
+            h_paired.join().ok().flatten(),
+        )
+    });
+    let mut paired: Vec<(String, String)> = Vec::new();
+    if let Some(out) = paired_out {
         let s = String::from_utf8_lossy(&out.stdout);
         for line in s.lines() {
             let mut parts = line.splitn(3, ' ');
             if parts.next() == Some("Device") {
                 if let (Some(mac), Some(name)) = (parts.next(), parts.next()) {
+                    paired.push((mac.to_string(), name.to_string()));
+                }
+            }
+        }
+    }
+    let devs = std::thread::scope(|scope| {
+        let handles: Vec<_> = paired
+            .into_iter()
+            .map(|(mac, name)| {
+                scope.spawn(move || {
                     let connected = Command::new("bluetoothctl")
-                        .args(["info", mac])
+                        .args(["info", &mac])
                         .output()
                         .map(|o| {
                             String::from_utf8_lossy(&o.stdout)
@@ -313,15 +336,16 @@ fn query_bt_state() -> (bool, Vec<BtDevice>) {
                                 .any(|l| l.trim() == "Connected: yes")
                         })
                         .unwrap_or(false);
-                    devs.push(BtDevice {
-                        mac: mac.to_string(),
-                        name: name.to_string(),
+                    BtDevice {
+                        mac,
+                        name,
                         connected,
-                    });
-                }
-            }
-        }
-    }
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
     (powered, devs)
 }
 

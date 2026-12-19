@@ -53,21 +53,30 @@ pub fn push_focus(focus_stack: &mut Vec<u32>, id: u32) {
 
 /// Cycle focus forward or backward among visible windows on the active tags.
 pub fn focus_step(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
-    let visible: Vec<u32> = state
+    let count = state
         .windows
         .iter()
         .filter(|w| is_entry_visible(w, state.active_tags))
-        .map(|w| w.id)
-        .collect();
-    if visible.is_empty() {
+        .count();
+    if count == 0 {
         return;
     }
-    let current = visible
+    let current = state
+        .windows
         .iter()
-        .position(|id| *id == state.focused_id)
+        .filter(|w| is_entry_visible(w, state.active_tags))
+        .position(|w| w.id == state.focused_id)
         .unwrap_or(0) as isize;
-    let next = (current + step).rem_euclid(visible.len() as isize) as usize;
-    update_focus(state, observer, Some(visible[next]));
+    let next = (current + step).rem_euclid(count as isize) as usize;
+    if let Some(target_id) = state
+        .windows
+        .iter()
+        .filter(|w| is_entry_visible(w, state.active_tags))
+        .nth(next)
+        .map(|w| w.id)
+    {
+        update_focus(state, observer, Some(target_id));
+    }
 }
 
 /// Remove a window ID from the focus stack.
@@ -369,18 +378,23 @@ fn finish_layout_animation(
         state.pending_configures = true;
         return;
     }
-    state.animation_from = state
-        .windows
-        .iter()
-        .filter_map(|window| {
-            let from = previous_geometries
-                .iter()
-                .find(|(id, _)| *id == window.id)?
-                .1;
-            // Do not animate freshly created [0,0,0,0] or unchanged geometries
-            (from != window.geometry && from[2] > 0 && from[3] > 0).then_some((window.id, from))
-        })
-        .collect();
+    state.animation_from.clear();
+    // Fast path: previous_geometries is collected in the same order as state.windows.
+    if previous_geometries.len() == state.windows.len() {
+        for (window, &(prev_id, from)) in state.windows.iter().zip(previous_geometries.iter()) {
+            if prev_id == window.id && from != window.geometry && from[2] > 0 && from[3] > 0 {
+                state.animation_from.push((window.id, from));
+            }
+        }
+    } else {
+        for window in &state.windows {
+            if let Some(&(_, from)) = previous_geometries.iter().find(|(id, _)| *id == window.id) {
+                if from != window.geometry && from[2] > 0 && from[3] > 0 {
+                    state.animation_from.push((window.id, from));
+                }
+            }
+        }
+    }
     state.animation_started = (!state.animation_from.is_empty()).then_some(now);
     state.pending_configures = true;
 }

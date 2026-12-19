@@ -224,12 +224,12 @@
           </tr>
           <tr>
             <td><strong>Window Management</strong></td>
-            <td><code>feature.wm.swallow_triggered</code>, <code>.swallow_restored</code>, <code>.scratchpad_toggle</code>, <code>.bar_toggle</code>, <code>.tablet_confinement_toggle</code>, <code>.hot_reload</code>, <code>.session_start</code>, <code>.session_end</code></td>
+            <td><code>feature.wm.swallow_triggered</code>, <code>.swallow_restored</code>, <code>.scratchpad_toggle</code>, <code>.bar_toggle</code>, <code>.tablet_confinement_toggle</code>, <code>.session_start</code>, <code>.session_end</code></td>
             <td><code>lib.rs</code>, <code>wm/swallow.rs</code>, <code>keyboard.rs</code></td>
           </tr>
           <tr>
             <td><strong>Compositor Events</strong></td>
-            <td><code>feature.event.window_mapped</code>, <code>.window_unmapped</code>, <code>.tag_changed</code>, <code>.focus_changed</code>, <code>.game_mode_changed</code>, <code>.battery_alert</code>, <code>.gamepad_mode_changed</code>, <code>.tablet_confinement_changed</code>, <code>.hot_reload</code></td>
+            <td><code>feature.event.window_mapped</code>, <code>.window_unmapped</code>, <code>.tag_changed</code>, <code>.focus_changed</code>, <code>.game_mode_changed</code>, <code>.battery_alert</code>, <code>.gamepad_mode_changed</code>, <code>.tablet_confinement_changed</code></td>
             <td><code>twm-shell/src/ipc/observer.rs</code></td>
           </tr>
           <tr>
@@ -342,8 +342,8 @@
           </tr>
           <tr>
             <td><code>panic</code></td>
-            <td>Process panic in <code>twm-host</code> / <code>twm-shell</code> (written immediately before abort)</td>
-            <td>Panic hook in <code>twm-host/src/main.rs</code></td>
+            <td>Process panic in <code>twm</code> / <code>twm-shell</code> (written immediately before abort)</td>
+            <td>Panic hook in <code>twm-shell/src/bin/twm.rs</code></td>
           </tr>
         </tbody>
       </table>

@@ -20,13 +20,24 @@ pub struct TrayItem {
 }
 
 pub(super) fn spawn_tray_watcher(shell_state: Arc<Mutex<ShellState>>) {
+    if session_bus_path().is_none() {
+        warn!("twm StatusNotifierWatcher D-Bus disabled: DBUS_SESSION_BUS_ADDRESS not set");
+        return;
+    }
     std::thread::Builder::new()
         .name("twm-tray-dbus".to_string())
-        .spawn(move || loop {
-            if let Err(err) = run_tray_loop(&shell_state) {
-                warn!("twm StatusNotifierWatcher D-Bus loop exited: {err:#}");
+        .spawn(move || {
+            let mut backoff_secs = 4u64;
+            for attempt in 1..=5 {
+                if let Err(err) = run_tray_loop(&shell_state) {
+                    warn!("twm StatusNotifierWatcher D-Bus loop exited (attempt {attempt}/5): {err:#}");
+                    if attempt == 5 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(32);
+                }
             }
-            std::thread::sleep(Duration::from_secs(4));
         })
         .ok();
 }

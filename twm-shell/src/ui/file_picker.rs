@@ -95,6 +95,7 @@ impl FilePickerState {
         s
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         title: &str,
@@ -576,7 +577,7 @@ impl FilePickerState {
         }
 
         // Breadcrumb bar: y in [38, 62)
-        if ly >= 38 && ly < 62 && lx >= 14 && lx < pw - 14 {
+        if (38..62).contains(&ly) && lx >= 14 && lx < pw - 14 {
             let mut cx = 18;
             let crumbs = self.breadcrumbs();
             let skip = crumbs.len().saturating_sub(5);
@@ -593,7 +594,7 @@ impl FilePickerState {
         }
 
         // Filter bar: y in [68, 96)
-        if ly >= 68 && ly < 96 && lx >= 14 && lx < pw - 14 {
+        if (68..96).contains(&ly) && lx >= 14 && lx < pw - 14 {
             return Some(FilePickerHit::FilterBar);
         }
 

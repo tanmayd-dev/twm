@@ -363,6 +363,8 @@ impl PhysicalBackend {
             return Ok((false, false));
         }
         let is_direct_scanout = matches!(result.primary_element, PrimaryPlaneElement::Element(_));
+        // Keep the swapchain sync wait for correctness when the driver does not pass
+        // explicit KMS acquire fences; direct scanout frames bypass this branch.
         if result.needs_sync() {
             if let PrimaryPlaneElement::Swapchain(element) = result.primary_element {
                 element

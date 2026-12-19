@@ -11,6 +11,7 @@ fn clip_str(s: &str, max_chars: usize) -> &str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_panel_chrome(
     buf: &mut [u8],
     size: (u32, u32),
@@ -31,6 +32,7 @@ fn draw_panel_chrome(
     stroke_rounded_rect(buf, size, panel, radius, border_w, border_color);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pill_button(
     buf: &mut [u8],
     size: (u32, u32),
@@ -220,7 +222,29 @@ pub(super) fn rasterize_bar(
         } else {
             lerp_rgba([0x74, 0x70, 0x5d, 0xff], [0xc8, 0xc4, 0xae, 0xff], hov)
         };
-        draw_text(buf, size, &tag.tag.to_string(), x + 7, text_y, 1, fg);
+        let mut tag_buf = [0u8; 10];
+        let tag_label = match tag.tag {
+            1..=9 => {
+                tag_buf[0] = b'0' + tag.tag as u8;
+                std::str::from_utf8(&tag_buf[..1]).unwrap_or("?")
+            }
+            n => {
+                let mut v = n;
+                let mut i = tag_buf.len();
+                if v == 0 {
+                    i -= 1;
+                    tag_buf[i] = b'0';
+                } else {
+                    while v > 0 && i > 0 {
+                        i -= 1;
+                        tag_buf[i] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                    }
+                }
+                std::str::from_utf8(&tag_buf[i..]).unwrap_or("?")
+            }
+        };
+        draw_text(buf, size, tag_label, x + 7, text_y, 1, fg);
     }
 
     // Layout pill (Unokai purple accent)
@@ -443,21 +467,23 @@ pub(super) fn rasterize_dock(
             let avail_px = (rx + iw - 8 - text_x).max(0);
             let max_chars = (avail_px / 6).max(1) as usize;
             let char_count = item.label.chars().count();
-            let label: String = if char_count > max_chars {
-                if max_chars > 2 {
+            let owned_label: String;
+            let label: &str = if char_count > max_chars {
+                owned_label = if max_chars > 2 {
                     let mut s: String = item.label.chars().take(max_chars - 2).collect();
                     s.push_str("..");
                     s
                 } else {
                     item.label.chars().take(max_chars).collect()
-                }
+                };
+                &owned_label
             } else {
-                item.label.clone()
+                &item.label
             };
             draw_text(
                 buf,
                 size,
-                &label,
+                label,
                 text_x,
                 ry + (ih - 7) / 2,
                 1,
@@ -809,8 +835,13 @@ pub(super) fn rasterize_file_picker(
     if fp.query.is_empty() {
         draw_text(buf, size, filter_text, pad + 22, pad + 79, 1, filter_fg);
     } else {
-        let q_line = format!("Filter: {}_", fp.query);
-        draw_text(buf, size, &q_line, pad + 22, pad + 79, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+        let fg = [0xf8, 0xf8, 0xf2, 0xff];
+        let mut qx = pad + 22;
+        draw_text(buf, size, "Filter: ", qx, pad + 79, 1, fg);
+        qx += 8 * 6;
+        draw_text(buf, size, &fp.query, qx, pad + 79, 1, fg);
+        qx += fp.query.chars().count() as i32 * 6;
+        draw_text(buf, size, "_", qx, pad + 79, 1, fg);
     }
 
     // File list rows
@@ -2372,7 +2403,8 @@ pub(super) fn rasterize_sysmon_popup(
                            y_off: i32,
                            title: &str,
                            right_info: &str,
-                           history: &[Option<u8>],
+                           hist_len: usize,
+                           get_val: &dyn Fn(usize) -> Option<u8>,
                            empty_label: Option<&str>,
                            accent: [u8; 4]| {
         let card_x = pad + 14;
@@ -2404,7 +2436,7 @@ pub(super) fn rasterize_sysmon_popup(
             [0x2b, 0x2c, 0x26, 0xff],
         );
 
-        let has_data = history.iter().any(|v| v.is_some());
+        let has_data = (0..hist_len).any(|i| get_val(i).is_some());
         if !has_data {
             if let Some(lbl) = empty_label {
                 draw_text(
@@ -2423,22 +2455,18 @@ pub(super) fn rasterize_sysmon_popup(
         let n = crate::ui::sysmon::HISTORY_LEN;
         let bar_fill = [accent[0], accent[1], accent[2], 0x55];
         let step_w = plot_w as f32 / n as f32;
-        let start_slot = n.saturating_sub(history.len());
-        for (i, opt_val) in history.iter().enumerate() {
-            let Some(val) = opt_val else { continue };
+        let start_slot = n.saturating_sub(hist_len);
+        for i in 0..hist_len {
+            let Some(val) = get_val(i) else { continue };
             let slot = start_slot + i;
             let bx = plot_x + (slot as f32 * step_w).floor() as i32;
             let bw_bar = ((step_w.ceil() as i32) - 1).max(2);
-            let h_px = ((*val as i32 * plot_h) / 100).clamp(1, plot_h);
+            let h_px = ((val as i32 * plot_h) / 100).clamp(1, plot_h);
             let by = plot_y + plot_h - h_px;
             fill_rect(buf, size, [bx, by, bw_bar, h_px], bar_fill);
             fill_rect(buf, size, [bx, by, bw_bar, 2.min(h_px)], accent);
         }
     };
-
-    let cpu_hist: Vec<Option<u8>> = sm.cpu_history.iter().copied().map(Some).collect();
-    let mem_hist: Vec<Option<u8>> = sm.mem_history.iter().copied().map(Some).collect();
-    let gpu_hist: Vec<Option<u8>> = sm.gpu_history.iter().copied().collect();
 
     let cpu_peak = sm.cpu_history.iter().copied().max().unwrap_or(sm.cpu_percent);
     draw_graph_card(
@@ -2446,7 +2474,8 @@ pub(super) fn rasterize_sysmon_popup(
         40,
         &format!("CPU {:>3}% ({}C)", sm.cpu_percent, sm.cpu_cores),
         &format!("PEAK {:>3}%", cpu_peak),
-        &cpu_hist,
+        sm.cpu_history.len(),
+        &|i| sm.cpu_history.get(i).copied(),
         None,
         [0xa6, 0xe2, 0x2e, 0xff],
     );
@@ -2456,7 +2485,8 @@ pub(super) fn rasterize_sysmon_popup(
         102,
         &format!("MEM {:>3}%", sm.mem_percent),
         &format!("{:.1}/{:.1} GB", sm.mem_used_gb, sm.mem_total_gb),
-        &mem_hist,
+        sm.mem_history.len(),
+        &|i| sm.mem_history.get(i).copied(),
         None,
         [0x66, 0xd9, 0xef, 0xff],
     );
@@ -2474,7 +2504,8 @@ pub(super) fn rasterize_sysmon_popup(
         164,
         &gpu_title,
         &gpu_right,
-        &gpu_hist,
+        sm.gpu_history.len(),
+        &|i| sm.gpu_history.get(i).copied().flatten(),
         Some("NO GPU TELEMETRY"),
         [0xfd, 0x97, 0x1f, 0xff],
     );
@@ -2508,12 +2539,14 @@ pub(super) fn rasterize_sysmon_popup(
             [0x23, 0x24, 0x1f, 0xff]
         };
         fill_rounded_rect(buf, size, [pad + 14, ry, gw - 28, crate::ui::sysmon::ROW_HEIGHT - 2], 4.0, row_bg);
-        let comm_short: String = if proc.comm.chars().count() > 17 {
+        let comm_owned: String;
+        let comm_short: &str = if proc.comm.chars().count() > 17 {
             let mut s: String = proc.comm.chars().take(16).collect();
             s.push('.');
-            s
+            comm_owned = s;
+            &comm_owned
         } else {
-            proc.comm.clone()
+            &proc.comm
         };
         let row_str = format!(
             "{:<7} {:<17} {:>5.1}% {:>5.1}%",

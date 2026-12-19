@@ -19,13 +19,24 @@ const HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
 const HELPER_BIN: &str = "/usr/lib/polkit-1/polkit-agent-helper-1";
 
 pub(super) fn spawn_polkit_agent(shell_state: Arc<Mutex<ShellState>>) {
+    if current_session_id().is_none() {
+        warn!("twm polkit agent disabled: no active logind session ID found");
+        return;
+    }
     std::thread::Builder::new()
         .name("twm-polkit-agent".to_string())
-        .spawn(move || loop {
-            if let Err(err) = run_polkit_loop(&shell_state) {
-                warn!("twm polkit agent exited: {err:#}");
+        .spawn(move || {
+            let mut backoff_secs = 5u64;
+            for attempt in 1..=5 {
+                if let Err(err) = run_polkit_loop(&shell_state) {
+                    warn!("twm polkit agent exited (attempt {attempt}/5): {err:#}");
+                    if attempt == 5 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(40);
+                }
             }
-            std::thread::sleep(Duration::from_secs(5));
         })
         .ok();
 }

@@ -1,36 +1,70 @@
 use anyhow::{anyhow, Context, Result};
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tempfile::tempfile;
+use tempfile::{tempfile, TempDir};
 use wayland_client::{
     delegate_noop,
-    protocol::{
-        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
-    },
+    protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface},
     Connection, Dispatch, QueueHandle,
 };
-use wayland_protocols::xdg::shell::client::{
-    xdg_surface,
-    xdg_toplevel,
-    xdg_wm_base,
-};
-
-static TEST_CLIENT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 // ---------------------------------------------------------------------------
-// Binary discovery helpers
+// Polling helper
+// ---------------------------------------------------------------------------
+
+pub fn wait_until<F>(timeout: Duration, mut pred: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pred() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub fn wait_until_ok<T, F>(timeout: Duration, desc: &str, mut pred: F) -> Result<T>
+where
+    F: FnMut() -> Result<Option<T>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut last_err = None;
+    loop {
+        match pred() {
+            Ok(Some(v)) => return Ok(v),
+            Ok(None) => {}
+            Err(e) => last_err = Some(e),
+        }
+        if Instant::now() >= deadline {
+            return match last_err {
+                Some(e) => Err(anyhow!("timed out waiting for {desc} after {timeout:?}: {e}")),
+                None => Err(anyhow!("timed out waiting for {desc} after {timeout:?}")),
+            };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary discovery
 // ---------------------------------------------------------------------------
 
 pub fn find_bin(name: &str) -> PathBuf {
     let env_var = format!("CARGO_BIN_EXE_{name}");
     if let Ok(p) = std::env::var(&env_var) {
         let path = PathBuf::from(p);
-        if path.exists() {
+        if path.is_file() {
             return path;
         }
     }
@@ -51,13 +85,9 @@ pub fn find_bin(name: &str) -> PathBuf {
             }
         }
     }
-    let workspace_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../target/debug")
-        .join(name);
-    if workspace_candidate.is_file() {
-        return workspace_candidate;
-    }
-    PathBuf::from(format!("target/debug/{name}"))
+        .join(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -66,33 +96,33 @@ pub fn find_bin(name: &str) -> PathBuf {
 
 pub struct HostProcess {
     pub child: Child,
+    pub temp_dir: TempDir,
     pub wayland_sock_path: PathBuf,
     pub ipc_sock_path: PathBuf,
+    stderr_path: PathBuf,
 }
 
 impl HostProcess {
     pub fn spawn() -> Result<Self> {
-        Self::spawn_configured(None)
+        Self::spawn_with_env(&[])
     }
 
-    pub fn spawn_with_foot(binary: &std::path::Path) -> Result<Self> {
-        Self::spawn_configured(Some(binary))
-    }
-
-    fn spawn_configured(foot_binary: Option<&std::path::Path>) -> Result<Self> {
-        let id = TEST_CLIENT_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let wayland_sock_name = format!("twm-test-wl-{pid}-{id}.sock");
-        let ipc_sock_path = PathBuf::from(format!("/tmp/twm-test-ipc-{pid}-{id}.sock"));
-        let wayland_sock_path = PathBuf::from(format!("/tmp/{wayland_sock_name}"));
+    pub fn spawn_with_env(envs: &[(&str, &str)]) -> Result<Self> {
+        let temp_dir = tempfile::tempdir().context("failed to create test tempdir")?;
+        let wayland_sock_path = temp_dir.path().join("wl.sock");
+        let ipc_sock_path = temp_dir.path().join("ipc.sock");
+        let stderr_path = temp_dir.path().join("twm.stderr.log");
 
         let twm_bin = find_bin("twm");
+        if !twm_bin.is_file() {
+            return Err(anyhow!(
+                "twm binary not found at {} (build workspace binaries first)",
+                twm_bin.display()
+            ));
+        }
 
-        assert!(
-            twm_bin.exists(),
-            "twm binary not found at {}",
-            twm_bin.display()
-        );
+        let stderr_file = File::create(&stderr_path)
+            .with_context(|| format!("failed to create stderr log at {}", stderr_path.display()))?;
 
         let mut command = Command::new(&twm_bin);
         command
@@ -102,65 +132,98 @@ impl HostProcess {
             .arg("--ipc-socket")
             .arg(&ipc_sock_path)
             .arg("--log-level")
-            .arg("debug")
-            .arg("--no-autostart");
-        if let Some(binary) = foot_binary {
-            command.arg("--foot-server").arg("--foot-bin").arg(binary);
-        }
-        // The harness does not consume host logs while the test is running.
-        // Piped debug output can fill the OS pipe and block the compositor in
-        // the middle of an IPC request (especially across hot reloads).
-        let child = command
+            .arg("info")
+            .arg("--no-autostart")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file));
+
+        for (k, v) in envs {
+            command.env(k, v);
+        }
+
+        let child = command
             .spawn()
             .with_context(|| format!("failed to spawn {}", twm_bin.display()))?;
 
-        let host = HostProcess {
+        let mut host = HostProcess {
             child,
-            wayland_sock_path: wayland_sock_path.clone(),
-            ipc_sock_path: ipc_sock_path.clone(),
+            temp_dir,
+            wayland_sock_path,
+            ipc_sock_path,
+            stderr_path,
         };
 
-        // Wait for sockets to be ready
-        host.wait_for_ready(Duration::from_secs(5))?;
+        if let Err(e) = host.wait_for_ready(Duration::from_secs(5)) {
+            let stderr = host.dump_stderr();
+            return Err(anyhow!("{e}\n--- twm stderr ---\n{stderr}"));
+        }
 
         Ok(host)
     }
 
-    pub fn wait_for_ready(&self, timeout: Duration) -> Result<()> {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if self.ipc_sock_path.exists() && self.wayland_sock_path.exists() {
-                if let Ok(mut stream) = UnixStream::connect(&self.ipc_sock_path) {
-                    let req = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "ping",
-                        "params": {}
-                    });
-                    use std::io::{BufRead, BufReader};
-                    let line = format!("{}\n", serde_json::to_string(&req)?);
-                    let _ = stream.write_all(line.as_bytes());
-                    let _ = stream.flush();
-                    let mut reader = BufReader::new(stream);
-                    let mut resp = String::new();
-                    if reader.read_line(&mut resp).is_ok() && !resp.is_empty() {
-                        return Ok(());
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Err(anyhow!(
-            "twm-host failed to become ready within {:?} (ipc={}, wl={})",
-            timeout,
-            self.ipc_sock_path.display(),
-            self.wayland_sock_path.display()
-        ))
+    pub fn dump_stderr(&self) -> String {
+        std::fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 
-    pub fn twmctl(&self, args: &[&str]) -> Result<serde_json::Value> {
+    pub fn temp_path(&self, name: &str) -> PathBuf {
+        self.temp_dir.path().join(name)
+    }
+
+    pub fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
+        let ready = wait_until(timeout, || {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return true;
+            }
+            if !self.ipc_sock_path.exists() || !self.wayland_sock_path.exists() {
+                return false;
+            }
+            self.rpc("ping", serde_json::json!({})).is_ok()
+        });
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Err(anyhow!("twm exited prematurely with status {status}"));
+        }
+        if !ready {
+            return Err(anyhow!(
+                "twm failed to become ready within {timeout:?} (ipc={}, wl={})",
+                self.ipc_sock_path.display(),
+                self.wayland_sock_path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn connect_ipc(&self) -> Result<UnixStream> {
+        let stream = UnixStream::connect(&self.ipc_sock_path).with_context(|| {
+            format!(
+                "failed to connect to ipc socket {}",
+                self.ipc_sock_path.display()
+            )
+        })?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        Ok(stream)
+    }
+
+    /// Send a JSON-RPC request directly over UnixStream and return the full response object.
+    pub fn rpc_raw(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let mut stream = self.connect_ipc()?;
+        send_recv(&mut stream, method, params)
+    }
+
+    /// Send a JSON-RPC request directly over UnixStream and unwrap `result`.
+    pub fn rpc(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let mut val = self.rpc_raw(method, params)?;
+        if let Some(err) = val.get("error") {
+            return Err(anyhow!("IPC {method} returned error: {err}"));
+        }
+        if let Some(res) = val.get_mut("result") {
+            return Ok(res.take());
+        }
+        Ok(val)
+    }
+
+    /// Convenience helper to execute the `twmctl` CLI binary (for CLI smoke tests).
+    pub fn twmctl_cli(&self, args: &[&str]) -> Result<serde_json::Value> {
         let twmctl_bin = find_bin("twmctl");
         let output = Command::new(&twmctl_bin)
             .arg("--socket")
@@ -173,11 +236,11 @@ impl HostProcess {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         if !output.status.success() {
-            return Err(anyhow!("twmctl {:?} failed: stderr={}", args, stderr));
+            return Err(anyhow!("twmctl {args:?} failed: stderr={stderr}"));
         }
 
         let mut val: serde_json::Value = serde_json::from_str(&stdout)
-            .with_context(|| format!("Failed to parse twmctl json output: '{stdout}'"))?;
+            .with_context(|| format!("failed to parse twmctl json output: '{stdout}'"))?;
         if let Some(res) = val.get_mut("result") {
             return Ok(res.take());
         }
@@ -185,26 +248,45 @@ impl HostProcess {
     }
 }
 
+pub fn send_recv(
+    stream: &mut UnixStream,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let mut line = serde_json::to_string(&request)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line)?;
+    if n == 0 {
+        return Err(anyhow!("unexpected EOF waiting for response to {method}"));
+    }
+    let val: serde_json::Value = serde_json::from_str(&resp_line)
+        .with_context(|| format!("invalid JSON response for {method}: '{resp_line}'"))?;
+    Ok(val)
+}
+
 impl Drop for HostProcess {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.twmctl(&["quit"]);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.rpc("quit", serde_json::json!({}));
+            let exited = wait_until(Duration::from_secs(2), || {
+                matches!(self.child.try_wait(), Ok(Some(_)))
+            });
+            if !exited {
                 let _ = self.child.kill();
             }
         }
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.ipc_sock_path);
-        let _ = std::fs::remove_file(&self.wayland_sock_path);
-        let lock_path = self.wayland_sock_path.with_extension("lock");
-        let _ = std::fs::remove_file(&lock_path);
     }
 }
 
@@ -310,11 +392,11 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientState {
             state.configured = true;
 
             if state.auto_attach_buffer {
-                if let Some(ref buffer) = state.buffer {
-                    if let Some(ref surf) = state.base_surface {
-                        surf.attach(Some(buffer), 0, 0);
-                        surf.commit();
-                    }
+                if let (Some(buffer), Some(surf)) =
+                    (state.buffer.as_ref(), state.base_surface.as_ref())
+                {
+                    surf.attach(Some(buffer), 0, 0);
+                    surf.commit();
                 }
             }
         }
@@ -342,7 +424,6 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientState {
     }
 }
 
-// Ignore events from these protocol objects
 delegate_noop!(ClientState: ignore wl_compositor::WlCompositor);
 delegate_noop!(ClientState: ignore wl_surface::WlSurface);
 delegate_noop!(ClientState: ignore wl_shm::WlShm);
@@ -356,22 +437,20 @@ pub struct SyntheticClient {
 }
 
 impl SyntheticClient {
-    pub fn connect_unmapped(socket_path: &PathBuf, title: &str, app_id: &str) -> Result<Self> {
-        let stream = UnixStream::connect(socket_path)
-            .with_context(|| format!("failed to connect to wayland socket {}", socket_path.display()))?;
-        let conn = Connection::from_socket(stream)
-            .context("failed to establish wayland Connection")?;
+    pub fn connect_unmapped(socket_path: &Path, title: &str, app_id: &str) -> Result<Self> {
+        let stream = UnixStream::connect(socket_path).with_context(|| {
+            format!(
+                "failed to connect to wayland socket {}",
+                socket_path.display()
+            )
+        })?;
+        let conn =
+            Connection::from_socket(stream).context("failed to establish wayland Connection")?;
 
-        let (state, event_queue) = {
-            let state = ClientState::new(title, app_id);
-            let event_queue = conn.new_event_queue();
-            (state, event_queue)
-        };
-
+        let state = ClientState::new(title, app_id);
+        let event_queue = conn.new_event_queue();
         let qh = event_queue.handle();
-        let _display = conn.display();
         let _registry = conn.display().get_registry(&qh, ());
-
         conn.flush()?;
 
         let mut client = SyntheticClient {
@@ -380,10 +459,13 @@ impl SyntheticClient {
             state,
         };
 
-        // First roundtrip: receive globals
         client.roundtrip()?;
 
-        let comp = client.state.compositor.as_ref().context("missing wl_compositor")?;
+        let comp = client
+            .state
+            .compositor
+            .as_ref()
+            .context("missing wl_compositor")?;
         let wm = client.state.wm_base.as_ref().context("missing xdg_wm_base")?;
         let shm = client.state.shm.as_ref().context("missing wl_shm")?;
 
@@ -396,15 +478,13 @@ impl SyntheticClient {
 
         client.state.base_surface = Some(base_surface.clone());
 
-        // Allocate a minimal shared memory buffer (64x64 ARGB8888)
         let width = 64i32;
         let height = 64i32;
         let stride = width * 4;
         let size = stride * height;
 
         let mut tmp_file = tempfile().context("failed to create tempfile for shm")?;
-        let pixel_bytes = vec![0xFFu8; size as usize];
-        tmp_file.write_all(&pixel_bytes)?;
+        tmp_file.write_all(&vec![0xFFu8; size as usize])?;
         tmp_file.flush()?;
 
         let pool = shm.create_pool(tmp_file.as_fd(), size, &qh, ());
@@ -418,29 +498,30 @@ impl SyntheticClient {
             (),
         );
 
-        client.state.buffer = Some(buffer.clone());
+        client.state.buffer = Some(buffer);
         client.state.xdg_surface = Some(xdg_surface);
         client.state.toplevel = Some(toplevel);
 
-        // Initial surface commit triggers XDG configure
         base_surface.commit();
         client.conn.flush()?;
-
-        // Second roundtrip: process configure
         client.roundtrip()?;
 
         Ok(client)
     }
 
-    pub fn connect_and_map(socket_path: &PathBuf, title: &str, app_id: &str) -> Result<Self> {
+    pub fn connect_and_map(socket_path: &Path, title: &str, app_id: &str) -> Result<Self> {
         let mut client = Self::connect_unmapped(socket_path, title, app_id)?;
         client.attach_buffer()?;
         Ok(client)
     }
 
     pub fn attach_buffer(&mut self) -> Result<()> {
-        let base_surface = self.state.base_surface.as_ref().unwrap();
-        let buffer = self.state.buffer.as_ref().unwrap();
+        let base_surface = self
+            .state
+            .base_surface
+            .as_ref()
+            .context("missing base_surface")?;
+        let buffer = self.state.buffer.as_ref().context("missing buffer")?;
         base_surface.attach(Some(buffer), 0, 0);
         base_surface.commit();
         self.conn.flush()?;
@@ -449,7 +530,11 @@ impl SyntheticClient {
     }
 
     pub fn detach_buffer(&mut self) -> Result<()> {
-        let base_surface = self.state.base_surface.as_ref().unwrap();
+        let base_surface = self
+            .state
+            .base_surface
+            .as_ref()
+            .context("missing base_surface")?;
         base_surface.attach(None, 0, 0);
         base_surface.commit();
         self.conn.flush()?;
