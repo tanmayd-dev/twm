@@ -667,112 +667,83 @@ pub(crate) fn render_foreground_overlays(
     elements
 }
 
-static COMPILED_WALLPAPER_PPM: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/wallpaper.ppm"));
+static WALLPAPER_LOGO_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../assets/wallpaper-logo.png"
+));
 
-/// Render the cached desktop wallpaper compiled directly into the `twm` binary.
-pub(crate) fn render_wallpaper(
+const WALLPAPER_BG_COLOR: [f32; 4] = [36.0 / 255.0, 37.0 / 255.0, 31.0 / 255.0, 1.0];
+const WALLPAPER_LOGO_W: i32 = 649;
+const WALLPAPER_LOGO_H: i32 = 551;
+// Preserves the original 1920x1080 emblem placement (x=659, y=276).
+const WALLPAPER_LOGO_OX: i32 = 23;
+const WALLPAPER_LOGO_OY: i32 = 11;
+
+thread_local! {
+    static WALLPAPER_BG_BUF: std::cell::RefCell<Option<(SolidColorBuffer, (i32, i32))>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Push the desktop wallpaper (solid GPU background quad + cached 649x551 logo).
+///
+/// The source image is 92.9% flat `#24251f`; separating the background color
+/// and cropped 64 KB indexed PNG shrinks the binary by ~6 MB and cuts the
+/// permanent wallpaper buffer from 8.3 MB (1920x1080) to 1.43 MB (649x551).
+pub(crate) fn push_wallpaper(
+    elements: &mut Vec<SurfaceElement>,
     renderer: &mut GlesRenderer,
     width: i32,
     height: i32,
-) -> Option<SurfaceElement> {
+) {
     if width <= 0 || height <= 0 {
-        return None;
+        return;
     }
-    UI_CACHES.with(|caches| {
+
+    // Front-to-back order: push emblem first, then solid background behind it.
+    let logo_el = UI_CACHES.with(|caches| {
         let mut caches = caches.borrow_mut();
         let mut key = 0xcbf29ce484222325u64;
-        key = hash_i32(key, width);
-        key = hash_i32(key, height);
+        key = hash_i32(key, WALLPAPER_LOGO_W);
+        key = hash_i32(key, WALLPAPER_LOGO_H);
         let surface = caches
             .wallpaper
-            .get_or_insert_with(|| CachedSurface::new(width, height));
-        surface.update_if_dirty(key, width, height, |buf, w, h| {
-            draw_ppm_wallpaper(buf, w, h, COMPILED_WALLPAPER_PPM);
-        });
-        surface.element(renderer, 0, 0, 1.0)
-    })
-}
-
-fn draw_ppm_wallpaper(buf: &mut [u8], dst_w: i32, dst_h: i32, bytes: &[u8]) {
-    let Some((src_w, src_h, rgb)) = parse_p6_ppm(bytes) else {
-        return;
-    };
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    if src_w == dw && src_h == dh {
-        for (rgb_px, dst_px) in rgb.as_chunks::<3>().0.iter().zip(buf.as_chunks_mut::<4>().0.iter_mut()) {
-            dst_px[0] = rgb_px[0];
-            dst_px[1] = rgb_px[1];
-            dst_px[2] = rgb_px[2];
-            dst_px[3] = 0xff;
-        }
-    } else if dw > 0 && dh > 0 {
-        // Fixed-point 16.16 DDA scaling avoids 2 integer divisions per pixel.
-        let x_step = (((src_w as u64) << 16) / dw as u64) as usize;
-        let y_step = (((src_h as u64) << 16) / dh as u64) as usize;
-        let row_bytes = dw * 4;
-        let mut sy_fp = 0usize;
-        for y in 0..dh {
-            let sy = (sy_fp >> 16).min(src_h - 1);
-            sy_fp += y_step;
-            let src_row_off = sy * src_w * 3;
-            let dst_row_off = y * row_bytes;
-            let dst_row = &mut buf[dst_row_off..dst_row_off + row_bytes];
-            let mut sx_fp = 0usize;
-            for dst_px in dst_row.as_chunks_mut::<4>().0.iter_mut() {
-                let sx = (sx_fp >> 16).min(src_w - 1);
-                sx_fp += x_step;
-                let si = src_row_off + sx * 3;
-                if si + 2 < rgb.len() {
-                    dst_px[0] = rgb[si];
-                    dst_px[1] = rgb[si + 1];
-                    dst_px[2] = rgb[si + 2];
-                    dst_px[3] = 0xff;
+            .get_or_insert_with(|| CachedSurface::new(WALLPAPER_LOGO_W, WALLPAPER_LOGO_H));
+        surface.update_if_dirty(key, WALLPAPER_LOGO_W, WALLPAPER_LOGO_H, |buf, w, h| {
+            if let Some((dw, dh, rgba)) = decode_png_rgba(WALLPAPER_LOGO_PNG) {
+                let copy_len = rgba.len().min(buf.len());
+                if dw as i32 == w && dh as i32 == h {
+                    buf[..copy_len].copy_from_slice(&rgba[..copy_len]);
                 }
             }
-        }
+        });
+        let lx = ((width - WALLPAPER_LOGO_W) / 2 + WALLPAPER_LOGO_OX).max(0);
+        let ly = ((height - WALLPAPER_LOGO_H) / 2 + WALLPAPER_LOGO_OY).max(0);
+        surface.element(renderer, lx, ly, 1.0)
+    });
+    if let Some(el) = logo_el {
+        elements.push(el);
     }
-}
 
-fn parse_p6_ppm(data: &[u8]) -> Option<(usize, usize, &[u8])> {
-    let mut i = 0;
-    let mut tokens = [0usize; 4]; // magic("P6"), w, h, maxval
-    let mut t_idx = 0;
-    let mut dims = [0usize; 3];
-    while t_idx < 4 && i < data.len() {
-        while i < data.len() && data[i].is_ascii_whitespace() {
-            i += 1;
+    WALLPAPER_BG_BUF.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let (buf, cached_size) = slot.get_or_insert_with(|| {
+            (
+                SolidColorBuffer::new((width, height), Color32F::from(WALLPAPER_BG_COLOR)),
+                (width, height),
+            )
+        });
+        if *cached_size != (width, height) {
+            buf.resize((width, height));
+            *cached_size = (width, height);
         }
-        if i < data.len() && data[i] == b'#' {
-            while i < data.len() && data[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let start = i;
-        while i < data.len() && !data[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let tok = std::str::from_utf8(&data[start..i]).ok()?;
-        if t_idx == 0 {
-            if tok != "P6" {
-                return None;
-            }
-        } else {
-            dims[t_idx - 1] = tok.parse().ok()?;
-        }
-        tokens[t_idx] = i;
-        t_idx += 1;
-    }
-    if t_idx < 4 || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
-        return None;
-    }
-    // Exactly one whitespace byte separates maxval from binary RGB payload
-    let payload_start = tokens[3] + 1;
-    let needed = dims[0].checked_mul(dims[1])?.checked_mul(3)?;
-    let payload = data.get(payload_start..payload_start.checked_add(needed)?)?;
-    Some((dims[0], dims[1], payload))
+        elements.push(SurfaceElement::Solid(SolidColorRenderElement::from_buffer(
+            buf,
+            (0, 0),
+            1.0,
+            1.0,
+            Kind::Unspecified,
+        )));
+    });
 }
 
 /// Build the integrated status bar and empty-workspace dock in front-to-back order.

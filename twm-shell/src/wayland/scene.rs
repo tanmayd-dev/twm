@@ -399,9 +399,7 @@ pub(super) fn build_scene_elements_for_output(
         append_layer_elements(renderer, &mut elements, &bottom_layers);
     }
 
-    if let Some(bg) = crate::ui::render::render_wallpaper(renderer, width, height) {
-        elements.push(bg);
-    }
+    crate::ui::render::push_wallpaper(&mut elements, renderer, width, height);
 
     windows_buf.clear();
     state.window_slots_scratch = windows_buf;
