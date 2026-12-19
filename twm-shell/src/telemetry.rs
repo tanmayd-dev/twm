@@ -1,18 +1,17 @@
-//! Lightweight local telemetry for `twm`.
+//! Lightweight high-signal local telemetry for `twm`.
 //!
-//! Collects:
-//! - Feature & keybinding usage counts
-//! - Active time spent per layout
-//! - Latency histograms (microseconds) for render, layout, IPC, swallow, reload, etc.
-//! - Deduplicated hidden errors & warnings (including `log::error!`/`log::warn!`)
+//! Flushes at most once every 60 seconds (off-thread) into
+//! `$XDG_DATA_HOME/twm/telemetry/YYYY-MM-DD.ndjson`:
+//! - `health`: 1/min snapshot of `rss_kb`, `pss_kb`, `private_dirty_kb`, `open_fds`,
+//!   and battery `%` / discharge `mW` (catches memory/FD leaks & idle drain)
+//! - `frame_pacing`: `frames_total`, `frames_over_8ms`, `frames_over_16ms`, `frames_over_33ms`
+//! - `counts`: high-signal usage counters (spawns, overlays, keybinds, events)
+//! - `latencies`: bucketed microsecond histograms
+//! - `markers`: rare lifecycle markers (e.g. VT switch, suspend/resume)
+//! - `errors`: deduplicated warnings/errors (interactive app exits filtered out)
 //!
-//! Overhead design:
-//! - Hot-path calls only mutate in-memory counters / fixed-bucket histograms.
-//! - Disk I/O happens at most once every 60 seconds (when dirty) and on
-//!   `twm_shell_handoff` / `twm_shell_drop`, appending one compact JSON line to
-//!   `$XDG_DATA_HOME/twm/telemetry/YYYY-MM-DD.ndjson`.
-//! - Disabled for disk persistence in unit tests (`cfg!(test)`) and headless/CI
-//!   backends unless `TWM_TELEMETRY=1` is explicitly set.
+//! Disabled for disk persistence in unit tests (`cfg!(test)`) and headless/CI
+//! backends unless `TWM_TELEMETRY=1` is explicitly set.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -85,16 +84,44 @@ pub struct ErrorRecord {
     pub last_ts: u64,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FramePacing {
+    pub frames_total: u64,
+    pub frames_over_8ms: u64,
+    pub frames_over_16ms: u64,
+    pub frames_over_33ms: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rss_kb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pss_kb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_dirty_kb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_fds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_mw: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryChunk {
     pub ts: u64,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthSnapshot>,
+    #[serde(default)]
+    pub frame_pacing: FramePacing,
     #[serde(default)]
     pub counts: BTreeMap<String, u64>,
     #[serde(default)]
-    pub layout_seconds: BTreeMap<String, u64>,
-    #[serde(default)]
     pub latencies: BTreeMap<String, LatencyStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<String>,
     #[serde(default)]
     pub errors: Vec<ErrorRecord>,
 }
@@ -105,10 +132,8 @@ struct TelemetryStore {
     data_dir: PathBuf,
     session_id: String,
     counts: BTreeMap<String, u64>,
-    layout_seconds: BTreeMap<String, u64>,
-    active_layout: String,
-    layout_since: Instant,
     latencies: BTreeMap<String, LatencyStats>,
+    markers: Vec<String>,
     errors: BTreeMap<String, ErrorRecord>,
     last_flush: Instant,
     dirty: bool,
@@ -118,6 +143,104 @@ struct TelemetryStore {
 static STORE: OnceLock<Mutex<TelemetryStore>> = OnceLock::new();
 static LAST_FLUSH_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
 static PERSIST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FRAMES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static FRAMES_OVER_8MS: AtomicU64 = AtomicU64::new(0);
+static FRAMES_OVER_16MS: AtomicU64 = AtomicU64::new(0);
+static FRAMES_OVER_33MS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_smaps_kb(content: &str, key: &str) -> Option<u64> {
+    content.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+fn sample_battery() -> (Option<u8>, Option<u64>) {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return (None, None);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("BAT") {
+            continue;
+        }
+        let dir = entry.path();
+        let pct = fs::read_to_string(dir.join("capacity"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok());
+        let power_mw = fs::read_to_string(dir.join("power_now"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|uw| uw / 1000)
+            .or_else(|| {
+                let current_ua = fs::read_to_string(dir.join("current_now"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())?;
+                let voltage_uv = fs::read_to_string(dir.join("voltage_now"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())?;
+                Some((current_ua.saturating_mul(voltage_uv)) / 1_000_000_000)
+            });
+        return (pct, power_mw);
+    }
+    (None, None)
+}
+
+fn sample_health() -> HealthSnapshot {
+    let smaps = fs::read_to_string("/proc/self/smaps_rollup").ok();
+    let (rss_kb, pss_kb, private_dirty_kb) = match smaps.as_deref() {
+        Some(text) => (
+            parse_smaps_kb(text, "Rss:"),
+            parse_smaps_kb(text, "Pss:"),
+            parse_smaps_kb(text, "Private_Dirty:"),
+        ),
+        None => (None, None, None),
+    };
+    let open_fds = fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|it| it.count() as u64);
+    let (battery_pct, power_mw) = sample_battery();
+    HealthSnapshot {
+        rss_kb,
+        pss_kb,
+        private_dirty_kb,
+        open_fds,
+        battery_pct,
+        power_mw,
+    }
+}
+
+fn take_frame_pacing() -> FramePacing {
+    FramePacing {
+        frames_total: FRAMES_TOTAL.swap(0, Ordering::Relaxed),
+        frames_over_8ms: FRAMES_OVER_8MS.swap(0, Ordering::Relaxed),
+        frames_over_16ms: FRAMES_OVER_16MS.swap(0, Ordering::Relaxed),
+        frames_over_33ms: FRAMES_OVER_33MS.swap(0, Ordering::Relaxed),
+    }
+}
+
+fn peek_frame_pacing() -> FramePacing {
+    FramePacing {
+        frames_total: FRAMES_TOTAL.load(Ordering::Relaxed),
+        frames_over_8ms: FRAMES_OVER_8MS.load(Ordering::Relaxed),
+        frames_over_16ms: FRAMES_OVER_16MS.load(Ordering::Relaxed),
+        frames_over_33ms: FRAMES_OVER_33MS.load(Ordering::Relaxed),
+    }
+}
+
+fn is_noisy_spawn_exit(category: &str, message: &str) -> bool {
+    if category != "spawn_nonzero_exit" {
+        return false;
+    }
+    const IGNORE_SUBSTRS: &[&str] = &[
+        "footclient",
+        "foot-${WAYLAND_DISPLAY",
+        "twm-screenshot",
+        "steam exited",
+        "heroic",
+    ];
+    IGNORE_SUBSTRS.iter().any(|pat| message.contains(pat))
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -193,10 +316,8 @@ impl TelemetryStore {
             data_dir,
             session_id: format!("{now_secs}-{}", std::process::id()),
             counts: BTreeMap::new(),
-            layout_seconds: BTreeMap::new(),
-            active_layout: "tile".to_string(),
-            layout_since: now,
             latencies: BTreeMap::new(),
+            markers: Vec::new(),
             errors: BTreeMap::new(),
             last_flush: now,
             dirty: false,
@@ -204,26 +325,15 @@ impl TelemetryStore {
         }
     }
 
-    fn accumulate_layout_time(&mut self, now: Instant) {
-        let elapsed = now.duration_since(self.layout_since).as_secs();
-        if elapsed > 0 {
-            let entry = self
-                .layout_seconds
-                .entry(self.active_layout.clone())
-                .or_insert(0);
-            *entry = entry.saturating_add(elapsed);
-            self.layout_since = now;
-            self.dirty = true;
-        }
-    }
-
-    fn take_chunk(&mut self) -> Option<TelemetryChunk> {
+    fn take_chunk(&mut self, include_health: bool) -> Option<TelemetryChunk> {
         let now = Instant::now();
-        self.accumulate_layout_time(now);
-        if !self.dirty
+        let frame_pacing = take_frame_pacing();
+        if !include_health
+            && !self.dirty
+            && frame_pacing.frames_total == 0
             && self.counts.is_empty()
-            && self.layout_seconds.is_empty()
             && self.latencies.is_empty()
+            && self.markers.is_empty()
             && self.errors.is_empty()
         {
             return None;
@@ -231,9 +341,11 @@ impl TelemetryStore {
         let chunk = TelemetryChunk {
             ts: unix_now_secs(),
             session_id: self.session_id.clone(),
+            health: include_health.then(sample_health),
+            frame_pacing,
             counts: std::mem::take(&mut self.counts),
-            layout_seconds: std::mem::take(&mut self.layout_seconds),
             latencies: std::mem::take(&mut self.latencies),
+            markers: std::mem::take(&mut self.markers),
             errors: std::mem::take(&mut self.errors).into_values().collect(),
         };
         self.dirty = false;
@@ -245,7 +357,7 @@ impl TelemetryStore {
         if !self.persist_enabled {
             return false;
         }
-        let Some(chunk) = self.take_chunk() else {
+        let Some(chunk) = self.take_chunk(true) else {
             self.last_flush = Instant::now();
             return false;
         };
@@ -279,14 +391,12 @@ fn store() -> &'static Mutex<TelemetryStore> {
 }
 
 /// Initialize telemetry for the compositor session.
-pub fn init_session(backend_mode: u32, active_layout: &str) {
+pub fn init_session(backend_mode: u32, _active_layout: &str) {
     let persist = should_persist_for_backend(backend_mode);
     let dir = default_telemetry_dir();
     if let Ok(mut s) = store().lock() {
         s.persist_enabled = persist;
         s.data_dir = dir;
-        s.active_layout = active_layout.to_string();
-        s.layout_since = Instant::now();
         s.last_flush = Instant::now();
         PERSIST_ACTIVE.store(persist, Ordering::Relaxed);
     }
@@ -312,19 +422,34 @@ pub fn inc_by(name: &str, delta: u64) {
     }
 }
 
-/// Update the active layout so time spent in the previous layout is accounted.
-pub fn set_active_layout(layout: &str) {
+/// No-op kept for caller compatibility (only `tile` layout exists).
+pub fn set_active_layout(_layout: &str) {}
+
+/// Record a rare lifecycle marker (e.g. `"vt_switch"`, `"suspend"`, `"resume"`).
+#[allow(dead_code)]
+pub fn record_marker(label: &str) {
     if let Ok(mut s) = store().try_lock() {
-        let now = Instant::now();
-        s.accumulate_layout_time(now);
-        if s.active_layout != layout {
-            s.active_layout = layout.to_string();
+        if s.markers.len() < 32 {
+            s.markers.push(label.to_string());
+            s.dirty = true;
         }
     }
 }
 
 /// Record a latency sample (in microseconds) for a named operation.
 pub fn record_latency_us(op: &str, us: u64) {
+    if op == "render.gpu_frame" {
+        FRAMES_TOTAL.fetch_add(1, Ordering::Relaxed);
+        if us > 8_000 {
+            FRAMES_OVER_8MS.fetch_add(1, Ordering::Relaxed);
+        }
+        if us > 16_000 {
+            FRAMES_OVER_16MS.fetch_add(1, Ordering::Relaxed);
+        }
+        if us > 33_000 {
+            FRAMES_OVER_33MS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     if let Ok(mut s) = store().try_lock() {
         if let Some(stats) = s.latencies.get_mut(op) {
             stats.record(us);
@@ -337,9 +462,12 @@ pub fn record_latency_us(op: &str, us: u64) {
     }
 }
 
-/// Record a deduplicated error or warning.
+/// Record a deduplicated error or warning (skips noisy interactive app exits).
 pub fn record_error(category: &str, message: &str) {
     let trimmed = message.trim();
+    if is_noisy_spawn_exit(category, trimmed) {
+        return;
+    }
     let truncated: String = trimmed.chars().take(MAX_ERROR_MSG_LEN).collect();
     let key = format!("{category}:{truncated}");
     let now_ts = unix_now_secs();
@@ -365,7 +493,7 @@ pub fn record_error(category: &str, message: &str) {
 }
 
 /// Fast periodic check called from `twm_shell_tick`.
-/// Only acquires the mutex once every `FLUSH_INTERVAL_SECS` and writes off-thread.
+/// Samples health & flushes once every `FLUSH_INTERVAL_SECS` on a background thread.
 pub fn maybe_flush() {
     if !PERSIST_ACTIVE.load(Ordering::Relaxed) {
         return;
@@ -382,20 +510,34 @@ pub fn maybe_flush() {
         let pending = if let Ok(mut s) = store().try_lock() {
             if !s.persist_enabled {
                 None
-            } else if let Some(chunk) = s.take_chunk() {
+            } else if let Some(chunk) = s.take_chunk(false) {
                 s.total_flushed_chunks = s.total_flushed_chunks.saturating_add(1);
                 Some((s.data_dir.clone(), chunk))
             } else {
-                s.last_flush = Instant::now();
-                None
+                // Always emit a 1/min health snapshot even when completely idle.
+                s.total_flushed_chunks = s.total_flushed_chunks.saturating_add(1);
+                Some((
+                    s.data_dir.clone(),
+                    TelemetryChunk {
+                        ts: now_secs,
+                        session_id: s.session_id.clone(),
+                        health: None,
+                        frame_pacing: FramePacing::default(),
+                        counts: BTreeMap::new(),
+                        latencies: BTreeMap::new(),
+                        markers: Vec::new(),
+                        errors: Vec::new(),
+                    },
+                ))
             }
         } else {
             None
         };
-        if let Some((dir, chunk)) = pending {
+        if let Some((dir, mut chunk)) = pending {
             let _ = std::thread::Builder::new()
                 .name("twm-telemetry-flush".into())
                 .spawn(move || {
+                    chunk.health = Some(sample_health());
                     if let Err(e) = write_chunk_to_dir(&dir, &chunk) {
                         eprintln!("twm telemetry flush error: {e}");
                     }
@@ -417,23 +559,24 @@ pub fn flush_now() -> bool {
 
 /// Return a JSON snapshot of the current telemetry status (for `twmctl telemetry status`).
 pub fn status_json() -> serde_json::Value {
-    let Ok(mut s) = store().lock() else {
+    let Ok(s) = store().lock() else {
         return serde_json::json!({ "error": "telemetry lock poisoned" });
     };
-    let now = Instant::now();
-    s.accumulate_layout_time(now);
+    let health = sample_health();
     serde_json::json!({
         "persist_enabled": s.persist_enabled,
         "data_dir": s.data_dir,
         "session_id": s.session_id,
-        "active_layout": s.active_layout,
+        "health": health,
+        "frame_pacing": peek_frame_pacing(),
         "pending_counts": s.counts.len(),
         "pending_latencies": s.latencies.len(),
+        "pending_markers": s.markers.len(),
         "pending_errors": s.errors.len(),
         "flushed_chunks_this_session": s.total_flushed_chunks,
         "counts": s.counts,
-        "layout_seconds": s.layout_seconds,
         "latencies": s.latencies,
+        "markers": s.markers,
         "errors": s.errors.values().collect::<Vec<_>>(),
     })
 }
@@ -547,5 +690,16 @@ mod tests {
             Some(420)
         );
         assert_eq!(parsed.errors.len(), 1);
+        assert!(parsed.health.is_some());
+    }
+
+    #[test]
+    fn smaps_and_noisy_spawn_filter_work() {
+        let sample = "55a0-55b0 ---p 0 0:0 0 [rollup]\nRss:               84884 kB\nPss:               60382 kB\nPrivate_Dirty:     30412 kB\n";
+        assert_eq!(parse_smaps_kb(sample, "Rss:"), Some(84884));
+        assert_eq!(parse_smaps_kb(sample, "Pss:"), Some(60382));
+        assert_eq!(parse_smaps_kb(sample, "Private_Dirty:"), Some(30412));
+        assert!(is_noisy_spawn_exit("spawn_nonzero_exit", "twm-screenshot exited with 1"));
+        assert!(!is_noisy_spawn_exit("log_error", "GL_INVALID_VALUE"));
     }
 }
