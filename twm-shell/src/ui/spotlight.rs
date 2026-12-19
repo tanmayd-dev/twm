@@ -2,12 +2,9 @@
 //!
 //! Modal floating overlay centered on screen (`[x, y, 600, 320]`).
 //! Triggered via `twmctl spotlight show|hide|toggle|query "<text>"` or `Super+Shift+P`.
-//! Filters installed XDG `.desktop` applications, active windows, and evaluates math expressions.
+//! Filters compile-time baked XDG `.desktop` applications, active windows, and evaluates math expressions.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::path::Path;
-use std::sync::OnceLock;
 
 /// Matching candidate returned by Spotlight query.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,13 +19,13 @@ pub struct SpotlightCandidate {
     pub description: Option<String>,
 }
 
-/// Static catalog item for installed applications.
-#[derive(Debug, Clone)]
+/// Compile-time baked catalog item for installed applications.
+#[derive(Debug, Clone, Copy)]
 pub struct AppEntry {
-    pub name: String,
-    pub exec: String,
-    pub description: String,
-    pub search_blob: String,
+    pub name: &'static str,
+    pub exec: &'static str,
+    pub description: &'static str,
+    pub search_blob: &'static str,
 }
 
 pub const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
@@ -41,117 +38,11 @@ pub const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
     ("Htop", "foot -e htop", "Interactive system process viewer"),
 ];
 
-static DESKTOP_CATALOG: OnceLock<Vec<AppEntry>> = OnceLock::new();
+include!(concat!(env!("OUT_DIR"), "/app_catalog.rs"));
 
-fn clean_exec_field(raw: &str) -> String {
-    let mut out = Vec::new();
-    for tok in raw.split_whitespace() {
-        if tok.starts_with('%') && tok.len() == 2 {
-            continue;
-        }
-        out.push(tok);
-    }
-    out.join(" ")
-}
-
-fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<AppEntry>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let mut in_entry = false;
-        let mut name = None;
-        let mut exec = None;
-        let mut comment = None;
-        let mut keywords = None;
-        let mut no_display = false;
-        let mut hidden = false;
-        let mut entry_type = String::new();
-
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_entry = trimmed == "[Desktop Entry]";
-                continue;
-            }
-            if !in_entry || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                match k.trim() {
-                    "Type" => entry_type = v.trim().to_string(),
-                    "Name" if name.is_none() => name = Some(v.trim().to_string()),
-                    "Exec" if exec.is_none() => exec = Some(clean_exec_field(v.trim())),
-                    "Comment" if comment.is_none() => comment = Some(v.trim().to_string()),
-                    "Keywords" if keywords.is_none() => keywords = Some(v.trim().to_string()),
-                    "NoDisplay" => no_display = v.trim().eq_ignore_ascii_case("true"),
-                    "Hidden" => hidden = v.trim().eq_ignore_ascii_case("true"),
-                    _ => {}
-                }
-            }
-        }
-        if no_display || hidden || (!entry_type.is_empty() && entry_type != "Application") {
-            continue;
-        }
-        if let (Some(name), Some(exec)) = (name, exec) {
-            if exec.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
-                continue;
-            }
-            let desc = comment.unwrap_or_else(|| exec.clone());
-            let kw = keywords.unwrap_or_default();
-            let search_blob = format!(
-                "{} {} {} {}",
-                name.to_ascii_lowercase(),
-                exec.to_ascii_lowercase(),
-                desc.to_ascii_lowercase(),
-                kw.to_ascii_lowercase()
-            );
-            out.push(AppEntry {
-                name,
-                exec,
-                description: desc,
-                search_blob,
-            });
-        }
-    }
-}
-
+#[inline]
 pub fn app_catalog() -> &'static [AppEntry] {
-    DESKTOP_CATALOG.get_or_init(|| {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for &(name, exec, desc) in BUILTIN_CATALOG {
-            seen.insert(name.to_ascii_lowercase());
-            out.push(AppEntry {
-                name: name.to_string(),
-                exec: exec.to_string(),
-                description: desc.to_string(),
-                search_blob: format!(
-                    "{} {} {}",
-                    name.to_ascii_lowercase(),
-                    exec.to_ascii_lowercase(),
-                    desc.to_ascii_lowercase()
-                ),
-            });
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            scan_desktop_dir(
-                &Path::new(&home).join(".local/share/applications"),
-                &mut seen,
-                &mut out,
-            );
-        }
-        scan_desktop_dir(Path::new("/usr/local/share/applications"), &mut seen, &mut out);
-        scan_desktop_dir(Path::new("/usr/share/applications"), &mut seen, &mut out);
-        out
-    })
+    STATIC_APP_CATALOG
 }
 
 /// State of the Spotlight HUD.
@@ -352,11 +243,11 @@ impl SpotlightState {
                     && app.name.as_bytes()[..q_bytes.len()].eq_ignore_ascii_case(q_bytes))
             {
                 self.candidates.push(SpotlightCandidate {
-                    name: app.name.clone(),
+                    name: app.name.to_string(),
                     kind: "application".to_string(),
-                    exec: Some(app.exec.clone()),
+                    exec: Some(app.exec.to_string()),
                     id: None,
-                    description: Some(app.description.clone()),
+                    description: Some(app.description.to_string()),
                 });
             } else if contains_ignore_ascii_case(app.search_blob.as_bytes(), q_bytes) {
                 sub_indices.push(idx);
@@ -368,11 +259,11 @@ impl SpotlightState {
             }
             let app = &catalog[idx];
             self.candidates.push(SpotlightCandidate {
-                name: app.name.clone(),
+                name: app.name.to_string(),
                 kind: "application".to_string(),
-                exec: Some(app.exec.clone()),
+                exec: Some(app.exec.to_string()),
                 id: None,
-                description: Some(app.description.clone()),
+                description: Some(app.description.to_string()),
             });
         }
     }
