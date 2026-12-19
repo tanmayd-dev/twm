@@ -1104,20 +1104,20 @@ pub fn execute_sysmenu_action(
         }
         "suspend" => {
             state.lockscreen.lock();
-            run_shell("exec systemctl suspend");
+            run_shell("systemctl suspend");
             false
         }
         "hibernate" => {
             state.lockscreen.lock();
-            run_shell("exec systemctl hibernate");
+            run_shell("systemctl hibernate");
             false
         }
         "reboot" => {
-            run_shell("exec systemctl reboot");
+            run_shell("systemctl reboot");
             false
         }
         "poweroff" => {
-            run_shell("exec systemctl poweroff");
+            run_shell("systemctl poweroff");
             false
         }
         "leave" => {
