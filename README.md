@@ -4,15 +4,23 @@
 
 `twm` is a `dwl`-inspired Wayland compositor written in Rust on top of Smithay as a single self-contained binary (`twm`), paired with an IPC CLI (`twmctl`).
 
+## Design Philosophy
+
+`twm` is built for **one user on one machine**:
+- **Single binary over separate daemons:** Keep the entire desktop—compositor, status bar, popups, Spotlight launcher, notifications, wallpaper, and IPC—inside `twm` wherever possible.
+- **Compile-time over runtime:** Minimize runtime filesystem reads, directory scans, and parsing. Configuration, wallpaper, keybindings, menus, and the `.desktop` app catalog (`twm-shell/build.rs`) are baked directly into the binary at build time.
+- **No unnecessary generality:** Do not add abstractions, config parsers, or compatibility features for other users or hardware. Only build and maintain what this user and this device actually use.
+- **Lazy by default:** Avoid background polling when a feature is not open (for example, the bar shows a compact `SYS` pill and only reads `/proc` and `/sys` telemetry while the System Monitor popup is open).
+
 ## Highlights
 
 - **Single-Binary Architecture:** All compositor, layout, rendering, D-Bus notifications, and UI subsystems live in `twm` with zero runtime external bar/notification/wallpaper daemons required.
 - **5 Tiling & Floating Layouts:** `tile`, `monocle`, `float`, `grid`, and `dwindle` with 9-tag bitmask workspaces, MRU focus stack, scratchpad, and eased geometry animations.
 - **Window Swallowing:** Process-tree (`/proc/<pid>/stat`) terminal swallowing hides parent terminals (`foot`, `footclient`, `kitty`, `alacritty`, `wezterm`, `ghostty`, `st`) when they spawn a GUI window, and restores & refocuses them on close.
 - **Native Unokai UI & Bar Popups:**
-  - **Spotlight HUD (`Super+Shift+p` / `Super+Shift+Return`):** Fuzzy window/app launcher and built-in arithmetic calculator (`+`, `-`, `*`, `/`, `%`, `()`).
+  - **Spotlight HUD (`Super+Shift+p` / `Super+Shift+Return`):** Fuzzy window/app launcher backed by a compile-time `.desktop` catalog (`twm-shell/build.rs`, zero runtime directory scanning) and built-in arithmetic calculator (`+`, `-`, `*`, `/`, `%`, `()`).
   - **Nested Menus (`Super+n`, `Super+BackSpace`):** Stack-based Unokai overlay supporting static submenus and dynamic command-driven lists (e.g. `Super+n` → `empty` / `project` / `find` → `~/.local/src` → `nvim`, plus `today` / `index`).
-  - **Interactive Status Bar:** Clickable volume/sound manager (master, output device, per-app streams), brightness slider, battery/power-profile switcher, and clock/calendar popup.
+  - **Interactive Status Bar:** Compact `SYS` monitor trigger (lazy polling — only reads `/proc`/`/sys` while the popup is open), clickable volume/sound manager (master, output device, per-app streams), brightness slider, battery/power-profile switcher, and clock/calendar popup.
   - **Built-in D-Bus Notifications (`org.freedesktop.Notifications`):** Native Unokai toast notifications and low-battery perimeter alert.
   - **Native Compiled Wallpaper:** Embeds `assets/wallpaper.ppm` directly into the `twm` binary (zero runtime file reads).
 - **Modular Scripts & IPC:** Out-of-process scripts in [`scripts/modules/`](scripts/modules/) and `~/.config/twm/scripts/`, plus NDJSON IPC via `twmctl`.

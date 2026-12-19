@@ -1,5 +1,9 @@
 //! Compile-time configuration constants for `twm-shell`.
 //!
+//! Philosophy: `twm` is a single-binary desktop built for one user on one device.
+//! Minimize runtime reads and compile as much as possible into the binary; do not
+//! add features or abstractions unrelated to this user and this machine.
+//!
 //! All compositor configuration is read-only at compile time (dwm-style).
 //! To change any setting, edit this file (or `input/keyboard.rs`, `ui/*.rs`)
 //! and rebuild.

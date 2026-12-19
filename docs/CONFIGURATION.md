@@ -2,6 +2,8 @@
 
 `twm` is a single-binary Wayland compositor following a `dwm`-style compile-time configuration model: compositor settings, keybindings, window rules, and UI definitions live in Rust source (`twm-shell`) and are applied by rebuilding and restarting `twm`.
 
+> **Design Philosophy:** `twm` targets a **single user on a single device**. The entire desktop should live inside a single binary as much as possible, with zero runtime reads wherever data can be compiled in (config, wallpaper, menus, `.desktop` app catalog via `twm-shell/build.rs`). We intentionally do not carry abstractions or features for other users or hardware. Background telemetry (like the System Monitor) stays idle until opened.
+
 ---
 
 ## Quick Map: Where to Edit What
@@ -13,7 +15,7 @@
 | Nested menus & System Menu (`Super+n`, `Super+BackSpace`) | [`twm-shell/src/ui/sysmenu.rs`](../twm-shell/src/ui/sysmenu.rs) | `./scripts/install.sh` + restart `twm` |
 | Bar popups (brightness, battery/power profiles, clock/calendar) | [`twm-shell/src/ui/bar_popups.rs`](../twm-shell/src/ui/bar_popups.rs) | `./scripts/install.sh` + restart `twm` |
 | Sound manager popup (master volume, sinks, app streams) | [`twm-shell/src/ui/volume.rs`](../twm-shell/src/ui/volume.rs) | `./scripts/install.sh` + restart `twm` |
-| Spotlight built-in application catalog | [`twm-shell/src/ui/spotlight.rs`](../twm-shell/src/ui/spotlight.rs) | `./scripts/install.sh` + restart `twm` |
+| Spotlight built-in application catalog & build-time `.desktop` scanner | [`twm-shell/build.rs`](../twm-shell/build.rs), [`twm-shell/src/ui/spotlight.rs`](../twm-shell/src/ui/spotlight.rs) | `./scripts/install.sh` + restart `twm` |
 | Empty-workspace dock pinned items | [`twm-shell/src/ui/dock.rs`](../twm-shell/src/ui/dock.rs) | `./scripts/install.sh` + restart `twm` |
 | Desktop wallpaper | [`assets/wallpaper.ppm`](../assets/wallpaper.ppm) (compiled into binary) | `./scripts/install.sh` + restart `twm` |
 | Modular launcher & helper scripts | [`scripts/modules/`](../scripts/modules/) or `~/.config/twm/scripts/` | Immediate (no rebuild) |
