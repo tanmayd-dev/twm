@@ -188,17 +188,8 @@ pub fn try_swallow_on_map(state: &mut ShellState, new_entry: &mut WindowEntry) -
     if !has_terminal {
         return false;
     }
-    let started = std::time::Instant::now();
     let ancestors = ancestor_pids(pid);
-    let swallowed = try_swallow_with_ancestors(state, new_entry, &ancestors);
-    crate::telemetry::record_latency_us(
-        "wm.swallow_lookup",
-        started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-    );
-    if swallowed {
-        crate::telemetry::inc("feature.wm.swallow_triggered");
-    }
-    swallowed
+    try_swallow_with_ancestors(state, new_entry, &ancestors)
 }
 
 /// Restore any terminal window(s) swallowed by `closed_id`.
@@ -212,9 +203,6 @@ pub fn unswallow_on_close(state: &mut ShellState, closed_id: u32) -> Option<u32>
                 restored_id = Some(w.id);
             }
         }
-    }
-    if restored_id.is_some() {
-        crate::telemetry::inc("feature.wm.swallow_restored");
     }
     restored_id
 }

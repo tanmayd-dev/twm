@@ -130,6 +130,8 @@ pub fn stop_game_mode(
     let changed = if let Ok(mut s) = state.lock() {
         let was_candidate = s.game_candidate.take().is_some();
         s.game_candidate_since = None;
+        s.game_window_id = None;
+        s.game_window_auto_fs = false;
         if s.power_mode == "game" {
             s.power_mode = "desktop".into();
             s.direct_scanout = false;
@@ -151,4 +153,74 @@ pub fn stop_game_mode(
         });
     }
     changed
+}
+
+/// Toggle game mode manually for the currently focused window.
+/// Returns `true` when window layout (fullscreen state) changed.
+pub fn toggle_game_mode(
+    state: &mut ShellState,
+    observer: &Arc<ObserverHub>,
+    reason: &str,
+) -> bool {
+    let enabling = state.power_mode != "game";
+    let mut layout_changed = false;
+    if !enabling {
+        resume_clients(&state.paused_pids);
+        state.paused_pids.clear();
+        state.power_mode = "desktop".to_string();
+        state.direct_scanout = false;
+        state.game_candidate = None;
+        state.game_candidate_since = None;
+        let auto_fs = state.game_window_auto_fs;
+        state.game_window_auto_fs = false;
+        if let Some(gid) = state.game_window_id.take() {
+            if auto_fs {
+                if let Some(win) = state.windows.iter_mut().find(|w| w.id == gid) {
+                    if win.fullscreen {
+                        win.fullscreen = false;
+                        layout_changed = true;
+                    }
+                }
+            }
+        }
+    } else {
+        state.power_mode = "game".to_string();
+        state.direct_scanout = true;
+        let to_pause: Vec<i32> = state
+            .background_pids
+            .iter()
+            .copied()
+            .filter(|p| !state.paused_pids.contains(p))
+            .collect();
+        if !to_pause.is_empty() {
+            pause_clients(&to_pause);
+            state.paused_pids.extend(to_pause);
+        }
+        let focused_id = state.focused_id;
+        if focused_id != 0 {
+            if let Some(win) = state.windows.iter_mut().find(|w| w.id == focused_id) {
+                state.game_window_id = Some(win.id);
+                state.game_candidate = Some(win.app_id.clone());
+                state.game_candidate_since = None;
+                if !win.fullscreen {
+                    win.fullscreen = true;
+                    state.game_window_auto_fs = true;
+                    layout_changed = true;
+                } else {
+                    state.game_window_auto_fs = false;
+                }
+            }
+        }
+    }
+    observer.broadcast(TwmEvent::GameModeChanged {
+        active: enabling,
+        reason: reason.to_string(),
+        scanout: if state.direct_scanout {
+            "direct_kms".to_string()
+        } else {
+            "composited".to_string()
+        },
+        direct_scanout: state.direct_scanout,
+    });
+    layout_changed
 }

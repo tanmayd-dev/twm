@@ -30,7 +30,6 @@ pub mod share_picker;
 pub mod spotlight;
 pub mod sysmenu;
 pub mod sysmon;
-pub mod tag_grid;
 pub mod volume;
 
 pub use anim::{HoverTarget, UiAnimations};
@@ -53,7 +52,6 @@ pub use share_picker::SharePickerState;
 pub use spotlight::SpotlightState;
 pub use sysmenu::SysMenuState;
 pub use sysmon::SysMonState;
-pub use tag_grid::TagGridState;
 pub use volume::VolumePopupState;
 
 /// Run a command asynchronously on a background thread so it never blocks the compositor loop.

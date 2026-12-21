@@ -197,7 +197,6 @@ pub fn process_key_event(
                 if let Some(candidate) = candidate {
                     match candidate.kind.as_str() {
                         "window" => {
-                            crate::telemetry::inc("feature.overlay.spotlight.launch_window");
                             if let Some(id) = candidate.id {
                                 if let Some(w) = state.windows.iter_mut().find(|w| w.id == id) {
                                     w.scratchpad = false;
@@ -210,13 +209,12 @@ pub fn process_key_event(
                             }
                         }
                         "application" => {
-                            crate::telemetry::inc("feature.overlay.spotlight.launch_app");
                             if let Some(exec) = candidate.exec {
                                 run_shell(&exec);
                             }
                         }
-                        "calc" => {
-                            crate::telemetry::inc("feature.overlay.spotlight.calc");
+                        "calculator" => {
+                            state.clipboard.set_copy_text(candidate.name);
                         }
                         _ => {}
                     }
@@ -228,9 +226,6 @@ pub fn process_key_event(
                 {
                     let windows = state.windows.clone();
                     state.spotlight.input_char(character, &windows);
-                    if state.spotlight.query.chars().count() == 1 {
-                        crate::telemetry::inc("feature.overlay.spotlight.query");
-                    }
                 } else {
                     return true;
                 }
@@ -275,36 +270,6 @@ pub fn process_key_event(
             "escape" if modifiers == KeyModifiers::NONE => state.share_picker.hide(),
             "return" | "enter" if modifiers == KeyModifiers::NONE => {
                 let _ = state.share_picker.confirm();
-            }
-            _ => {}
-        }
-        return true;
-    }
-    if state.tag_grid.visible {
-        match key.as_str() {
-            "escape" | "g" => state.tag_grid.hide(),
-            "left" | "h" => state.tag_grid.move_dir(-1, 0),
-            "right" | "l" => state.tag_grid.move_dir(1, 0),
-            "up" | "k" => state.tag_grid.move_dir(0, -1),
-            "down" | "j" => state.tag_grid.move_dir(0, 1),
-            "return" | "enter" => {
-                let mask = state.tag_grid.selected_tag_mask();
-                state.tag_grid.hide();
-                state.active_tags = mask;
-                crate::wm::recompute_current_layout(state);
-                crate::wm::update_focus(state, observer, None);
-                state.pending_configures = true;
-            }
-            d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => {
-                let byte = d.as_bytes()[0];
-                if (b'1'..=b'9').contains(&byte) {
-                    let mask = 1u32 << (byte - b'1');
-                    state.tag_grid.hide();
-                    state.active_tags = mask;
-                    crate::wm::recompute_current_layout(state);
-                    crate::wm::update_focus(state, observer, None);
-                    state.pending_configures = true;
-                }
             }
             _ => {}
         }
@@ -414,7 +379,6 @@ pub fn process_key_event(
             }
             "return" | "enter" if modifiers == KeyModifiers::NONE => {
                 let idx = state.sysmenu.selected_index;
-                crate::telemetry::inc("feature.overlay.sysmenu.activate");
                 relayout = activate_sysmenu_index(state, observer, idx);
             }
             "right" if modifiers == KeyModifiers::NONE => {}
@@ -425,7 +389,6 @@ pub fn process_key_event(
                 let byte = d.as_bytes()[0];
                 let idx = if byte == b'0' { 9 } else { (byte - b'1') as usize };
                 if idx < state.sysmenu.items.len() {
-                    crate::telemetry::inc("feature.overlay.sysmenu.activate");
                     relayout = activate_sysmenu_index(state, observer, idx);
                 }
             }
@@ -446,7 +409,6 @@ pub fn process_key_event(
         .find(|b| b.mods == modifiers.0 && b.key == key)
     {
         run_shell(bind.command);
-        crate::telemetry::inc("feature.keybind.custom");
         return true;
     }
     let exact = |wanted| modifiers == wanted;
@@ -454,10 +416,6 @@ pub fn process_key_event(
     match key.as_str() {
         "d" if exact(KeyModifiers::LOGO_SHIFT) => {
             state.nmaster = state.nmaster.saturating_sub(1).max(1)
-        }
-        "e" if exact(KeyModifiers::LOGO) => {
-            run_shell("emacsclient -c -a ''");
-            needs_relayout = false;
         }
         "i" if exact(KeyModifiers::LOGO) => {
             let was = state.network_popup.visible;
@@ -472,33 +430,17 @@ pub fn process_key_event(
         "i" if exact(KeyModifiers::LOGO_SHIFT) => {
             state.nmaster = state.nmaster.saturating_add(1).min(8)
         }
-        "m" if exact(KeyModifiers::LOGO) => {
-            run_terminal("--app-id sp-math mathypad");
-            needs_relayout = false;
-        }
         "n" if exact(KeyModifiers::LOGO) => {
             let [ow, oh] = state.output_size;
             state.sysmenu.open_nvim_menu(ow, oh);
-            crate::telemetry::inc("feature.overlay.sysmenu.open");
             needs_relayout = false;
         }
         "o" if exact(KeyModifiers::LOGO) => {
             run_script("twm-opencode", "antigravity", "antigravity \"$HOME/.local/src\"", false);
             needs_relayout = false;
         }
-        "o" if exact(KeyModifiers::LOGO_SHIFT) => {
-            run_script("twm-opencode", "select", "\"$HOME/.local/bin/oc-select\"", false);
-            needs_relayout = false;
-        }
         "p" if exact(KeyModifiers::LOGO) => {
             run_shell("playerctl play-pause");
-            needs_relayout = false;
-        }
-        "p" if exact(KeyModifiers::LOGO_SHIFT) => {
-            state.spotlight.toggle();
-            if state.spotlight.visible {
-                crate::telemetry::inc("feature.overlay.spotlight.open");
-            }
             needs_relayout = false;
         }
         "s" if exact(KeyModifiers::LOGO) => {
@@ -511,10 +453,6 @@ pub fn process_key_event(
         }
         "s" if exact(KeyModifiers::LOGO_CTRL_SHIFT) => {
             state.screenshot.request(crate::ui::screenshot::ScreenshotMode::Screen);
-            needs_relayout = false;
-        }
-        "l" if exact(KeyModifiers::LOGO_SHIFT) => {
-            state.lockscreen.lock();
             needs_relayout = false;
         }
         "xf86audioplay" | "xf86audiopause" if exact(KeyModifiers::NONE) => {
@@ -531,16 +469,6 @@ pub fn process_key_event(
         }
         "xf86audiostop" if exact(KeyModifiers::NONE) => {
             crate::wayland::mpris::dispatch_mpris_async("Stop");
-            needs_relayout = false;
-        }
-        "f9" if exact(KeyModifiers::LOGO) => {
-            state.night_light.toggle();
-            crate::signal_status_refresh(&state.status_refresh);
-            needs_relayout = false;
-        }
-        "g" if exact(KeyModifiers::LOGO) => {
-            let [ow, oh] = state.output_size;
-            state.tag_grid.toggle(state.active_tags, ow, oh);
             needs_relayout = false;
         }
         "period" if exact(KeyModifiers::LOGO) => {
@@ -561,7 +489,6 @@ pub fn process_key_event(
         }
         "t" if exact(KeyModifiers::LOGO) => {
             state.tablet_confined = !state.tablet_confined;
-            crate::telemetry::inc("feature.wm.tablet_confinement_toggle");
             needs_relayout = false;
         }
         "v" if exact(KeyModifiers::LOGO) => {
@@ -586,19 +513,12 @@ pub fn process_key_event(
             run_shell("firefox");
             needs_relayout = false;
         }
-        "grave" if exact(KeyModifiers::LOGO) => {
-            toggle_scratchpad(state, observer);
-        }
-        "grave" if exact(KeyModifiers::LOGO_SHIFT) => {
-            push_focused_to_scratchpad(state, observer);
-        }
         "backspace" if exact(KeyModifiers::LOGO) => {
             let [ow, oh] = state.output_size;
             if state.sysmenu.visible {
                 state.sysmenu.hide();
             } else {
                 state.sysmenu.open_system(ow, oh);
-                crate::telemetry::inc("feature.overlay.sysmenu.open");
             }
             needs_relayout = false;
         }
@@ -614,9 +534,6 @@ pub fn process_key_event(
         "return" | "enter" if exact(KeyModifiers::LOGO_SHIFT) => {
             log::info!("Keybinding Super+Shift+Return: toggling native Spotlight launcher");
             state.spotlight.toggle();
-            if state.spotlight.visible {
-                crate::telemetry::inc("feature.overlay.spotlight.open");
-            }
             needs_relayout = false;
         }
         "j" if exact(KeyModifiers::LOGO) => {
@@ -695,21 +612,6 @@ pub fn process_key_event(
         }
         "b" if exact(KeyModifiers::LOGO) => {
             state.bar.visible = !state.bar.visible;
-            crate::telemetry::inc("feature.wm.bar_toggle");
-        }
-        "comma" | "," | "less" | "<" if exact(KeyModifiers::LOGO) => {
-            focus_monitor(state, observer, -1);
-            needs_relayout = false;
-        }
-        "period" | "." | "greater" | ">" if exact(KeyModifiers::LOGO) => {
-            focus_monitor(state, observer, 1);
-            needs_relayout = false;
-        }
-        "comma" | "," | "less" | "<" if exact(KeyModifiers::LOGO_SHIFT) => {
-            tag_monitor(state, observer, -1);
-        }
-        "period" | "." | "greater" | ">" if exact(KeyModifiers::LOGO_SHIFT) => {
-            tag_monitor(state, observer, 1);
         }
         "tab" if exact(KeyModifiers::LOGO) => {
             toggle_scratchpad(state, observer);
@@ -756,29 +658,10 @@ pub fn process_key_event(
         }
         _ => return false,
     }
-    crate::telemetry::inc(&format_keybind_metric(modifiers, &key));
     if needs_relayout {
         recompute(state);
     }
     true
-}
-
-fn format_keybind_metric(modifiers: KeyModifiers, key: &str) -> String {
-    let mut parts = Vec::with_capacity(5);
-    if (modifiers.0 & KeyModifiers::LOGO.0) != 0 {
-        parts.push("super");
-    }
-    if (modifiers.0 & KeyModifiers::CTRL.0) != 0 {
-        parts.push("ctrl");
-    }
-    if (modifiers.0 & KeyModifiers::SHIFT.0) != 0 {
-        parts.push("shift");
-    }
-    if (modifiers.0 & KeyModifiers::ALT.0) != 0 {
-        parts.push("alt");
-    }
-    parts.push(key);
-    format!("feature.keybind.{}", parts.join("+"))
 }
 
 fn show_scratchpad_window(state: &mut ShellState, observer: &Arc<ObserverHub>, idx: usize) {
@@ -809,8 +692,6 @@ fn show_scratchpad_window(state: &mut ShellState, observer: &Arc<ObserverHub>, i
 }
 
 fn toggle_scratchpad(state: &mut ShellState, observer: &Arc<ObserverHub>) {
-    crate::telemetry::inc("feature.wm.scratchpad_toggle");
-
     if let Some(active_id) = state.scratchpad_active {
         if let Some(cur_idx) = state
             .windows
@@ -968,89 +849,6 @@ fn toggle_focus_float(state: &mut ShellState, observer: &Arc<ObserverHub>) {
     }
 }
 
-fn focus_monitor(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
-    if state.outputs.len() <= 1 {
-        return;
-    }
-    let current = state
-        .outputs
-        .iter()
-        .position(|out| out.name == state.output)
-        .unwrap_or(0) as isize;
-    let next_idx = (current + step).rem_euclid(state.outputs.len() as isize) as usize;
-    let next_out = state.outputs[next_idx].clone();
-    state.output = next_out.name.clone();
-    state.output_size = [next_out.rect[2].max(1), next_out.rect[3].max(1)];
-    let primary_name = &state.outputs[0].name;
-    let target = state
-        .focus_stack
-        .iter()
-        .copied()
-        .find(|id| {
-            state.windows.iter().any(|w| {
-                w.id == *id
-                    && is_window_visible(w.tag, state.active_tags)
-                    && effective_window_output(&w.output_name, primary_name) == next_out.name
-            })
-        })
-        .or_else(|| {
-            state
-                .windows
-                .iter()
-                .find(|w| {
-                    is_window_visible(w.tag, state.active_tags)
-                        && effective_window_output(&w.output_name, primary_name) == next_out.name
-                })
-                .map(|w| w.id)
-        });
-    if let Some(id) = target {
-        update_focus(state, observer, Some(id));
-    } else {
-        update_focus(state, observer, None);
-    }
-}
-
-fn tag_monitor(state: &mut ShellState, observer: &Arc<ObserverHub>, step: isize) {
-    if state.outputs.len() <= 1 || state.focused_id == 0 {
-        return;
-    }
-    let Some(win_pos) = state.windows.iter().position(|w| w.id == state.focused_id) else {
-        return;
-    };
-    let primary_name = state.outputs[0].name.clone();
-    let cur_name = effective_window_output(&state.windows[win_pos].output_name, &primary_name);
-    let current = state
-        .outputs
-        .iter()
-        .position(|out| out.name == cur_name)
-        .unwrap_or(0) as isize;
-    let next_idx = (current + step).rem_euclid(state.outputs.len() as isize) as usize;
-    let next_out = state.outputs[next_idx].clone();
-    state.windows[win_pos].output_name = next_out.name.clone();
-    if let Some(fg) = state.windows[win_pos].floating_geometry {
-        let w = fg[2].min(next_out.rect[2].max(1));
-        let h = fg[3].min(next_out.rect[3].max(1));
-        state.windows[win_pos].floating_geometry = Some([
-            next_out.rect[0] + (next_out.rect[2] - w) / 2,
-            next_out.rect[1] + (next_out.rect[3] - h) / 2,
-            w,
-            h,
-        ]);
-    }
-    state.output = next_out.name;
-    state.output_size = [next_out.rect[2].max(1), next_out.rect[3].max(1)];
-    recompute_current_layout(state);
-    update_focus(state, observer, Some(state.focused_id));
-}
-
-fn effective_window_output<'a>(window_output: &'a str, primary_name: &'a str) -> &'a str {
-    if window_output.is_empty() {
-        primary_name
-    } else {
-        window_output
-    }
-}
-
 pub fn execute_sysmenu_action(
     state: &mut ShellState,
     observer: &Arc<ObserverHub>,
@@ -1074,7 +872,6 @@ pub fn execute_sysmenu_action(
         "spotlight" => {
             state.spotlight.show();
             let _ = state.spotlight.query("", &state.windows);
-            crate::telemetry::inc("feature.overlay.spotlight.open");
             false
         }
         "screenshot-region" => {
@@ -1089,37 +886,7 @@ pub fn execute_sysmenu_action(
             state.bar.visible = !state.bar.visible;
             true
         }
-        "toggle-gamemode" => {
-            let enabling = state.power_mode != "game";
-            if !enabling {
-                crate::power::resume_clients(&state.paused_pids);
-                state.paused_pids.clear();
-                state.power_mode = "normal".to_string();
-            } else {
-                state.power_mode = "game".to_string();
-                let to_pause: Vec<i32> = state
-                    .background_pids
-                    .iter()
-                    .copied()
-                    .filter(|p| !state.paused_pids.contains(p))
-                    .collect();
-                if !to_pause.is_empty() {
-                    crate::power::pause_clients(&to_pause);
-                    state.paused_pids.extend(to_pause);
-                }
-            }
-            observer.broadcast(TwmEvent::GameModeChanged {
-                active: enabling,
-                reason: "sysmenu".to_string(),
-                scanout: if state.direct_scanout {
-                    "direct_kms".to_string()
-                } else {
-                    "composited".to_string()
-                },
-                direct_scanout: state.direct_scanout,
-            });
-            false
-        }
+        "toggle-gamemode" => crate::power::toggle_game_mode(state, observer, "sysmenu"),
         "clipmenu" => {
             let [ow, oh] = state.output_size;
             state.clipboard.open(false, ow, oh);
@@ -1155,14 +922,6 @@ fn spawn_shell_command(
     command: &str,
     status_refresh: Option<&Arc<(std::sync::Mutex<crate::StatusControl>, std::sync::Condvar)>>,
 ) {
-    let cmd_tag = command
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.rsplit('/').next())
-        .map(|s| s.trim_matches('"'))
-        .filter(|s| !s.is_empty() && *s != "if")
-        .unwrap_or("shell");
-    crate::telemetry::inc(&format!("feature.spawn.{cmd_tag}"));
     let wake = status_refresh.map(Arc::clone);
     let needs_shell = command.bytes().any(|b| {
         matches!(
@@ -1189,23 +948,8 @@ fn spawn_shell_command(
     };
     match spawn_result {
         Ok(mut child) => {
-            let cmd_owned = command.to_string();
             std::thread::spawn(move || {
-                match child.wait() {
-                    Ok(status) if !status.success() => {
-                        crate::telemetry::record_error(
-                            "spawn_nonzero_exit",
-                            &format!("{cmd_owned} exited with {status}"),
-                        );
-                    }
-                    Err(e) => {
-                        crate::telemetry::record_error(
-                            "spawn_wait_error",
-                            &format!("{cmd_owned}: {e}"),
-                        );
-                    }
-                    _ => {}
-                }
+                let _ = child.wait();
                 if let Some(wake) = wake {
                     crate::signal_status_refresh(&wake);
                 }
@@ -1213,7 +957,6 @@ fn spawn_shell_command(
         }
         Err(error) => {
             log::warn!("Could not run key binding command {command:?}: {error}");
-            crate::telemetry::record_error("spawn_failed", &format!("{command}: {error}"));
         }
     }
 }
@@ -1519,41 +1262,6 @@ mod tests {
             "equal",
             KeyModifiers::LOGO_SHIFT
         ));
-
-        // Multi-monitor focus & tag move
-        state.output = "DP-1".into();
-        state.outputs = vec![
-            crate::OutputLayoutInfo {
-                name: "DP-1".into(),
-                rect: [0, 0, 1920, 1080],
-                work_area: None,
-            },
-            crate::OutputLayoutInfo {
-                name: "HDMI-A-1".into(),
-                rect: [1920, 0, 1280, 1024],
-                work_area: None,
-            },
-        ];
-        state.windows[0].output_name = "DP-1".into();
-        state.windows[1].output_name = "HDMI-A-1".into();
-        state.focused_id = 1;
-
-        assert!(process_key_event(
-            &mut state,
-            &observer,
-            "period",
-            KeyModifiers::LOGO_SHIFT
-        ));
-        assert_eq!(state.windows[0].output_name, "HDMI-A-1");
-        assert_eq!(state.output, "HDMI-A-1");
-
-        assert!(process_key_event(
-            &mut state,
-            &observer,
-            "comma",
-            KeyModifiers::LOGO
-        ));
-        assert_eq!(state.output, "DP-1");
     }
 
     #[test]
@@ -1862,14 +1570,40 @@ mod tests {
         assert!(state.sysmenu.visible);
         assert!(!state.lockscreen.locked);
 
-        // Toggle Status Bar and Toggle Game Mode are not in sysmenu.
+        // Toggle Status Bar is not in sysmenu; Toggle Game Mode is present.
         assert!(!state.sysmenu.items.iter().any(|i| i.id == "toggle-bar"));
-        assert!(!state.sysmenu.items.iter().any(|i| i.id == "toggle-gamemode"));
+        assert!(state.sysmenu.items.iter().any(|i| i.id == "toggle-gamemode"));
 
         // Screen Off is present and triggers pending DPMS off.
         assert!(state.sysmenu.items.iter().any(|i| i.id == "screen-off"));
         execute_sysmenu_action(&mut state, &observer, "screen-off");
         assert!(state.idle.dpms_off);
         assert!(state.idle.pending_dpms_off);
+    }
+
+    #[test]
+    fn sysmenu_toggle_gamemode_applies_to_focused_window() {
+        let (mut state, observer) = state_with_windows();
+        let focused = state.focused_id;
+        assert_ne!(focused, 0);
+        assert!(!state.windows.iter().find(|w| w.id == focused).unwrap().fullscreen);
+
+        // Enabling game mode fullscreens focused window and marks it as the game window.
+        let layout_changed = execute_sysmenu_action(&mut state, &observer, "toggle-gamemode");
+        assert!(layout_changed);
+        assert_eq!(state.power_mode, "game");
+        assert!(state.direct_scanout);
+        assert_eq!(state.game_window_id, Some(focused));
+        assert!(state.game_window_auto_fs);
+        assert!(state.windows.iter().find(|w| w.id == focused).unwrap().fullscreen);
+
+        // Disabling game mode restores desktop power mode, scanout, and fullscreen state.
+        let layout_changed = execute_sysmenu_action(&mut state, &observer, "toggle-gamemode");
+        assert!(layout_changed);
+        assert_eq!(state.power_mode, "desktop");
+        assert!(!state.direct_scanout);
+        assert_eq!(state.game_window_id, None);
+        assert!(!state.game_window_auto_fs);
+        assert!(!state.windows.iter().find(|w| w.id == focused).unwrap().fullscreen);
     }
 }

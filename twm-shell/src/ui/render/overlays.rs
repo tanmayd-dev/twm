@@ -1145,86 +1145,6 @@ pub(super) fn rasterize_bt_popup(
     }
 }
 
-fn draw_tag_icon(buf: &mut [u8], size: (u32, u32), idx: usize, x: i32, y: i32, color: [u8; 4]) {
-    // 8x8 pixel icons for tags 6..9 (indices 5..=8)
-    let rows: [u8; 8] = match idx {
-        5 => [0x7e, 0xff, 0xff, 0xff, 0x7e, 0x18, 0x10, 0x00], // Chat bubble
-        6 => [0x1e, 0x12, 0x12, 0x12, 0x72, 0xf6, 0x60, 0x00], // Music note
-        7 => [0x3c, 0x5a, 0x81, 0xff, 0x81, 0x5a, 0x3c, 0x00], // Web globe
-        _ => [0x00, 0x7e, 0xdb, 0xff, 0xff, 0xa5, 0x00, 0x00], // Gamepad
-    };
-    for (ry, bits) in rows.iter().enumerate() {
-        for rx in 0..8 {
-            if (bits & (0x80 >> rx)) != 0 {
-                fill_rect(buf, size, [x + rx, y + ry as i32, 1, 1], color);
-            }
-        }
-    }
-}
-
-pub(super) fn rasterize_tag_grid(
-    buf: &mut [u8],
-    bw: i32,
-    bh: i32,
-    pad: i32,
-    state: &crate::ShellState,
-) {
-    let size = (bw as u32, bh as u32);
-    let [gx, gy, w, h] = state.tag_grid.geometry;
-    let panel_rect = [pad, pad, w, h];
-    draw_soft_shadow(buf, size, panel_rect, 10.0, pad, 62);
-    fill_rounded_rect(buf, size, panel_rect, 10.0, [0x24, 0x25, 0x1f, 0xf8]);
-    stroke_rounded_rect(buf, size, panel_rect, 10.0, 1.0, [0x50, 0x4f, 0x43, 0xf0]);
-    draw_top_specular(buf, size, panel_rect, 10.0, 24);
-
-    draw_text(buf, size, "WORKSPACES (1-5 FREE / 6-9 DEDICATED)", pad + 18, pad + 14, 1, [0xa6, 0xe2, 0x2e, 0xff]);
-
-    let indicators = state.bar.tag_indicators(state.active_tags, &state.windows);
-    for (idx, ind) in indicators.iter().enumerate() {
-        let [cx, cy, cw, ch] = state.tag_grid.cell_rect(idx);
-        let lx = pad + (cx - gx);
-        let ly = pad + (cy - gy);
-        let selected = idx == state.tag_grid.selected_index;
-        let bg = if selected {
-            [0x2b, 0x3b, 0x40, 0xff]
-        } else if ind.active {
-            [0x36, 0x3a, 0x28, 0xff]
-        } else {
-            [0x1c, 0x1d, 0x18, 0xff]
-        };
-        let border = if selected {
-            [0x66, 0xd9, 0xef, 0xff]
-        } else if ind.active {
-            [0xa6, 0xe2, 0x2e, 0xd0]
-        } else {
-            [0x42, 0x41, 0x37, 0xff]
-        };
-        fill_rounded_rect(buf, size, [lx, ly, cw, ch], 7.0, bg);
-        stroke_rounded_rect(buf, size, [lx, ly, cw, ch], 7.0, 1.5, border);
-
-        let label = crate::config::TAG_GRID_LABELS.get(idx).copied().unwrap_or("?");
-        if idx >= 5 {
-            draw_tag_icon(buf, size, idx, lx + 12, ly + 11, [0x66, 0xd9, 0xef, 0xff]);
-            draw_text(buf, size, label, lx + 26, ly + 12, 1, [0xf8, 0xf8, 0xf2, 0xff]);
-        } else {
-            draw_text(buf, size, label, lx + 10, ly + 12, 1, [0xf8, 0xf8, 0xf2, 0xff]);
-        }
-
-        let win_count = state.windows.iter().filter(|win| (win.tag & (1u32 << idx)) != 0).count();
-        let count_str = if win_count == 0 {
-            "empty".to_string()
-        } else if win_count == 1 {
-            "1 win".to_string()
-        } else {
-            format!("{win_count} wins")
-        };
-        let sub_fg = if win_count > 0 { [0x66, 0xd9, 0xef, 0xff] } else { [0x75, 0x71, 0x5e, 0xff] };
-        draw_text(buf, size, &count_str, lx + 10, ly + 34, 1, sub_fg);
-    }
-
-    draw_text(buf, size, "Arrows / D-Pad: move   Enter / B: switch   Esc: close", pad + 18, pad + h - 18, 1, [0x75, 0x71, 0x5e, 0xff]);
-}
-
 pub(super) fn rasterize_emoji(
     buf: &mut [u8],
     bw: i32,
@@ -1442,55 +1362,40 @@ pub(super) fn rasterize_screenshot_overlay(
     let size = (bw as u32, bh as u32);
     let shot = &state.screenshot;
     let hl = shot.active_highlight_rect();
-    let expected = (bw.max(0) as usize) * (bh.max(0) as usize) * 4;
-    let has_frozen = shot.frozen_w as i32 == bw
-        && shot.frozen_h as i32 == bh
-        && shot.frozen_rgba.len() >= expected;
-
-    if has_frozen {
-        for y in 0..bh.max(0) {
-            let row_off = y as usize * bw as usize * 4;
-            for x in 0..bw.max(0) {
-                let in_hl = hl.is_some_and(|[hx, hy, hw, hh]| {
-                    x >= hx && x < hx + hw && y >= hy && y < hy + hh
-                });
-                let off = row_off + x as usize * 4;
-                let r = shot.frozen_rgba[off];
-                let g = shot.frozen_rgba[off + 1];
-                let b = shot.frozen_rgba[off + 2];
-                if in_hl {
-                    buf[off] = r;
-                    buf[off + 1] = g;
-                    buf[off + 2] = b;
-                    buf[off + 3] = 255;
-                } else {
-                    buf[off] = (r as u16 * 12 / 25) as u8;
-                    buf[off + 1] = (g as u16 * 12 / 25) as u8;
-                    buf[off + 2] = (b as u16 * 12 / 25) as u8;
-                    buf[off + 3] = 255;
-                }
+    // Translucent dim over the live desktop so content underneath keeps moving.
+    // The highlighted region/window is left fully transparent.
+    for y in 0..bh.max(0) {
+        let row_off = y as usize * bw as usize * 4;
+        for x in 0..bw.max(0) {
+            let in_hl = hl.is_some_and(|[hx, hy, hw, hh]| {
+                x >= hx && x < hx + hw && y >= hy && y < hy + hh
+            });
+            let off = row_off + x as usize * 4;
+            if in_hl {
+                buf[off] = 0;
+                buf[off + 1] = 0;
+                buf[off + 2] = 0;
+                buf[off + 3] = 0;
+            } else {
+                // Premultiplied dark dim (~60% opacity)
+                buf[off] = 0x0a;
+                buf[off + 1] = 0x0b;
+                buf[off + 2] = 0x08;
+                buf[off + 3] = 0x99;
             }
-        }
-    } else {
-        // Fallback translucent dim when no frozen buffer is attached (e.g. unit tests)
-        for px in buf.as_chunks_mut::<4>().0 {
-            px[0] = 0x18;
-            px[1] = 0x19;
-            px[2] = 0x14;
-            px[3] = 0xb0;
         }
     }
 
-    let accent = match shot.mode {
-        Some(crate::ui::screenshot::ScreenshotMode::Window) => [0x66, 0xd9, 0xef, 0xff],
-        _ => [0xa6, 0xe2, 0x2e, 0xff],
+    let is_window_mode = shot.mode == Some(crate::ui::screenshot::ScreenshotMode::Window);
+    let accent = if is_window_mode {
+        [0x66, 0xd9, 0xef, 0xff]
+    } else {
+        [0xa6, 0xe2, 0x2e, 0xff]
     };
 
     if let Some([hx, hy, hw, hh]) = hl {
         stroke_rounded_rect(buf, size, [hx, hy, hw, hh], 0.0, 2.0, accent);
-        let badge = if shot.mode == Some(crate::ui::screenshot::ScreenshotMode::Window)
-            && !shot.hovered_label.is_empty()
-        {
+        let badge = if is_window_mode && !shot.hovered_label.is_empty() {
             shot.hovered_label.clone()
         } else {
             format!("{hw} x {hh}")
@@ -1503,19 +1408,6 @@ pub(super) fn rasterize_screenshot_overlay(
         stroke_rounded_rect(buf, size, [bx, by, tw, 22], 5.0, 1.0, accent);
         draw_text(buf, size, label, bx + 8, by + 7, 1, [0xf8, 0xf8, 0xf2, 0xff]);
     }
-
-    let hint = match shot.mode {
-        Some(crate::ui::screenshot::ScreenshotMode::Window) => {
-            "Click window or Enter to capture  |  Right-click / Esc to cancel"
-        }
-        _ => "Drag to select region  |  Right-click / Esc to cancel",
-    };
-    let hw = (hint.len() as i32 * 6 + 24).min(bw - 16).max(160);
-    let hx = ((bw - hw) / 2).max(8);
-    let hy = (bh - 42).max(8);
-    fill_rounded_rect(buf, size, [hx, hy, hw, 26], 6.0, [0x24, 0x25, 0x1f, 0xec]);
-    stroke_rounded_rect(buf, size, [hx, hy, hw, 26], 6.0, 1.0, accent);
-    draw_text(buf, size, hint, hx + 12, hy + 9, 1, [0xf8, 0xf8, 0xf2, 0xff]);
 }
 
 pub(super) fn rasterize_sysmenu(

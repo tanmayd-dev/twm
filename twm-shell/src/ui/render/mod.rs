@@ -429,22 +429,6 @@ pub(crate) fn render_foreground_overlays(
             );
         }
 
-        if state.tag_grid.visible {
-            let [_, _, tw, th] = state.tag_grid.geometry;
-            let mut key = hash_panel_key(tw, th);
-            key = hash_u32(key, state.tag_grid.selected_index as u32);
-            key = hash_u32(key, state.active_tags);
-            key = hash_u32(key, state.windows.len() as u32);
-            push_cached_overlay(
-                &mut elements,
-                renderer,
-                &mut caches.tag_grid,
-                state.tag_grid.geometry,
-                key,
-                |buf, w, h| rasterize_tag_grid(buf, w, h, SHADOW_PAD, state),
-            );
-        }
-
         if state.emoji.visible {
             let [_, _, ew, eh] = state.emoji.geometry;
             let mut key = hash_panel_key(ew, eh);
@@ -671,7 +655,6 @@ pub(crate) fn render_foreground_overlays(
         if !state.network_popup.visible { caches.network_popup = None; }
         if !state.bt_popup.visible { caches.bt_popup = None; }
         if !state.sysmon.visible { caches.sysmon_popup = None; }
-        if !state.tag_grid.visible { caches.tag_grid = None; }
         if !state.emoji.visible { caches.emoji = None; }
         if !state.clipboard.visible { caches.clipboard = None; }
         if !state.screenshot.active { caches.screenshot = None; }
@@ -987,12 +970,6 @@ pub fn render_frame_into(
     if state.sysmenu.visible {
         blit_padded_overlay(buffer, size, &mut overlay_scratch, state.sysmenu.geometry, |sub, bw, bh| {
             rasterize_sysmenu(sub, bw, bh, SHADOW_PAD, state, now);
-        });
-    }
-
-    if state.tag_grid.visible {
-        blit_padded_overlay(buffer, size, &mut overlay_scratch, state.tag_grid.geometry, |sub, bw, bh| {
-            rasterize_tag_grid(sub, bw, bh, SHADOW_PAD, state);
         });
     }
 

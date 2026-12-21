@@ -441,7 +441,6 @@ fn process_client_conn(
             return ClientStatus::HandedOff;
         }
 
-        let ipc_started = std::time::Instant::now();
         let mutates_visual_state = !matches!(
             request.method.as_str(),
             method::PING
@@ -455,21 +454,12 @@ fn process_client_conn(
                 | method::SNAPSHOT
                 | method::WAIT_FOR
                 | method::SPAWN
-                | method::TELEMETRY_STATUS
-                | method::TELEMETRY_FLUSH
         );
 
         let write_ok = if try_write_fast_response(&request, state, write_buf, &mut conn.stream) {
             true
         } else {
-            let method_name = request.method.clone();
             let response = dispatch_request(request, state, observer);
-            if let Err(ref err_resp) = response {
-                crate::telemetry::record_error(
-                    "ipc_error",
-                    &format!("{method_name}: {}", err_resp.error.message),
-                );
-            }
             if mutates_visual_state {
                 if let Ok(s) = state.lock() {
                     s.wake_compositor();
@@ -480,11 +470,6 @@ fn process_client_conn(
                 Err(err_resp) => write_response_buf(&mut conn.stream, write_buf, &err_resp).is_ok(),
             }
         };
-
-        crate::telemetry::record_latency_us(
-            "ipc.request",
-            ipc_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-        );
 
         if !write_ok {
             return ClientStatus::Close;
@@ -1166,11 +1151,6 @@ fn dispatch_request(
                             "visible": s.clipboard.visible,
                             "geometry": s.clipboard.geometry,
                             "selected_index": s.clipboard.selected_index,
-                        },
-                        "tag_grid": {
-                            "visible": s.tag_grid.visible,
-                            "geometry": s.tag_grid.geometry,
-                            "selected_index": s.tag_grid.selected_index,
                         },
                         "emoji": {
                             "visible": s.emoji.visible,
@@ -1893,13 +1873,6 @@ fn dispatch_request(
             }
         }
 
-        method::TELEMETRY_STATUS => Ok(Response::ok(id, crate::telemetry::status_json())),
-
-        method::TELEMETRY_FLUSH => {
-            let flushed = crate::telemetry::flush_now();
-            Ok(Response::ok(id, json!({ "success": true, "flushed": flushed })))
-        }
-
         method::SNAPSHOT => {
             let s = state.lock().map_err(|_| {
                 ErrorResponse::err(id.clone(), -32603, "Internal: state lock poisoned")
@@ -1934,7 +1907,6 @@ fn dispatch_request(
                 json!({"name": "osk", "visible": s.osk.visible, "geometry": s.osk.geometry, "selected_key": s.osk.selected_key}),
                 json!({"name": "sysmenu", "visible": s.sysmenu.visible, "geometry": s.sysmenu.geometry, "selected_index": s.sysmenu.selected_index, "selected_id": s.sysmenu.selected_id()}),
                 json!({"name": "clipboard", "visible": s.clipboard.visible, "geometry": s.clipboard.geometry, "selected_index": s.clipboard.selected_index}),
-                json!({"name": "tag_grid", "visible": s.tag_grid.visible, "geometry": s.tag_grid.geometry, "selected_index": s.tag_grid.selected_index}),
                 json!({"name": "emoji", "visible": s.emoji.visible, "geometry": s.emoji.geometry, "selected_index": s.emoji.selected_index}),
                 json!({"name": "volume_popup", "visible": s.volume_popup.visible, "geometry": s.volume_popup.geometry}),
                 json!({"name": "brightness_popup", "visible": s.brightness_popup.visible, "geometry": s.brightness_popup.geometry}),
@@ -2060,23 +2032,6 @@ fn dispatch_request(
                         _ => {}
                     }
                     (false, s.clipboard.visible)
-                }
-                "tag_grid" | "tag-grid" => {
-                    match op {
-                        "show" => {
-                            if !s.tag_grid.visible {
-                                let active = s.active_tags;
-                                s.tag_grid.toggle(active, ow, oh);
-                            }
-                        }
-                        "hide" => s.tag_grid.hide(),
-                        "toggle" => {
-                            let active = s.active_tags;
-                            s.tag_grid.toggle(active, ow, oh);
-                        }
-                        _ => {}
-                    }
-                    (false, s.tag_grid.visible)
                 }
                 "emoji" => {
                     match op {
@@ -2358,7 +2313,6 @@ fn dispatch_request(
                                 "osk" => Some(s.osk.visible),
                                 "sysmenu" => Some(s.sysmenu.visible),
                                 "clipboard" => Some(s.clipboard.visible),
-                                "tag_grid" | "tag-grid" => Some(s.tag_grid.visible),
                                 "emoji" => Some(s.emoji.visible),
                                 "volume_popup" | "volume" => Some(s.volume_popup.visible),
                                 "brightness_popup" | "brightness" => Some(s.brightness_popup.visible),

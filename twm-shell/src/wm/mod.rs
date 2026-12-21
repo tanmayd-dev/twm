@@ -262,109 +262,27 @@ fn apply_layout_indices(
     }
 }
 
-/// Recompute geometries using the active output size(s), layer-shell exclusive
-/// zones, and bar visibility in `ShellState`.
+/// Recompute geometries using the primary output size, layer-shell exclusive
+/// zone, and bar visibility in `ShellState`.
 pub fn recompute_current_layout(state: &mut ShellState) {
     let bar_h = state.effective_bar_height();
-    if state.outputs.len() <= 1 {
-        let rect = state
-            .outputs
-            .first()
-            .map(|o| o.rect)
-            .unwrap_or_else(|| state.output_geometry());
-        let work_area = state
-            .outputs
-            .first()
-            .and_then(|o| o.work_area)
-            .or(state.work_area);
-        let (area, eff_bar) = layout_area_for(rect, work_area, bar_h);
-        recompute_layout(state, area, eff_bar);
-        for w in state.windows.iter_mut() {
-            if w.visible && w.fullscreen {
-                w.geometry = rect;
-            }
-        }
-        return;
-    }
-
-    let now = std::time::Instant::now();
-    let previous_geometries: Vec<(u32, [i32; 4])> = state
-        .windows
-        .iter()
-        .map(|window| (window.id, state.animated_geometry(window, now)))
-        .collect();
-    let layout_kind: LayoutKind = state.layout.parse().unwrap_or(LayoutKind::Tile);
-
+    let rect = state
+        .outputs
+        .first()
+        .map(|o| o.rect)
+        .unwrap_or_else(|| state.output_geometry());
+    let work_area = state
+        .outputs
+        .first()
+        .and_then(|o| o.work_area)
+        .or(state.work_area);
+    let (area, eff_bar) = layout_area_for(rect, work_area, bar_h);
+    recompute_layout(state, area, eff_bar);
     for w in state.windows.iter_mut() {
-        w.visible = is_entry_visible(w, state.active_tags);
-    }
-
-    let num_outputs = state.outputs.len();
-    let mut any_visible = false;
-    let mut indices = Vec::with_capacity(state.windows.len());
-
-    for out_idx in 0..num_outputs {
-        indices.clear();
-        {
-            let out = &state.outputs[out_idx];
-            let primary_name = &state.outputs[0].name;
-            let is_primary = &out.name == primary_name;
-            for (i, w) in state.windows.iter().enumerate() {
-                if !w.visible {
-                    continue;
-                }
-                let belongs = if w.output_name.is_empty()
-                    || !state.outputs.iter().any(|c| c.name == w.output_name)
-                {
-                    is_primary
-                } else {
-                    w.output_name == out.name
-                };
-                if belongs {
-                    indices.push(i);
-                }
-            }
-        }
-
-        if indices.is_empty() {
-            continue;
-        }
-        any_visible = true;
-        let out_rect = state.outputs[out_idx].rect;
-        let out_work_area = state.outputs[out_idx].work_area;
-        let out_bar_h = if out_idx == 0 { bar_h } else { 0 };
-        let (area, eff_bar) = layout_area_for(out_rect, out_work_area, out_bar_h);
-        apply_layout_indices(
-            layout_kind,
-            &mut state.windows,
-            &indices,
-            area,
-            eff_bar,
-            state.mfact,
-            state.nmaster,
-            crate::config::GAPS_INNER,
-            crate::config::GAPS_OUTER,
-        );
-        for &i in &indices {
-            if state.windows[i].fullscreen {
-                state.windows[i].geometry = out_rect;
-            }
+        if w.visible && w.fullscreen {
+            w.geometry = rect;
         }
     }
-
-    if !any_visible {
-        state.pending_configures = true;
-        state.animation_from.clear();
-        state.animation_started = None;
-        return;
-    }
-
-    finish_layout_animation(state, &previous_geometries, now);
-    crate::telemetry::set_active_layout(&state.layout);
-    crate::telemetry::record_latency_us(
-        "wm.recompute_layout",
-        now.elapsed().as_micros().min(u64::MAX as u128) as u64,
-    );
 }
 
 fn finish_layout_animation(
@@ -441,11 +359,6 @@ pub fn recompute_layout(state: &mut ShellState, output_geometry: [i32; 4], bar_h
     );
 
     finish_layout_animation(state, &previous_geometries, now);
-    crate::telemetry::set_active_layout(&state.layout);
-    crate::telemetry::record_latency_us(
-        "wm.recompute_layout",
-        now.elapsed().as_micros().min(u64::MAX as u128) as u64,
-    );
 }
 
 #[cfg(test)]
@@ -553,29 +466,6 @@ mod tests {
             [100 + bw, 200 + bw, 800 - 2 * bw, 600 - 2 * bw]
         );
         assert_eq!(client_geometry(slot, true), slot);
-    }
-
-    #[test]
-    fn multi_output_layout_partitions_windows_by_output() {
-        let mut s = make_test_state();
-        s.windows[0].output_name = "DP-1".into();
-        s.windows[1].tag = 1;
-        s.windows[1].output_name = "HDMI-A-1".into();
-        s.outputs = vec![
-            crate::OutputLayoutInfo {
-                name: "DP-1".into(),
-                rect: [0, 0, 1920, 1080],
-                work_area: None,
-            },
-            crate::OutputLayoutInfo {
-                name: "HDMI-A-1".into(),
-                rect: [1920, 0, 1280, 1024],
-                work_area: None,
-            },
-        ];
-        recompute_current_layout(&mut s);
-        assert_eq!(s.windows[0].geometry, [0, 24, 1920, 1056]);
-        assert_eq!(s.windows[1].geometry, [1920, 0, 1280, 1024]);
     }
 
     #[test]

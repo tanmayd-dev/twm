@@ -81,7 +81,6 @@ pub(super) fn process_keyboard_key(
                         || shell.sysmenu.visible
                         || shell.clipboard.visible
                         || shell.emoji.visible
-                        || shell.tag_grid.visible
                         || shell.lockscreen.locked
                 });
             let name = match symbol.raw() {
@@ -667,14 +666,6 @@ pub(super) fn forward_gesture_pinch_end<B: InputBackend>(
     state: &mut WaylandState,
     event: B::GesturePinchEndEvent,
 ) {
-    if !event.cancelled() && state.pinch_fingers >= 3 && state.pinch_scale < 0.78 {
-        if let Ok(mut s) = state.shell_state.lock() {
-            let [ow, oh] = s.output_size;
-            let active = s.active_tags;
-            s.tag_grid.toggle(active, ow, oh);
-            state.needs_render = true;
-        }
-    }
     state.pinch_fingers = 0;
     state.pinch_scale = 1.0;
     if let Some(pointer) = state.seat.get_pointer() {

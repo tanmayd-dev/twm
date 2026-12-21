@@ -10,15 +10,16 @@ cargo test --workspace
 ```
 
 ## Proof-of-Work Verification Rules
-- **UI, layout, input, popup, or overlay changes:** Test against a real `twm --headless-gpu` (or live nested) session driven via `twmctl`, and attach PNG screenshots from `twmctl screenshot`.
-- **No fake green:** Verify `"source":"gpu"` in screenshot/record output when claiming GPU rendering proof (`"cpu_fallback"` is only valid for headless software rasterizer checks).
-- **Motion / animation / transition changes:** Attach an MP4 from `twmctl record --duration 2 --fps 10 --output /tmp/proof.mp4` verifying frames visually.
+- **Selective visual demos:** Only capture screenshots/recordings for critical UI, layout, or visual changes that warrant a full demo. Small tweaks, logic fixes, or config/catalog updates only need targeted tests and build/lint checks.
+- **No fake green:** When you do claim GPU rendering proof, verify `"source":"gpu"` in screenshot/record output (`"cpu_fallback"` is only valid for software rasterizer checks or during early startup before `gpu_backend_active` flips `true`).
+- **Motion / animation / transition changes:** When a demo is warranted, attach an MP4 from `twmctl record --duration 2 --fps 10 --output /tmp/proof.mp4` verifying frames visually.
 - **Performance / IPC / render changes:** Include before/after `twmctl metrics` (`p50`/`p95`/`p99`/`avg`) or `cargo bench` numbers. `twmctl metrics` is read-only unless `--sample` is passed.
 - **Exit codes matter:** `twmctl` now exits non-zero on JSON-RPC errors and `success: false`. Never ignore failing `twmctl` calls.
 
-## 6-Line Headless Smoke & Visual Proof Recipe
+## Headless Smoke & Visual Proof Recipe
+Pass a unique `--socket` when running alongside a live `twm` session (otherwise it collides with `wayland-twm`), and wait until `gpu_backend_active` is `true` before capturing a GPU screenshot:
 ```bash
-twm --headless-gpu --ipc-socket /tmp/twm-proof.sock & TWM_PID=$!
+twm --headless-gpu --socket wayland-twm-proof --ipc-socket /tmp/twm-proof.sock & TWM_PID=$!
 TWM_IPC_SOCKET=/tmp/twm-proof.sock twmctl wait-for idle --timeout-ms 5000
 TWM_IPC_SOCKET=/tmp/twm-proof.sock twmctl overlay sysmenu show
 TWM_IPC_SOCKET=/tmp/twm-proof.sock twmctl wait-for overlay sysmenu --visible true

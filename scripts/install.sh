@@ -10,7 +10,7 @@ portalsdir="$prefix/share/xdg-desktop-portal/portals"
 scriptsdir="$prefix/share/twm/scripts"
 
 cd "$root"
-cargo build --release --workspace
+cargo build --release -p twm-shell -p twm-ctl
 install -d "$bindir" "$sessionsdir" "$portalsdir" "$scriptsdir" "${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
 install -m 0755 target/release/twm "$bindir/twm"
 install -m 0755 target/release/twmctl "$bindir/twmctl"

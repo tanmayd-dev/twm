@@ -28,16 +28,6 @@ pub struct AppEntry {
     pub search_blob: &'static str,
 }
 
-pub const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
-    ("Foot Terminal", "foot", "Fast, lightweight Wayland terminal emulator"),
-    ("Zen Browser", "zen-browser", "Focused and extensible modern web browser"),
-    ("Files", "nautilus", "File manager and directory browser"),
-    ("Krita", "krita", "Digital painting and creative sketching studio"),
-    ("Steam", "steam", "Gaming platform and Proton runner"),
-    ("PineconeMC", "pineconemc", "Voxel game sandbox client"),
-    ("Htop", "foot -e htop", "Interactive system process viewer"),
-];
-
 include!(concat!(env!("OUT_DIR"), "/app_catalog.rs"));
 
 #[inline]
@@ -450,6 +440,8 @@ mod tests {
         assert_eq!(res[0].name, "4");
 
         let app_res = spot.query("foot", &[]);
-        assert!(app_res.iter().any(|c| c.name == "Foot Terminal"));
+        assert!(app_res
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case("foot") && c.exec.as_deref() == Some("foot")));
     }
 }

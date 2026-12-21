@@ -82,24 +82,6 @@ impl TwmEvent {
             TwmEvent::AnimationSettled => "animation_settled",
         }
     }
-
-    /// Static telemetry counter key (avoids `format!` allocation per broadcast).
-    pub fn metric_key(&self) -> &'static str {
-        match self {
-            TwmEvent::WindowMapped { .. } => "feature.event.window_mapped",
-            TwmEvent::WindowUnmapped { .. } => "feature.event.window_unmapped",
-            TwmEvent::TagChanged { .. } => "feature.event.tag_changed",
-            TwmEvent::FocusChanged { .. } => "feature.event.focus_changed",
-            TwmEvent::GameModeChanged { .. } => "feature.event.game_mode_changed",
-            TwmEvent::BatteryAlert { .. } => "feature.event.battery_alert",
-            TwmEvent::GamepadModeChanged { .. } => "feature.event.gamepad_mode_changed",
-            TwmEvent::TabletConfinementChanged { .. } => "feature.event.tablet_confinement_changed",
-            TwmEvent::OverlayChanged { .. } => "feature.event.overlay_changed",
-            TwmEvent::PopupChanged { .. } => "feature.event.popup_changed",
-            TwmEvent::NotificationAdded { .. } => "feature.event.notification_added",
-            TwmEvent::AnimationSettled => "feature.event.animation_settled",
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -139,26 +121,13 @@ impl ObserverHub {
     /// Removes senders whose receivers have been dropped (disconnected).
     /// Drops events for slow subscribers whose queues are full without removing them.
     pub fn broadcast(&self, event: TwmEvent) {
-        let name = event.name();
-        crate::telemetry::inc(event.metric_key());
         let shared = Arc::new(event);
         let mut senders = self.senders.lock().unwrap();
-        let mut dropped = 0u64;
         senders.retain(|tx| match tx.try_send(Arc::clone(&shared)) {
             Ok(_) => true,
-            Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                dropped += 1;
-                true
-            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => true,
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
         });
-        drop(senders);
-        if dropped > 0 {
-            crate::telemetry::record_error(
-                "observer_dropped",
-                &format!("Dropped {dropped} {name} event(s) for slow IPC subscriber"),
-            );
-        }
     }
 }
 

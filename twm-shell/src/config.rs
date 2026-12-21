@@ -151,9 +151,6 @@ pub const FREE_TAGS: u32 = 5;
 /// Human-readable tag names (index 0 → tag 1).
 pub const TAG_NAMES: [&str; NUM_TAGS] = ["1", "2", "3", "4", "5"];
 
-/// Descriptive labels for the Tag Grid Switcher (index 0 → tag 1).
-pub const TAG_GRID_LABELS: [&str; NUM_TAGS] = ["1", "2", "3", "4", "5"];
-
 // ---------------------------------------------------------------------------
 // IPC
 // ---------------------------------------------------------------------------

@@ -854,6 +854,15 @@ impl XwmHandler for WaylandState {
         let _ = window.set_mapped(true);
         self.x11_surfaces.insert(id, window);
 
+        if crate::power::is_game_app(&app_id_str) {
+            if let Some(pid) = entry.pid {
+                if let Ok(mut s) = self.shell_state.lock() {
+                    s.background_pids.retain(|&p| p != pid);
+                }
+            }
+            crate::power::start_game_detection(&app_id_str, &self.shell_state, &self.observer);
+        }
+
         self.observer.broadcast(TwmEvent::WindowMapped {
             id,
             title: entry.title,
@@ -885,7 +894,13 @@ impl XwmHandler for WaylandState {
             .map(|(&id, _)| id)
         {
             self.x11_surfaces.remove(&id);
+            let mut unmapped_game = false;
             if let Ok(mut s) = self.shell_state.lock() {
+                if let Some(w) = s.windows.iter().find(|w| w.id == id) {
+                    if crate::power::is_game_app(&w.app_id) || s.game_window_id == Some(id) {
+                        unmapped_game = true;
+                    }
+                }
                 s.windows.retain(|w| w.id != id);
                 let unswallowed = crate::wm::swallow::unswallow_on_close(&mut s, id);
                 crate::wm::remove_focus(&mut s.focus_stack, id);
@@ -893,6 +908,20 @@ impl XwmHandler for WaylandState {
                     crate::wm::update_focus(&mut s, &self.observer, unswallowed);
                 }
                 crate::wm::recompute_current_layout(&mut s);
+            }
+            if unmapped_game {
+                let remaining_games = self
+                    .shell_state
+                    .lock()
+                    .map(|s| s.windows.iter().any(|w| crate::power::is_game_app(&w.app_id)))
+                    .unwrap_or(false);
+                if !remaining_games {
+                    crate::power::stop_game_mode(
+                        &self.shell_state,
+                        &self.observer,
+                        "game_window_closed",
+                    );
+                }
             }
             self.observer.broadcast(TwmEvent::WindowUnmapped { id });
             self.sync_seat_focus();

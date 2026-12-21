@@ -217,6 +217,12 @@ pub(super) fn build_scene_elements_for_output(
                     }
                 }
                 shell.sync_ui_animations(frame_now);
+                shell.notifications.prune_expired(frame_now);
+                if !shell.notifications.items.is_empty() {
+                    shell
+                        .notifications
+                        .layout(width, crate::config::BAR_HEIGHT as i32);
+                }
                 let scale = shell.anim_scale();
                 let has_overlay = shell.ui_anim.has_any_visible_overlay(frame_now, scale)
                     || shell.volume_popup.visible
@@ -229,9 +235,9 @@ pub(super) fn build_scene_elements_for_output(
                     || shell.sysmon.visible
                     || shell.file_picker.visible
                     || shell.share_picker.visible
-                    || shell.tag_grid.visible
                     || shell.clipboard.visible
                     || shell.emoji.visible
+                    || shell.screenshot.active
                     || shell.lockscreen.locked
                     || shell.polkit_prompt.visible
                     || !shell.notifications.visible_items().is_empty();
@@ -451,72 +457,118 @@ pub(super) fn fulfill_native_screenshot(
     output_loc: (i32, i32),
     size: Size<i32, Physical>,
 ) {
-    let mode = state
+    let open_mode = state
         .shell_state
         .lock()
         .ok()
         .and_then(|mut s| s.screenshot.open_pending.take());
-    let Some(mode) = mode else {
-        return;
-    };
-    let elements = build_scene_elements_for_output(
-        renderer,
-        state,
-        target_output,
-        output_loc,
-        size.w,
-        size.h,
-        true,
-    );
-    let Ok((w, h, rgba)) = screencopy::capture_rgba_frame(renderer, size, &elements) else {
-        if let Ok(mut s) = state.shell_state.lock() {
-            s.notifications.push(
-                "twm Screenshot".into(),
-                0,
-                "Screenshot Failed".into(),
-                "GPU frame capture failed".into(),
-                crate::ui::notifications::NotificationUrgency::Critical,
-                3500,
-                std::time::Instant::now(),
-            );
-        }
-        return;
-    };
-    match mode {
-        crate::ui::screenshot::ScreenshotMode::Screen => {
-            let seq = state
-                .shell_state
-                .lock()
-                .ok()
-                .map(|mut s| {
-                    s.screenshot.capture_seq = s.screenshot.capture_seq.wrapping_add(1);
-                    s.screenshot.capture_seq
-                })
-                .unwrap_or(1);
-            crate::ui::screenshot::commit_capture_async(
-                std::sync::Arc::clone(&state.shell_state),
-                rgba,
-                w,
-                h,
-                [0, 0, w as i32, h as i32],
-                seq,
-            );
-        }
-        crate::ui::screenshot::ScreenshotMode::Region
-        | crate::ui::screenshot::ScreenshotMode::Window => {
-            let ptr = state.pointer_location;
-            if let Ok(mut s) = state.shell_state.lock() {
-                let wins = s.windows.clone();
-                s.screenshot.open_with_frame(
-                    mode,
+
+    if let Some(mode) = open_mode {
+        match mode {
+            crate::ui::screenshot::ScreenshotMode::Screen => {
+                let elements = build_scene_elements_for_output(
+                    renderer,
+                    state,
+                    target_output,
+                    output_loc,
+                    size.w,
+                    size.h,
+                    false,
+                );
+                let Ok((w, h, rgba)) = screencopy::capture_rgba_frame(renderer, size, &elements)
+                else {
+                    push_screenshot_failed_notif(state);
+                    return;
+                };
+                let seq = next_screenshot_seq(state);
+                crate::ui::screenshot::commit_capture_async(
+                    std::sync::Arc::clone(&state.shell_state),
+                    rgba,
                     w,
                     h,
-                    rgba,
-                    &wins,
-                    (ptr.x as i32, ptr.y as i32),
+                    [0, 0, w as i32, h as i32],
+                    seq,
                 );
             }
-            state.needs_render = true;
+            crate::ui::screenshot::ScreenshotMode::Region
+            | crate::ui::screenshot::ScreenshotMode::Window => {
+                let ptr = state.pointer_location;
+                if let Ok(mut s) = state.shell_state.lock() {
+                    let wins = s.windows.clone();
+                    s.screenshot.open_with_frame(
+                        mode,
+                        size.w.max(1) as u32,
+                        size.h.max(1) as u32,
+                        Vec::new(),
+                        &wins,
+                        (ptr.x as i32, ptr.y as i32),
+                    );
+                }
+                state.needs_render = true;
+            }
         }
+    }
+
+    let commit_rect = state.shell_state.lock().ok().and_then(|mut s| {
+        if s.screenshot.frozen_rgba.is_empty() {
+            let rect = s.screenshot.pending_commit.take()?;
+            let seq = s.screenshot.capture_seq;
+            s.screenshot.cancel();
+            Some((rect, seq))
+        } else {
+            None
+        }
+    });
+
+    if let Some((rect, seq)) = commit_rect {
+        let elements = build_scene_elements_for_output(
+            renderer,
+            state,
+            target_output,
+            output_loc,
+            size.w,
+            size.h,
+            false,
+        );
+        match screencopy::capture_rgba_frame(renderer, size, &elements) {
+            Ok((w, h, rgba)) => {
+                crate::ui::screenshot::commit_capture_async(
+                    std::sync::Arc::clone(&state.shell_state),
+                    rgba,
+                    w,
+                    h,
+                    rect,
+                    seq,
+                );
+            }
+            Err(_) => push_screenshot_failed_notif(state),
+        }
+        state.needs_render = true;
+    }
+}
+
+fn next_screenshot_seq(state: &WaylandState) -> u64 {
+    state
+        .shell_state
+        .lock()
+        .ok()
+        .map(|mut s| {
+            s.screenshot.capture_seq = s.screenshot.capture_seq.wrapping_add(1);
+            s.screenshot.capture_seq
+        })
+        .unwrap_or(1)
+}
+
+fn push_screenshot_failed_notif(state: &WaylandState) {
+    if let Ok(mut s) = state.shell_state.lock() {
+        s.notifications.push(
+            "twm Screenshot".into(),
+            0,
+            "Screenshot Failed".into(),
+            "GPU frame capture failed".into(),
+            crate::ui::notifications::NotificationUrgency::Critical,
+            3500,
+            std::time::Instant::now(),
+        );
     }
 }

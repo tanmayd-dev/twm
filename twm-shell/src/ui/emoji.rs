@@ -34,6 +34,7 @@ pub const EMOJI_CATALOG: &[EmojiEntry] = &[
     EmojiEntry { glyph: "👎", code: ":-1:", keywords: "thumbs down no dislike" },
     EmojiEntry { glyph: "😂", code: ":joy:", keywords: "laugh joy haha lol funny" },
     EmojiEntry { glyph: "😊", code: ":smile:", keywords: "smile happy blush" },
+    EmojiEntry { glyph: "🙃", code: ":upside_down_face:", keywords: "upside down smile smiley flip sarcastic" },
     EmojiEntry { glyph: "😎", code: ":sunglasses:", keywords: "cool sunglasses" },
     EmojiEntry { glyph: "🤔", code: ":thinking:", keywords: "think hmm wonder" },
     EmojiEntry { glyph: "😅", code: ":sweat_smile:", keywords: "sweat nervous whew" },

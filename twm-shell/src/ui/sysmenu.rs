@@ -140,6 +140,7 @@ impl SysMenuState {
             SysMenuItem::builtin("lock", "Lock Session", "Native PAM lockscreen"),
             SysMenuItem::builtin("screen-off", "Screen Off", "Turn display off until input"),
             SysMenuItem::builtin("toggle-night-light", "Toggle Night Light", "Warm 4000K display filter"),
+            SysMenuItem::builtin("toggle-gamemode", "Toggle Game Mode", "Fullscreen window & pause idle"),
             SysMenuItem::builtin("suspend", "Suspend (Sleep)", "Lock & suspend"),
             SysMenuItem::builtin("hibernate", "Hibernate", "Lock & hibernate"),
             SysMenuItem::builtin("reboot", "Reboot", "systemctl reboot"),
@@ -558,7 +559,8 @@ mod tests {
         let mut menu = SysMenuState::new(1920, 1080);
         menu.open_system(1920, 1080);
         let initial_len = menu.items.len();
-        assert_eq!(initial_len, 8);
+        assert_eq!(initial_len, 9);
+        assert!(menu.items.iter().any(|item| item.id == "toggle-gamemode"));
         // Removed entries stay available via their own actions/keybinds.
         for removed in [
             "spotlight",
@@ -566,7 +568,6 @@ mod tests {
             "screenshot-screen",
             "clipmenu",
             "toggle-bar",
-            "toggle-gamemode",
         ] {
             assert!(
                 !menu.items.iter().any(|item| item.id == removed),

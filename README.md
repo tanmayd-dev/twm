@@ -51,8 +51,7 @@ twm/
 │   └── modules/              # Modular user-overridable helper scripts
 ├── docs/
 │   ├── CONFIGURATION.md      # Complete map of compiled config locations
-│   ├── benchmark-before-after.html
-│   └── telemetry-data-summary.html
+│   └── benchmark-before-after.html
 └── tests/                    # Autonomous headless & IPC integration test suite
 ```
 

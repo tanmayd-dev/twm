@@ -46,6 +46,10 @@ pub struct GamepadState {
     pub hat_x_key: Option<u32>,
     #[serde(skip)]
     pub hat_y_key: Option<u32>,
+    #[serde(skip)]
+    pub select_held: bool,
+    #[serde(skip)]
+    pub start_held: bool,
 }
 
 impl Default for GamepadState {
@@ -68,6 +72,8 @@ impl GamepadState {
             connected_controllers: 0,
             hat_x_key: None,
             hat_y_key: None,
+            select_held: false,
+            start_held: false,
         }
     }
 }
@@ -142,25 +148,27 @@ pub fn process_gamepad_event(
     // Check BTN_MODE toggle (Guide / PS button)
     if is_mode_button(&key) {
         if is_press {
-            let next_mode = if state.gamepad_mode == "wm" {
-                "app"
-            } else {
-                "wm"
-            };
-            state.gamepad_mode = next_mode.to_string();
-            info!("Gamepad mode toggled: {}", state.gamepad_mode);
-            observer.broadcast(TwmEvent::GamepadModeChanged {
-                mode: state.gamepad_mode.clone(),
-            });
-
-            // If exiting WM mode, hide overlays
-            if state.gamepad_mode == "app" {
-                state.radial_menu.hide();
-                state.osk.hide();
-            }
-            sync_gamepad_bar_widget(state);
+            toggle_gamepad_mode(state, observer);
         }
         return Ok(());
+    }
+
+    // Track SELECT + START chord so controllers without a working PS/BTN_MODE
+    // button over Bluetooth can still toggle between AppMode and WmMode.
+    if is_select_button(&key) {
+        let was_held = state.gamepad.select_held;
+        state.gamepad.select_held = is_press;
+        if is_press && !was_held && state.gamepad.start_held {
+            toggle_gamepad_mode(state, observer);
+            return Ok(());
+        }
+    } else if is_start_button(&key) {
+        let was_held = state.gamepad.start_held;
+        state.gamepad.start_held = is_press;
+        if is_press && !was_held && state.gamepad.select_held {
+            toggle_gamepad_mode(state, observer);
+            return Ok(());
+        }
     }
 
     // In AppMode, pass through (do not process WM shortcuts)
@@ -293,16 +301,9 @@ pub fn process_gamepad_event(
             }
         }
 
-        // BTN_EAST (B / Circle): Enter (handled in WaylandState; also submits Spotlight or Tag Grid)
+        // BTN_EAST (B / Circle): Enter (handled in WaylandState; also submits Spotlight)
         "BTN_EAST" | "B" | "CIRCLE" | "BTN_B" => {
-            if is_press && state.tag_grid.visible {
-                let mask = state.tag_grid.selected_tag_mask();
-                state.tag_grid.hide();
-                state.active_tags = mask;
-                crate::wm::recompute_current_layout(state);
-                update_focus(state, observer, None);
-                state.pending_configures = true;
-            } else if is_press && state.spotlight.visible {
+            if is_press && state.spotlight.visible {
                 crate::input::process_key_event(
                     state,
                     observer,
@@ -374,8 +375,36 @@ pub fn process_gamepad_event(
     Ok(())
 }
 
+fn toggle_gamepad_mode(state: &mut ShellState, observer: &Arc<ObserverHub>) {
+    let next_mode = if state.gamepad_mode == "wm" {
+        "app"
+    } else {
+        "wm"
+    };
+    state.gamepad_mode = next_mode.to_string();
+    info!("Gamepad mode toggled: {}", state.gamepad_mode);
+    observer.broadcast(TwmEvent::GamepadModeChanged {
+        mode: state.gamepad_mode.clone(),
+    });
+
+    // If exiting WM mode, hide overlays
+    if state.gamepad_mode == "app" {
+        state.radial_menu.hide();
+        state.osk.hide();
+    }
+    sync_gamepad_bar_widget(state);
+}
+
 fn is_mode_button(key: &str) -> bool {
     matches!(key, "BTN_MODE" | "MODE" | "GUIDE" | "PS" | "BTN_GUIDE")
+}
+
+fn is_select_button(key: &str) -> bool {
+    matches!(key, "BTN_SELECT" | "SELECT" | "SHARE" | "BACK")
+}
+
+fn is_start_button(key: &str) -> bool {
+    matches!(key, "BTN_START" | "START" | "OPTIONS")
 }
 
 fn cycle_workspace(state: &mut ShellState, observer: &Arc<ObserverHub>, delta: i32) {
@@ -409,9 +438,7 @@ fn handle_dpad_nav(
     d_row: i32,
     d_col: i32,
 ) {
-    if state.tag_grid.visible {
-        state.tag_grid.move_dir(d_col, d_row);
-    } else if state.osk.visible {
+    if state.osk.visible {
         state.osk.navigate(d_row, d_col);
     }
 }
@@ -495,6 +522,32 @@ mod tests {
 
         // Toggle BTN_MODE -> AppMode
         process_gamepad_event(&mut state, &obs, "BTN_MODE", 1.0).unwrap();
+        assert_eq!(state.gamepad_mode, "app");
+    }
+
+    #[test]
+    fn test_select_start_chord_toggles_gamepad_mode() {
+        let mut state = ShellState::new();
+        let obs = Arc::new(ObserverHub::new());
+        assert_eq!(state.gamepad_mode, "app");
+
+        // Pressing SELECT alone stays in app mode
+        process_gamepad_event(&mut state, &obs, "BTN_SELECT", 1.0).unwrap();
+        assert_eq!(state.gamepad_mode, "app");
+
+        // Pressing START while SELECT is held toggles to wm mode
+        process_gamepad_event(&mut state, &obs, "BTN_START", 1.0).unwrap();
+        assert_eq!(state.gamepad_mode, "wm");
+
+        // Release both
+        process_gamepad_event(&mut state, &obs, "BTN_START", 0.0).unwrap();
+        process_gamepad_event(&mut state, &obs, "BTN_SELECT", 0.0).unwrap();
+        assert_eq!(state.gamepad_mode, "wm");
+
+        // Reverse order (START then SELECT) toggles back to app mode
+        process_gamepad_event(&mut state, &obs, "BTN_START", 1.0).unwrap();
+        assert_eq!(state.gamepad_mode, "wm");
+        process_gamepad_event(&mut state, &obs, "BTN_SELECT", 1.0).unwrap();
         assert_eq!(state.gamepad_mode, "app");
     }
 }

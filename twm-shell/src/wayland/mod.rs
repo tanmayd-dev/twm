@@ -261,6 +261,8 @@ pub struct WaylandState {
     swipe_gesture: Option<SwipeGestureState>,
     loop_handle: smithay::reexports::calloop::LoopHandle<'static, WaylandState>,
     gamepad_paths: HashSet<std::path::PathBuf>,
+    gamepad_companion_paths: HashSet<std::path::PathBuf>,
+    gamepad_uniqs: HashMap<std::path::PathBuf, String>,
     last_gamepad_tick: Instant,
     last_osk_nav_tick: Instant,
     last_gamepad_scan: Instant,
@@ -473,11 +475,13 @@ impl WaylandState {
             .and_then(|m| m.modified())
             .ok();
         let paths = crate::input::list_event_device_paths();
-        for path in paths {
-            if self.gamepad_paths.contains(&path) {
+
+        // Pass 1: discover primary gamepad/joystick nodes and record their `uniq` IDs.
+        for path in &paths {
+            if self.gamepad_paths.contains(path) || self.gamepad_companion_paths.contains(path) {
                 continue;
             }
-            let Some(gamepad) = crate::input::EvdevGamepad::open_if_gamepad(&path) else {
+            let Some(gamepad) = crate::input::EvdevGamepad::open_if_gamepad(path) else {
                 continue;
             };
             info!(
@@ -486,6 +490,7 @@ impl WaylandState {
                 gamepad.path.display()
             );
             let dev_path = gamepad.path.clone();
+            let dev_uniq = gamepad.uniq.clone();
             let handle = self.loop_handle.clone();
             let res = handle.insert_source(
                 Generic::new(gamepad, Interest::READ, CalloopMode::Level),
@@ -504,6 +509,7 @@ impl WaylandState {
                                 gp.path.display()
                             );
                             state.gamepad_paths.remove(&gp.path);
+                            state.gamepad_uniqs.remove(&gp.path);
                             if let Ok(mut shell) = state.shell_state.lock() {
                                 shell.gamepad.connected_controllers =
                                     state.gamepad_paths.len();
@@ -517,6 +523,9 @@ impl WaylandState {
             );
             match res {
                 Ok(_) => {
+                    if let Some(uniq) = dev_uniq {
+                        self.gamepad_uniqs.insert(dev_path.clone(), uniq);
+                    }
                     self.gamepad_paths.insert(dev_path);
                     if let Ok(mut shell) = self.shell_state.lock() {
                         shell.gamepad.connected_controllers = self.gamepad_paths.len();
@@ -526,6 +535,66 @@ impl WaylandState {
                 }
                 Err(err) => {
                     error!("Failed to register gamepad event source: {err}");
+                }
+            }
+        }
+
+        // Pass 2: discover companion consumer-control nodes sharing a primary gamepad's `uniq`
+        // (Bluetooth HID clones emit the PS/Home button as KEY_HOMEPAGE on this split node).
+        let active_uniqs: HashSet<String> = self.gamepad_uniqs.values().cloned().collect();
+        if active_uniqs.is_empty() {
+            return;
+        }
+        for path in &paths {
+            if self.gamepad_paths.contains(path) || self.gamepad_companion_paths.contains(path) {
+                continue;
+            }
+            let Some(companion) =
+                crate::input::EvdevGamepad::open_if_gamepad_companion(path, &active_uniqs)
+            else {
+                continue;
+            };
+            info!(
+                "Opened gamepad companion device: {} ({})",
+                companion.name,
+                companion.path.display()
+            );
+            let dev_path = companion.path.clone();
+            let handle = self.loop_handle.clone();
+            let res = handle.insert_source(
+                Generic::new(companion, Interest::READ, CalloopMode::Level),
+                move |_, gp_wrapper, state: &mut WaylandState| {
+                    let gp = unsafe { gp_wrapper.get_mut() };
+                    match gp.read_events() {
+                        Ok(events) => {
+                            let still_paired = gp
+                                .uniq
+                                .as_ref()
+                                .is_some_and(|u| state.gamepad_uniqs.values().any(|v| v == u));
+                            if still_paired {
+                                for (name, value) in events {
+                                    state.handle_gamepad_input(name, value);
+                                }
+                            }
+                            Ok(PostAction::Continue)
+                        }
+                        Err(err) => {
+                            info!(
+                                "Gamepad companion disconnected: {} ({err})",
+                                gp.path.display()
+                            );
+                            state.gamepad_companion_paths.remove(&gp.path);
+                            Ok(PostAction::Remove)
+                        }
+                    }
+                },
+            );
+            match res {
+                Ok(_) => {
+                    self.gamepad_companion_paths.insert(dev_path);
+                }
+                Err(err) => {
+                    error!("Failed to register gamepad companion event source: {err}");
                 }
             }
         }
@@ -2324,7 +2393,7 @@ impl WaylandState {
             let mut unmapped_game = false;
             if let Ok(mut s) = self.shell_state.lock() {
                 if let Some(w) = s.windows.iter().find(|w| w.id == id) {
-                    if crate::power::is_game_app(&w.app_id) {
+                    if crate::power::is_game_app(&w.app_id) || s.game_window_id == Some(id) {
                         unmapped_game = true;
                     }
                 }
@@ -2712,6 +2781,8 @@ impl WaylandServer {
             swipe_gesture: None,
             loop_handle: event_loop.handle(),
             gamepad_paths: HashSet::new(),
+            gamepad_companion_paths: HashSet::new(),
+            gamepad_uniqs: HashMap::new(),
             last_gamepad_tick: Instant::now(),
             last_osk_nav_tick: Instant::now(),
             last_gamepad_scan: Instant::now(),
@@ -3171,7 +3242,11 @@ impl WaylandServer {
                 let conf = s.pending_configures;
                 s.pending_configures = false;
                 let copy = s.clipboard.pending_copy.take();
-                let shot_commit = s.screenshot.take_commit_job();
+                let shot_commit = if !s.screenshot.frozen_rgba.is_empty() {
+                    s.screenshot.take_commit_job()
+                } else {
+                    None
+                };
                 let lock_pw = s.lockscreen.pending_verify.take().map(|pw| (s.lockscreen.username.clone(), pw));
                 let nl = if s.night_light.dirty {
                     s.night_light.dirty = false;
@@ -3345,7 +3420,9 @@ impl WaylandServer {
                     s.sync_ui_animations(now);
                     (
                         s.is_animating(now),
-                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                        s.pending_screenshot.is_some()
+                            || s.screenshot.open_pending.is_some()
+                            || s.screenshot.pending_commit.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3383,7 +3460,9 @@ impl WaylandServer {
                     s.sync_ui_animations(now);
                     (
                         s.is_animating(now),
-                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                        s.pending_screenshot.is_some()
+                            || s.screenshot.open_pending.is_some()
+                            || s.screenshot.pending_commit.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3420,7 +3499,9 @@ impl WaylandServer {
                     s.sync_ui_animations(now);
                     (
                         s.is_animating(now),
-                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                        s.pending_screenshot.is_some()
+                            || s.screenshot.open_pending.is_some()
+                            || s.screenshot.pending_commit.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3459,7 +3540,9 @@ impl WaylandServer {
                     s.sync_ui_animations(now);
                     (
                         s.is_animating(now),
-                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                        s.pending_screenshot.is_some()
+                            || s.screenshot.open_pending.is_some()
+                            || s.screenshot.pending_commit.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3501,7 +3584,9 @@ impl WaylandServer {
                     s.sync_ui_animations(now);
                     (
                         s.is_animating(now),
-                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                        s.pending_screenshot.is_some()
+                            || s.screenshot.open_pending.is_some()
+                            || s.screenshot.pending_commit.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3569,7 +3654,9 @@ impl WaylandServer {
                     s.sync_ui_animations(now);
                     (
                         s.is_animating(now),
-                        s.pending_screenshot.is_some() || s.screenshot.open_pending.is_some(),
+                        s.pending_screenshot.is_some()
+                            || s.screenshot.open_pending.is_some()
+                            || s.screenshot.pending_commit.is_some(),
                     )
                 })
                 .unwrap_or((false, false));
@@ -3633,7 +3720,6 @@ impl WaylandServer {
 
     fn record_render_latency(&self, elapsed: Duration) {
         let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        crate::telemetry::record_latency_us("render.gpu_frame", us);
         if let Ok(mut s) = self.state.shell_state.lock() {
             if s.render_latencies_us.len() >= 600 {
                 s.render_latencies_us.pop_front();

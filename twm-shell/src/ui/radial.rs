@@ -1,13 +1,14 @@
 //! Radial Pie Menu Overlay (`twm-shell/src/ui/radial.rs`)
 //!
 //! A circular pie menu supporting an arbitrary number of slices (`slices.len()`).
-//! Default 6-slice symmetric layout (starting at Bottom = +PI/2, clockwise):
-//! - Slice 0 (Bottom):       Close (closes focused window)
-//! - Slice 1 (Bottom-Left):  Focus Prev (focus previous window in workspace stack)
-//! - Slice 2 (Top-Left):     Move Prev (move focused window to previous workspace tag)
-//! - Slice 3 (Top):          Fullscreen (toggle fullscreen state)
-//! - Slice 4 (Top-Right):    Move Next (move focused window to next workspace tag)
-//! - Slice 5 (Bottom-Right): Focus Next (focus next window in workspace stack)
+//! Default 7-slice symmetric layout (starting at Bottom = +PI/2, clockwise):
+//! - Slice 0: Close (closes focused window)
+//! - Slice 1: Focus Prev (focus previous window in workspace stack)
+//! - Slice 2: Move Prev (move focused window to previous workspace tag)
+//! - Slice 3: Fullscreen (toggle fullscreen state)
+//! - Slice 4: Move Next (move focused window to next workspace tag)
+//! - Slice 5: Focus Next (focus next window in workspace stack)
+//! - Slice 6: Game Mode (toggle game mode on focused window)
 
 use crate::ipc::observer::{ObserverHub, TwmEvent};
 use crate::wm::{focus_step, recompute_current_layout, tag_to_mask, update_focus};
@@ -15,13 +16,14 @@ use crate::ShellState;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const RADIAL_SLICES: [&str; 6] = [
+pub const RADIAL_SLICES: [&str; 7] = [
     "Close",
     "Focus Prev",
     "Move Prev",
     "Fullscreen",
     "Move Next",
     "Focus Next",
+    "Game Mode",
 ];
 
 fn default_start_angle() -> f64 {
@@ -195,6 +197,9 @@ pub fn execute_radial_slice(
         "Spotlight" => {
             state.spotlight.toggle();
         }
+        "Game Mode" if crate::power::toggle_game_mode(state, observer, "radial_menu") => {
+            recompute_current_layout(state);
+        }
         _ => {}
     }
 
@@ -210,7 +215,7 @@ mod tests {
     fn test_radial_menu_slices_and_visibility() {
         let mut menu = RadialMenuState::new();
         assert!(!menu.visible);
-        assert_eq!(menu.slices.len(), 6);
+        assert_eq!(menu.slices.len(), 7);
         assert_eq!(
             menu.slices,
             vec![
@@ -220,24 +225,19 @@ mod tests {
                 "Fullscreen",
                 "Move Next",
                 "Focus Next",
+                "Game Mode",
             ]
         );
 
-        // Symmetric stick directions: Down -> Close (0), Up -> Fullscreen (3),
-        // Bottom-Right -> Focus Next (5), Bottom-Left -> Focus Prev (1),
-        // Top-Right -> Move Next (4), Top-Left -> Move Prev (2)
+        // Down selects slice 0 ("Close"); each slice angle selects its own index
         menu.update_from_stick(0.0, 1.0);
         assert_eq!(menu.selected_slice, Some(0));
-        menu.update_from_stick(0.0, -1.0);
-        assert_eq!(menu.selected_slice, Some(3));
-        menu.update_from_stick(0.866, 0.5);
-        assert_eq!(menu.selected_slice, Some(5));
-        menu.update_from_stick(-0.866, 0.5);
-        assert_eq!(menu.selected_slice, Some(1));
-        menu.update_from_stick(0.866, -0.5);
-        assert_eq!(menu.selected_slice, Some(4));
-        menu.update_from_stick(-0.866, -0.5);
-        assert_eq!(menu.selected_slice, Some(2));
+        let slice_arc = (2.0 * std::f64::consts::PI) / (menu.slices.len() as f64);
+        for idx in 0..menu.slices.len() {
+            let angle = menu.start_angle + (idx as f64) * slice_arc;
+            menu.update_from_stick(angle.cos(), angle.sin());
+            assert_eq!(menu.selected_slice, Some(idx as u32));
+        }
 
         // Arbitrary number of entries works too (e.g. 3 entries)
         menu.slices = vec!["A".into(), "B".into(), "C".into()];
@@ -278,6 +278,19 @@ mod tests {
         assert_eq!(RADIAL_SLICES[3], "Fullscreen");
         assert_eq!(RADIAL_SLICES[4], "Move Next");
         assert_eq!(RADIAL_SLICES[5], "Focus Next");
+        assert_eq!(RADIAL_SLICES[6], "Game Mode");
+
+        // Game Mode toggles on and off for focused window
+        assert_eq!(execute_radial_slice(&mut state, 6, &observer).unwrap(), "Game Mode");
+        assert_eq!(state.power_mode, "game");
+        assert!(state.direct_scanout);
+        assert_eq!(state.game_window_id, Some(1));
+        assert!(state.windows[0].fullscreen);
+        assert_eq!(execute_radial_slice(&mut state, 6, &observer).unwrap(), "Game Mode");
+        assert_eq!(state.power_mode, "desktop");
+        assert!(!state.direct_scanout);
+        assert_eq!(state.game_window_id, None);
+        assert!(!state.windows[0].fullscreen);
 
         // Focus Next -> focuses w2, Focus Prev -> focuses w1
         assert_eq!(execute_radial_slice(&mut state, 5, &observer).unwrap(), "Focus Next");

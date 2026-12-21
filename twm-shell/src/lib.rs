@@ -4,7 +4,6 @@ pub mod config;
 pub mod input;
 pub mod ipc;
 pub mod power;
-pub mod telemetry;
 pub mod ui;
 pub mod wayland;
 pub mod wm;
@@ -22,12 +21,9 @@ use std::sync::{Arc, Mutex};
 static WL_SOCK_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 pub fn init_logger(level: log::LevelFilter) {
-    let inner = env_logger::Builder::new().filter_level(level).build();
-    let max_level = inner.filter();
-    let logger = Box::new(crate::telemetry::TelemetryLogger::new(inner));
-    if log::set_boxed_logger(logger).is_ok() {
-        log::set_max_level(max_level);
-    }
+    let mut builder = env_logger::Builder::new();
+    builder.filter_level(level);
+    let _ = builder.try_init();
 }
 
 // ---------------------------------------------------------------------------
@@ -57,6 +53,12 @@ pub struct ShellState {
     pub game_candidate: Option<String>,
     #[serde(skip)]
     pub game_candidate_since: Option<std::time::Instant>,
+    /// Window ID manually placed into game mode via sysmenu (if any).
+    #[serde(default)]
+    pub game_window_id: Option<u32>,
+    /// Whether game mode automatically fullscreened `game_window_id`.
+    #[serde(default)]
+    pub game_window_auto_fs: bool,
     /// Tracked non-critical clients are only signaled when explicitly registered.
     #[serde(default)]
     pub background_pids: Vec<i32>,
@@ -123,9 +125,6 @@ pub struct ShellState {
     /// Native screenshot frozen region/window/screen selector state
     #[serde(default)]
     pub screenshot: crate::ui::screenshot::ScreenshotState,
-    /// Tag Grid Switcher (5 free + 4 dedicated) overlay state
-    #[serde(default)]
-    pub tag_grid: crate::ui::tag_grid::TagGridState,
     /// Native Emoji & Unicode Picker overlay state
     #[serde(default)]
     pub emoji: crate::ui::emoji::EmojiPickerState,
@@ -291,6 +290,8 @@ impl ShellState {
             direct_scanout: false,
             game_candidate: None,
             game_candidate_since: None,
+            game_window_id: None,
+            game_window_auto_fs: false,
             background_pids: Vec::new(),
             paused_pids: Vec::new(),
             scratchpad: crate::power::scratchpad::ScratchpadState::new(),
@@ -327,7 +328,6 @@ impl ShellState {
             sysmenu: crate::ui::sysmenu::SysMenuState::new(1920, 1080),
             clipboard: crate::ui::clipboard::ClipboardState::new(1920, 1080),
             screenshot: crate::ui::screenshot::ScreenshotState::new(1920, 1080),
-            tag_grid: crate::ui::tag_grid::TagGridState::new(1920, 1080),
             emoji: crate::ui::emoji::EmojiPickerState::new(1920, 1080),
             file_picker: crate::ui::file_picker::FilePickerState::new(1920, 1080),
             share_picker: crate::ui::share_picker::SharePickerState::new(1920, 1080),
@@ -542,8 +542,6 @@ impl ShellHandle {
         initial_state.socket_path = Some(socket_path.to_string_lossy().to_string());
         initial_state.wayland_socket = Some(wl_sock_name.clone());
         initial_state.backend_mode = backend_mode;
-        crate::telemetry::init_session(backend_mode, &initial_state.layout);
-        crate::telemetry::inc("feature.wm.session_start");
 
         let state = Arc::new(Mutex::new(initial_state));
         let observer = Arc::new(ObserverHub::new());
@@ -599,14 +597,11 @@ impl ShellHandle {
                 }
             }
         }
-        crate::telemetry::maybe_flush();
     }
 }
 
 impl Drop for ShellHandle {
     fn drop(&mut self) {
-        crate::telemetry::inc("feature.wm.session_end");
-        crate::telemetry::flush_now();
         if let Ok(mut s) = self.state.lock() {
             if !s.paused_pids.is_empty() {
                 crate::power::resume_clients(&s.paused_pids);

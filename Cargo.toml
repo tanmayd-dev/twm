@@ -19,6 +19,10 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 tempfile = "3"
 
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
 
-
+[profile.release]
+incremental = true
 

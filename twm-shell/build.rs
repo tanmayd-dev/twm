@@ -10,40 +10,74 @@ struct Entry {
     search_blob: String,
 }
 
-const BUILTIN_CATALOG: &[(&str, &str, &str)] = &[
-    ("Foot Terminal", "foot", "Fast, lightweight Wayland terminal emulator"),
-    ("Zen Browser", "zen-browser", "Focused and extensible modern web browser"),
-    ("Files", "nautilus", "File manager and directory browser"),
-    ("Krita", "krita", "Digital painting and creative sketching studio"),
-    ("Steam", "steam", "Gaming platform and Proton runner"),
-    ("PineconeMC", "pineconemc", "Voxel game sandbox client"),
-    ("Htop", "foot -e htop", "Interactive system process viewer"),
-];
-
 fn clean_exec_field(raw: &str) -> String {
     raw.split_whitespace()
-        .filter(|tok| !(tok.starts_with('%') && tok.len() == 2))
+        .filter(|tok| {
+            !(tok.len() == 2
+                && tok.starts_with('%')
+                && matches!(
+                    tok.as_bytes()[1],
+                    b'f' | b'F'
+                        | b'u'
+                        | b'U'
+                        | b'd'
+                        | b'D'
+                        | b'n'
+                        | b'N'
+                        | b'i'
+                        | b'c'
+                        | b'k'
+                        | b'v'
+                        | b'm'
+                ))
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<Entry>) {
-    if !dir.is_dir() {
-        return;
-    }
-    println!("cargo:rerun-if-changed={}", dir.display());
-
+fn collect_desktop_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("desktop"))
-        .collect();
-    paths.sort();
+    println!("cargo:rerun-if-changed={}", dir.display());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_desktop_files(root, &path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("desktop") {
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            // XDG desktop-file-id: relative path with '/' replaced by '-'.
+            let id = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("-");
+            out.push((id, path));
+        }
+    }
+}
 
-    for path in paths {
+fn scan_desktop_dir(
+    dir: &Path,
+    seen_ids: &mut HashSet<String>,
+    seen_entries: &mut HashSet<(String, String)>,
+    out: &mut Vec<Entry>,
+) {
+    if !dir.is_dir() {
+        return;
+    }
+
+    let mut files = Vec::new();
+    collect_desktop_files(dir, dir, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (desktop_id, path) in files {
+        // Higher-priority directory entries win, including Hidden=true / NoDisplay=true overrides.
+        if !seen_ids.insert(desktop_id) {
+            continue;
+        }
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
@@ -54,6 +88,7 @@ fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<Entry>
         let mut keywords = None;
         let mut no_display = false;
         let mut hidden = false;
+        let mut terminal = false;
         let mut entry_type = String::new();
 
         for line in content.lines() {
@@ -74,6 +109,7 @@ fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<Entry>
                     "Keywords" if keywords.is_none() => keywords = Some(v.trim().to_string()),
                     "NoDisplay" => no_display = v.trim().eq_ignore_ascii_case("true"),
                     "Hidden" => hidden = v.trim().eq_ignore_ascii_case("true"),
+                    "Terminal" => terminal = v.trim().eq_ignore_ascii_case("true"),
                     _ => {}
                 }
             }
@@ -81,8 +117,14 @@ fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<Entry>
         if no_display || hidden || (!entry_type.is_empty() && entry_type != "Application") {
             continue;
         }
-        if let (Some(name), Some(exec)) = (name, exec) {
-            if exec.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+        if let (Some(name), Some(mut exec)) = (name, exec) {
+            if exec.is_empty() {
+                continue;
+            }
+            if terminal {
+                exec = format!("foot -e {exec}");
+            }
+            if !seen_entries.insert((name.to_ascii_lowercase(), exec.clone())) {
                 continue;
             }
             let description = comment.unwrap_or_else(|| exec.clone());
@@ -104,36 +146,65 @@ fn scan_desktop_dir(dir: &Path, seen: &mut HashSet<String>, out: &mut Vec<Entry>
     }
 }
 
+fn desktop_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+
+    let home = env::var("HOME").ok().filter(|s| !s.is_empty());
+
+    // 1. $XDG_DATA_HOME/applications (default: $HOME/.local/share/applications)
+    if let Ok(xdg_home) = env::var("XDG_DATA_HOME") {
+        let trimmed = xdg_home.trim();
+        if !trimmed.is_empty() {
+            push_unique(Path::new(trimmed).join("applications"));
+        }
+    } else if let Some(ref home) = home {
+        push_unique(Path::new(home).join(".local/share/applications"));
+    }
+
+    // 2. $XDG_DATA_DIRS/*/applications (default: /usr/local/share:/usr/share)
+    match env::var("XDG_DATA_DIRS") {
+        Ok(val) if !val.trim().is_empty() => {
+            for part in val.split(':') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    push_unique(Path::new(p).join("applications"));
+                }
+            }
+        }
+        _ => {
+            push_unique(PathBuf::from("/usr/local/share/applications"));
+            push_unique(PathBuf::from("/usr/share/applications"));
+        }
+    }
+
+    // 3. Common Flatpak and Snap export dirs (in case XDG_DATA_DIRS omits them).
+    if let Some(ref home) = home {
+        push_unique(Path::new(home).join(".local/share/flatpak/exports/share/applications"));
+    }
+    push_unique(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    push_unique(PathBuf::from("/var/lib/snapd/desktop/applications"));
+
+    dirs
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=HOME");
+    println!("cargo:rerun-if-env-changed=XDG_DATA_HOME");
+    println!("cargo:rerun-if-env-changed=XDG_DATA_DIRS");
 
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_entries = HashSet::new();
 
-    for &(name, exec, desc) in BUILTIN_CATALOG {
-        seen.insert(name.to_ascii_lowercase());
-        out.push(Entry {
-            name: name.to_string(),
-            exec: exec.to_string(),
-            description: desc.to_string(),
-            search_blob: format!(
-                "{} {} {}",
-                name.to_ascii_lowercase(),
-                exec.to_ascii_lowercase(),
-                desc.to_ascii_lowercase()
-            ),
-        });
+    for dir in desktop_app_dirs() {
+        scan_desktop_dir(&dir, &mut seen_ids, &mut seen_entries, &mut out);
     }
-
-    if let Ok(home) = env::var("HOME") {
-        scan_desktop_dir(
-            &Path::new(&home).join(".local/share/applications"),
-            &mut seen,
-            &mut out,
-        );
-    }
-    scan_desktop_dir(Path::new("/usr/local/share/applications"), &mut seen, &mut out);
-    scan_desktop_dir(Path::new("/usr/share/applications"), &mut seen, &mut out);
 
     let mut code = String::from("// Auto-generated at compile time by build.rs. Do not edit.\n");
     code.push_str("pub const STATIC_APP_CATALOG: &[AppEntry] = &[\n");
