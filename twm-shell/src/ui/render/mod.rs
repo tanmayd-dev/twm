@@ -1086,11 +1086,15 @@ fn rasterize_wordle(
 
     // Status message line
     let status_y = grid_y + (MAX_ROWS as i32) * row_step - TILE_GAP + 10;
-    let status_text = wordle.message.as_deref().unwrap_or(if wordle.rows.len() == 3 && wordle.rows.iter().all(|r| r.locked) {
-        "CARRIED OVER - 3 LEFT"
-    } else {
-        ""
-    });
+    let status_text = wordle.message.as_deref().unwrap_or(
+        if wordle.rows.len() == crate::ui::wordle::CARRY_OVER_ROWS
+            && wordle.rows.iter().all(|r| r.locked)
+        {
+            "CARRIED OVER - 4 LEFT"
+        } else {
+            ""
+        },
+    );
     if !status_text.is_empty() {
         let tw = (status_text.len() as i32) * 6 - 1;
         let sx = pad + (card_w - tw) / 2;

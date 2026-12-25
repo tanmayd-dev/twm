@@ -16,7 +16,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const WORD_LEN: usize = 5;
 pub const MAX_ROWS: usize = 6;
-pub const CARRY_OVER_ROWS: usize = 3;
+pub const CARRY_OVER_ROWS: usize = 2;
+/// Minimum clue score required from carried-over rows against the next target word
+/// (each unique green position = 2, each unique yellow letter = 1).
+pub const MIN_CARRY_CLUE_SCORE: u32 = 3;
 
 pub const CARD_WIDTH: i32 = 324;
 pub const CARD_HEIGHT: i32 = 524;
@@ -356,18 +359,53 @@ impl WordleState {
     }
 
     fn pick_next_target(&mut self, exclude: &[String]) -> String {
+        self.pick_next_target_with_clues(exclude, &[])
+    }
+
+    fn clue_score(target: &str, carried: &[String]) -> u32 {
+        let mut green_pos = [false; WORD_LEN];
+        let mut yellow_letters = [false; 26];
+        for w in carried {
+            let states = evaluate_guess(target, w);
+            let wb = w.as_bytes();
+            for i in 0..WORD_LEN {
+                match states[i] {
+                    TileState::Correct => green_pos[i] = true,
+                    TileState::Present => {
+                        let idx = (wb[i] - b'a') as usize;
+                        if idx < 26 {
+                            yellow_letters[idx] = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let greens = green_pos.iter().filter(|&&g| g).count() as u32;
+        let yellows = yellow_letters.iter().filter(|&&y| y).count() as u32;
+        greens * 2 + yellows
+    }
+
+    fn pick_next_target_with_clues(&mut self, exclude: &[String], carried: &[String]) -> String {
         let answers = &dict().answers;
         if answers.is_empty() {
             return "crane".to_string();
         }
-        for _ in 0..64 {
+        let mut fallback = None;
+        for _ in 0..512 {
             let idx = (self.next_u64() as usize) % answers.len();
             let candidate = answers[idx];
-            if !exclude.iter().any(|w| w == candidate) {
+            if exclude.iter().any(|w| w == candidate) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some(candidate);
+            }
+            if carried.is_empty() || Self::clue_score(candidate, carried) >= MIN_CARRY_CLUE_SCORE {
                 return candidate.to_string();
             }
         }
-        answers[0].to_string()
+        fallback.unwrap_or(answers[0]).to_string()
     }
 
     /// Push a single ASCII letter (`a`..=`z`).
@@ -462,7 +500,7 @@ impl WordleState {
 
             let mut exclude = carried_words.clone();
             exclude.push(prev_target);
-            let next_target = self.pick_next_target(&exclude);
+            let next_target = self.pick_next_target_with_clues(&exclude, &carried_words);
 
             let new_rows: Vec<WordleRow> = carried_words
                 .into_iter()
@@ -617,20 +655,22 @@ mod tests {
 
         assert_eq!(w.solved_total, 1);
         assert_eq!(w.streak, 1);
-        assert_eq!(w.rows.len(), 3);
-        assert_eq!(w.rows[0].word, "stare");
-        assert_eq!(w.rows[1].word, "crape");
-        assert_eq!(w.rows[2].word, "crane");
+        assert_eq!(w.rows.len(), 2);
+        assert_eq!(w.rows[0].word, "crape");
+        assert_eq!(w.rows[1].word, "crane");
         assert!(w.rows.iter().all(|r| r.locked));
         assert_ne!(w.target, "crane");
-        assert_ne!(w.target, "stare");
         assert_ne!(w.target, "crape");
+        assert!(
+            WordleState::clue_score(&w.target, &["crape".to_string(), "crane".to_string()])
+                >= MIN_CARRY_CLUE_SCORE
+        );
         // Carried-over rows must be re-evaluated against the new target.
         for r in &w.rows {
             assert_eq!(r.states, evaluate_guess(&w.target, &r.word));
         }
         assert!(w.slide_started_at.is_some());
-        assert_eq!(w.slide_from_offset, 1.0);
+        assert_eq!(w.slide_from_offset, 2.0);
     }
 
     #[test]
