@@ -463,6 +463,17 @@ impl ShellState {
             || self.scratch_board.is_animating(now)
     }
 
+    /// Release keyboard focus from all wallpaper widgets (saving notes/sketch if dirty)
+    /// without wiping in-progress Wordle / Type Sprint game state.
+    pub fn blur_wallpaper_widgets(&mut self) {
+        self.wordle.focused = false;
+        self.type_sprint.focused = false;
+        if self.scratch_board.focused {
+            self.scratch_board.save_all();
+            self.scratch_board.focused = false;
+        }
+    }
+
     pub fn animated_geometry(&self, window: &WindowEntry, now: std::time::Instant) -> [i32; 4] {
         if crate::config::ANIMATION_MS == 0 {
             return window.geometry;

@@ -115,6 +115,7 @@ pub fn update_focus(
     let prev_focused = state.focused_id;
 
     if let Some(id) = target_id {
+        state.blur_wallpaper_widgets();
         state.focused_id = id;
         push_focus(&mut state.focus_stack, id);
         let need_broadcast = prev_focused != id;

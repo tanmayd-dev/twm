@@ -318,11 +318,15 @@ pub fn process_key_event(
             }
         }
     }
-    // Natural-scroll triggers on blank wallpaper:
-    // Right arrow -> reveal Wordle on the left and focus it.
-    // Left arrow  -> reveal Notes/Sketch on the right and focus it.
-    // Down arrow  -> focus Type Sprint at the bottom.
+    // Directional + vim-arrow triggers on blank wallpaper (only when none is open/focused;
+    // pressing the opposite arrow while one is open never opens another — use Esc to close):
+    // Left  / h -> reveal Wordle on the left and focus it.
+    // Right / l -> reveal Notes/Sketch on the right and focus it.
+    // Down  / j -> focus Type Sprint at the bottom.
     if modifiers == KeyModifiers::NONE
+        && !state.wordle.visible
+        && !state.scratch_board.visible
+        && !state.type_sprint.focused
         && !state.spotlight.visible
         && !state.sysmenu.visible
         && !state.clipboard.visible
@@ -334,15 +338,15 @@ pub fn process_key_event(
         && !state.windows.iter().any(|w| is_window_visible(w.tag, state.active_tags))
     {
         match key.as_str() {
-            "right" if !state.wordle.visible => {
+            "left" | "h" => {
                 state.wordle.reveal_and_focus();
                 return true;
             }
-            "left" if !state.scratch_board.visible => {
+            "right" | "l" => {
                 state.scratch_board.reveal_and_focus();
                 return true;
             }
-            "down" if state.type_sprint.visible && !state.type_sprint.focused => {
+            "down" | "j" if state.type_sprint.visible => {
                 state.type_sprint.focused = true;
                 return true;
             }
@@ -799,6 +803,7 @@ pub fn process_key_event(
             push_focused_to_scratchpad(state, observer);
         }
         "0" if exact(KeyModifiers::LOGO) => view_tags(state, observer, tag_mask()),
+        "9" if exact(KeyModifiers::LOGO) => view_tags(state, observer, 0),
         "0" if exact(KeyModifiers::LOGO_SHIFT) => move_focused_to_tag(state, observer, tag_mask()),
         "0" if exact(KeyModifiers::LOGO_CTRL) => view_tags(state, observer, tag_mask()),
         "0" if exact(KeyModifiers::LOGO_CTRL_SHIFT) => {
@@ -926,9 +931,10 @@ fn push_focused_to_scratchpad(state: &mut ShellState, observer: &Arc<ObserverHub
 }
 
 fn view_tags(state: &mut ShellState, observer: &Arc<ObserverHub>, tags: u32) {
-    if tags == 0 || state.active_tags == tags {
+    if state.active_tags == tags {
         return;
     }
+    state.blur_wallpaper_widgets();
     let previous = state.active_tags;
     state.active_tags = tags;
     observer.broadcast(TwmEvent::TagChanged {
@@ -1681,6 +1687,57 @@ mod tests {
         // Mod+0 on filtered list with <10 items does nothing; Mod+1 activates 1st item
         assert!(process_key_event(&mut state, &observer, "0", KeyModifiers::LOGO));
         assert!(state.sysmenu.visible);
+    }
+
+    #[test]
+    fn super_9_selects_empty_view_and_super_0_selects_all_tags() {
+        let (mut state, observer) = state_with_windows();
+        assert!(process_key_event(&mut state, &observer, "0", KeyModifiers::LOGO));
+        assert_eq!(state.active_tags, (1 << crate::config::NUM_TAGS) - 1);
+
+        // Super+9 selects no windows (empty wallpaper view).
+        assert!(process_key_event(&mut state, &observer, "9", KeyModifiers::LOGO));
+        assert_eq!(state.active_tags, 0);
+        assert!(state
+            .windows
+            .iter()
+            .all(|w| !is_window_visible(w.tag, state.active_tags)));
+        assert_eq!(state.focused_id, 0);
+
+        // Blank-wallpaper Left/h reveals Wordle; opposite Right must NOT open Notes/Sketch.
+        assert!(process_key_event(&mut state, &observer, "left", KeyModifiers::NONE));
+        assert!(state.wordle.visible && state.wordle.focused);
+        assert!(process_key_event(&mut state, &observer, "right", KeyModifiers::NONE) || true);
+        assert!(state.wordle.visible);
+        assert!(!state.scratch_board.visible);
+
+        // Escape closes Wordle, then vim `l` reveals Notes/Sketch on the right.
+        assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
+        assert!(!state.wordle.visible);
+        assert!(process_key_event(&mut state, &observer, "l", KeyModifiers::NONE));
+        assert!(state.scratch_board.visible && state.scratch_board.focused);
+        assert!(!state.wordle.visible);
+
+        // Escape closes Notes/Sketch, then vim `j` focuses Type Sprint.
+        assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
+        assert!(!state.scratch_board.visible);
+        assert!(process_key_event(&mut state, &observer, "j", KeyModifiers::NONE));
+        assert!(state.type_sprint.focused);
+
+        // Switching to a workspace with windows mid-game must blur wallpaper widgets
+        // and return keyboard focus to the window (preserving game progress).
+        assert!(process_key_event(&mut state, &observer, "1", KeyModifiers::LOGO));
+        assert!(!state.type_sprint.focused);
+        assert!(state.focused_id != 0);
+
+        // Opening / focusing a new window also blurs an active wallpaper widget.
+        assert!(process_key_event(&mut state, &observer, "9", KeyModifiers::LOGO));
+        assert!(process_key_event(&mut state, &observer, "left", KeyModifiers::NONE));
+        assert!(state.wordle.focused);
+        let new_id = state.windows[0].id;
+        update_focus(&mut state, &observer, Some(new_id));
+        assert!(!state.wordle.focused);
+        assert_eq!(state.focused_id, new_id);
     }
 
     #[test]
