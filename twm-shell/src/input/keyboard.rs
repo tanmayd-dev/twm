@@ -318,14 +318,15 @@ pub fn process_key_event(
             }
         }
     }
-    // Directional + vim-arrow triggers on blank wallpaper (only when none is open/focused;
-    // pressing the opposite arrow while one is open never opens another — use Esc to close):
-    // Left  / h -> reveal Wordle on the left and focus it.
-    // Right / l -> reveal Notes/Sketch on the right and focus it.
+    // Directional + vim-arrow triggers on blank wallpaper (only when none is currently focused;
+    // pressing the opposite arrow while one is focused never opens another — use Esc to close.
+    // Checking `!focused` also allows refocusing a visible widget after a window took focus):
+    // Left  / h -> reveal/focus Wordle on the left.
+    // Right / l -> reveal/focus Notes/Sketch on the right.
     // Down  / j -> focus Type Sprint at the bottom.
     if modifiers == KeyModifiers::NONE
-        && !state.wordle.visible
-        && !state.scratch_board.visible
+        && !state.wordle.focused
+        && !state.scratch_board.focused
         && !state.type_sprint.focused
         && !state.spotlight.visible
         && !state.sysmenu.visible
@@ -1737,7 +1738,14 @@ mod tests {
         let new_id = state.windows[0].id;
         update_focus(&mut state, &observer, Some(new_id));
         assert!(!state.wordle.focused);
+        assert!(state.wordle.visible);
         assert_eq!(state.focused_id, new_id);
+
+        // Returning to empty view and pressing Left/h refocuses the still-visible Wordle.
+        assert!(process_key_event(&mut state, &observer, "9", KeyModifiers::LOGO));
+        assert!(!state.wordle.focused);
+        assert!(process_key_event(&mut state, &observer, "left", KeyModifiers::NONE));
+        assert!(state.wordle.visible && state.wordle.focused);
     }
 
     #[test]
