@@ -432,7 +432,7 @@ pub fn process_key_event(
         }
         "n" if exact(KeyModifiers::LOGO) => {
             let [ow, oh] = state.output_size;
-            state.sysmenu.open_nvim_menu(ow, oh);
+            state.sysmenu.open_tim_menu(ow, oh);
             needs_relayout = false;
         }
         "o" if exact(KeyModifiers::LOGO) => {
@@ -1440,11 +1440,11 @@ mod tests {
     }
 
     #[test]
-    fn mod_n_opens_nested_nvim_menu_and_esc_pops_back() {
+    fn mod_n_opens_nested_tim_menu_and_esc_pops_back() {
         let (mut state, observer) = state_with_windows();
         assert!(process_key_event(&mut state, &observer, "n", KeyModifiers::LOGO));
         assert!(state.sysmenu.visible);
-        assert_eq!(state.sysmenu.title, "Neovim");
+        assert_eq!(state.sysmenu.title, "tim");
         assert_eq!(state.sysmenu.items.len(), 5);
         assert_eq!(state.sysmenu.items[0].id, "empty");
         assert_eq!(state.sysmenu.items[1].id, "project");
@@ -1460,7 +1460,7 @@ mod tests {
         // Escape pops back to "Neovim" root menu, second Escape closes
         assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));
         assert!(state.sysmenu.visible);
-        assert_eq!(state.sysmenu.title, "Neovim");
+        assert_eq!(state.sysmenu.title, "tim");
         assert!(state.sysmenu.stack.is_empty());
 
         assert!(process_key_event(&mut state, &observer, "escape", KeyModifiers::NONE));

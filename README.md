@@ -19,7 +19,7 @@
 - **Window Swallowing:** Process-tree (`/proc/<pid>/stat`) terminal swallowing hides parent terminals (`foot`, `footclient`, `kitty`, `alacritty`, `wezterm`, `ghostty`, `st`) when they spawn a GUI window, and restores & refocuses them on close.
 - **Native Unokai UI & Bar Popups:**
   - **Spotlight HUD (`Super+Shift+p` / `Super+Shift+Return`):** Fuzzy window/app launcher backed by a compile-time `.desktop` catalog (`twm-shell/build.rs`, zero runtime directory scanning) and built-in arithmetic calculator (`+`, `-`, `*`, `/`, `%`, `()`).
-  - **Nested Menus (`Super+n`, `Super+BackSpace`):** Stack-based Unokai overlay supporting static submenus and dynamic command-driven lists (e.g. `Super+n` → `empty` / `project` / `find` → `~/.local/src` → `nvim`, plus `today` / `index`).
+  - **Nested Menus (`Super+n`, `Super+BackSpace`):** Stack-based Unokai overlay supporting static submenus and dynamic command-driven lists (e.g. `Super+n` → `empty` / `project` / `find` → `~/.local/src` → `tim`, plus `today` / `index`).
   - **Interactive Status Bar:** Compact `SYS` monitor trigger (lazy polling — only reads `/proc`/`/sys` while the popup is open), clickable volume/sound manager (master, output device, per-app streams), brightness slider, battery/power-profile switcher, and clock/calendar popup.
   - **Built-in D-Bus Notifications (`org.freedesktop.Notifications`):** Native Unokai toast notifications and low-battery perimeter alert.
   - **Native Compiled Wallpaper:** Embeds `assets/wallpaper.ppm` directly into the `twm` binary (zero runtime file reads).
@@ -101,7 +101,7 @@ See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for the full reference of
 | `Super+Return` | Launch terminal (`footclient` / `foot`) |
 | `Super+Shift+p` / `Super+Shift+Return` | Toggle Spotlight HUD (apps, windows, calculator) |
 | `Super+BackSpace` | Toggle System Menu |
-| `Super+n` | Open nested `nvim` editor menu (`empty` → `nvim`, `project` → `~/.local/src` → `nvim .`, `find` → `nvim -c "FzfLua files"`, `today`, `index`) |
+| `Super+n` | Open nested `tim` editor menu (`empty` → `tim`, `project` → `~/.local/src` → `tim .`, `find` → `tim -f`, `today`, `index`) |
 | `Super+o` / `Super+Shift+o` | Launch `antigravity` in `~/.local/src` / `oc-select` |
 | `Super+e` / `Super+i` / `Super+m` / `Super+w` | Emacs, built-in Wi-Fi manager, `mathypad`, `firefox` |
 | `Super+s` / `Super+Shift+s` / `Super+Ctrl+Shift+s` | Screenshot (region / window / screen) |

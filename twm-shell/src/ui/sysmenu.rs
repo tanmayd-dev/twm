@@ -3,7 +3,7 @@
 //! Centered Unokai-themed compositor overlay supporting:
 //! - Built-in system actions (`Super+BackSpace` / `twmctl sysmenu`)
 //! - Arbitrary nested submenus (`MenuAction::Submenu`)
-//! - Dynamic command-driven submenus (`MenuAction::DynamicList`, e.g. `mod n -> project -> ls ~/.local/src -> nvim`)
+//! - Dynamic command-driven submenus (`MenuAction::DynamicList`, e.g. `mod n -> project -> ls ~/.local/src -> tim`)
 
 use serde::{Deserialize, Serialize};
 use std::process::Command;
@@ -139,11 +139,11 @@ impl SysMenuState {
         let items = vec![
             SysMenuItem::builtin("lock", "Lock Session", "Native PAM lockscreen"),
             SysMenuItem::builtin("screen-off", "Screen Off", "Turn display off until input"),
-            SysMenuItem::builtin("toggle-night-light", "Toggle Night Light", "Warm 4000K display filter"),
             SysMenuItem::builtin("toggle-gamemode", "Toggle Game Mode", "Fullscreen window & pause idle"),
             SysMenuItem::builtin("suspend", "Suspend (Sleep)", "Lock & suspend"),
             SysMenuItem::builtin("hibernate", "Hibernate", "Lock & hibernate"),
             SysMenuItem::builtin("reboot", "Reboot", "systemctl reboot"),
+            SysMenuItem::builtin("reboot-bios", "Reboot to BIOS", "systemctl reboot --firmware-setup"),
             SysMenuItem::builtin("poweroff", "Power Off", "systemctl poweroff"),
             SysMenuItem::builtin("leave", "Leave twm", "Exit compositor"),
         ];
@@ -162,16 +162,16 @@ impl SysMenuState {
         s
     }
 
-    /// Build the `Super+n` nested `nvim` launcher menu:
-    /// `empty -> nvim`, `project -> ls ~/.local/src -> nvim .`, `find -> nvim -c "FzfLua files"`, `today`, `index`.
-    pub fn open_nvim_menu(&mut self, output_w: i32, output_h: i32) {
+    /// Build the `Super+n` nested `tim` launcher menu:
+    /// `empty -> tim`, `project -> ls ~/.local/src -> tim .`, `find -> tim -f`, `today`, `index`.
+    pub fn open_tim_menu(&mut self, output_w: i32, output_h: i32) {
         let items = vec![
             SysMenuItem {
                 id: "empty".into(),
                 label: "empty".into(),
-                hint: "Open nvim".into(),
+                hint: "Open tim".into(),
                 action: MenuAction::Terminal {
-                    args: "nvim".into(),
+                    args: "tim".into(),
                 },
             },
             SysMenuItem {
@@ -181,7 +181,7 @@ impl SysMenuState {
                 action: MenuAction::DynamicList {
                     title: "Projects (~/.local/src)".into(),
                     list_command: "ls -1A \"$HOME/.local/src\" 2>/dev/null".into(),
-                    on_select: "--working-directory \"$HOME/.local/src/\"{} nvim .".into(),
+                    on_select: "--working-directory \"$HOME/.local/src/\"{} tim .".into(),
                     in_terminal: true,
                 },
             },
@@ -192,7 +192,7 @@ impl SysMenuState {
                 action: MenuAction::DynamicList {
                     title: "Find in Project (~/.local/src)".into(),
                     list_command: "ls -1A \"$HOME/.local/src\" 2>/dev/null".into(),
-                    on_select: "--working-directory \"$HOME/.local/src/\"{} nvim -c \"FzfLua files\"".into(),
+                    on_select: "--working-directory \"$HOME/.local/src/\"{} tim -f".into(),
                     in_terminal: true,
                 },
             },
@@ -201,7 +201,7 @@ impl SysMenuState {
                 label: "today".into(),
                 hint: "Today's diary note".into(),
                 action: MenuAction::Terminal {
-                    args: "nvim -c NotesToday".into(),
+                    args: "tim --notes-today".into(),
                 },
             },
             SysMenuItem {
@@ -209,11 +209,11 @@ impl SysMenuState {
                 label: "index".into(),
                 hint: "Notes index".into(),
                 action: MenuAction::Terminal {
-                    args: "nvim -c NotesIndex".into(),
+                    args: "tim --notes-index".into(),
                 },
             },
         ];
-        self.open_custom("Neovim", items, output_w, output_h);
+        self.open_custom("tim", items, output_w, output_h);
     }
 
     pub fn open_custom(
@@ -519,11 +519,11 @@ mod tests {
     }
 
     #[test]
-    fn nested_menu_push_pop_and_nvim_menu() {
+    fn nested_menu_push_pop_and_tim_menu() {
         let mut menu = SysMenuState::new(1920, 1080);
-        menu.open_nvim_menu(1920, 1080);
+        menu.open_tim_menu(1920, 1080);
         assert!(menu.visible);
-        assert_eq!(menu.title, "Neovim");
+        assert_eq!(menu.title, "tim");
         assert_eq!(menu.items.len(), 5);
         assert_eq!(menu.items[0].id, "empty");
         assert_eq!(menu.items[1].id, "project");
@@ -546,7 +546,7 @@ mod tests {
         // First pop returns to Neovim root
         assert!(menu.pop_or_hide(1920, 1080));
         assert!(menu.visible);
-        assert_eq!(menu.title, "Neovim");
+        assert_eq!(menu.title, "tim");
         assert!(menu.stack.is_empty());
 
         // Second pop hides menu
@@ -561,6 +561,7 @@ mod tests {
         let initial_len = menu.items.len();
         assert_eq!(initial_len, 9);
         assert!(menu.items.iter().any(|item| item.id == "toggle-gamemode"));
+        assert!(menu.items.iter().any(|item| item.id == "reboot-bios"));
         // Removed entries stay available via their own actions/keybinds.
         for removed in [
             "spotlight",
@@ -568,6 +569,7 @@ mod tests {
             "screenshot-screen",
             "clipmenu",
             "toggle-bar",
+            "toggle-night-light",
         ] {
             assert!(
                 !menu.items.iter().any(|item| item.id == removed),

@@ -93,7 +93,7 @@ fn make_windows(count: usize) -> Vec<WindowEntry> {
     (1..=count as u32)
         .map(|i| WindowEntry {
             id: i,
-            title: format!("Terminal Session #{i} — nvim ~/src/twm/twm-shell/src/lib.rs"),
+            title: format!("Terminal Session #{i} — tim ~/src/twm/twm-shell/src/lib.rs"),
             app_id: if i % 3 == 0 {
                 "zen-browser".into()
             } else if i % 2 == 0 {
@@ -301,7 +301,7 @@ fn main() {
 
     let mut menu_100 = SysMenuState::new(1920, 1080);
     let items_100: Vec<SysMenuItem> = (0..100)
-        .map(|i| SysMenuItem::builtin(format!("item-{i}"), format!("Project Workspace Entry #{i}"), "Open in nvim"))
+        .map(|i| SysMenuItem::builtin(format!("item-{i}"), format!("Project Workspace Entry #{i}"), "Open in tim"))
         .collect();
     menu_100.open_custom("Projects", items_100, 1920, 1080);
     results.push(bench("sysmenu_apply_filter_100_items", "Search & Filter", 20, 1000, || {

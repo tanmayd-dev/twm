@@ -39,7 +39,7 @@ Scripts are resolved in order:
 
 Included modular scripts in [`scripts/modules/`](../scripts/modules/):
 - `twm-terminal`: Launches `footclient` when `foot --server` is running, otherwise `foot`.
-- `twm-nvim`: Opens empty `nvim`, a project under `~/.local/src`, fuzzy-find (`FzfLua files`), or notes (`today`/`index`).
+- `twm-tim`: Opens empty `tim`, a project under `~/.local/src`, fuzzy-find (`tim -f`), or notes (`today`/`index`).
 - `twm-opencode`: Launches `antigravity` in `~/.local/src` or `oc-select`.
 
 To add or override a script without recompiling, drop an executable script into `~/.config/twm/scripts/<name>` or add it to `scripts/modules/` and re-run `./scripts/install.sh`.
