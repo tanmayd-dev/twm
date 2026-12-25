@@ -249,6 +249,10 @@ pub fn process_key_event(
                     state.scratch_board.open_in_tim();
                     return true;
                 }
+                "o" if state.scratch_board.tab == BoardTab::Sketch => {
+                    state.scratch_board.open_in_traw();
+                    return true;
+                }
                 "z" if state.scratch_board.tab == BoardTab::Sketch => {
                     state.scratch_board.undo_sketch();
                     return true;

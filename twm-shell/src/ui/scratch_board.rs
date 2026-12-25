@@ -302,6 +302,19 @@ impl ScratchBoardState {
         crate::ui::spawn_command_bg(cmd);
     }
 
+    /// Spawn `traw` on `~/.local/share/twm/sketch.png`.
+    pub fn open_in_traw(&mut self) {
+        self.ensure_loaded();
+        let path = sketch_path();
+        if self.sketch_dirty || !path.exists() {
+            self.sketch_dirty = true;
+            self.save_sketch();
+        }
+        let mut cmd = std::process::Command::new("traw");
+        cmd.arg(path);
+        crate::ui::spawn_command_bg(cmd);
+    }
+
     // --- Notes editing ---
 
     fn clamp_cursor(&mut self) {

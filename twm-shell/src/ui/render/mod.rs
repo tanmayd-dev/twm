@@ -1582,7 +1582,7 @@ fn rasterize_scratch_board(
         let fy = pad + card_h - 24;
         let sw = PALETTE[sb.color_idx % PALETTE.len()];
         fill_rounded_rect(buffer, size, [pad + CANVAS_PAD_X, fy - 1, 10, 10], 3.0, sw);
-        let footer = format!("{}  1-3 TOOL  C COL  Z UNDO  X CLR", sb.tool.label());
+        let footer = format!("{}  1-3  C COL  Z UNDO  X CLR  ^O TRAW", sb.tool.label());
         draw_text(buffer, size, &footer, pad + CANVAS_PAD_X + 16, fy, 1, [0x92, 0x94, 0x84, 0xff]);
     }
 }
