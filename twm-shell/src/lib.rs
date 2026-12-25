@@ -93,6 +93,18 @@ pub struct ShellState {
     /// Empty-workspace dock state
     #[serde(default)]
     pub dock: crate::ui::dock::DockState,
+    /// Endless wallpaper Wordle idle game state
+    #[serde(default)]
+    pub wordle: crate::ui::wordle::WordleState,
+    /// Top-center MPRIS Now Playing wallpaper widget
+    #[serde(default)]
+    pub mpris_card: crate::ui::mpris_card::MprisTrackState,
+    /// Bottom-center in-memory Type Sprint wallpaper widget
+    #[serde(default)]
+    pub type_sprint: crate::ui::type_sprint::TypeSprintState,
+    /// Right-side persisted Notes & Sketch card
+    #[serde(default)]
+    pub scratch_board: crate::ui::scratch_board::ScratchBoardState,
     /// Spotlight HUD state
     #[serde(default)]
     pub spotlight: crate::ui::spotlight::SpotlightState,
@@ -305,6 +317,10 @@ impl ShellState {
             focus_stack: Vec::new(),
             bar,
             dock: crate::ui::dock::DockState::new(1920, 1080),
+            wordle: crate::ui::wordle::WordleState::new(1920, 1080),
+            mpris_card: crate::ui::mpris_card::MprisTrackState::new(1920, 1080),
+            type_sprint: crate::ui::type_sprint::TypeSprintState::new(1920, 1080),
+            scratch_board: crate::ui::scratch_board::ScratchBoardState::new(1920, 1080),
             spotlight: crate::ui::spotlight::SpotlightState::new(1920, 1080),
             notifications: Default::default(),
             volume_popup: Default::default(),
@@ -441,7 +457,10 @@ impl ShellState {
         if crate::config::ANIMATION_MS == 0 {
             return false;
         }
-        self.animation_started.is_some() || self.ui_anim.is_active(now, self.anim_scale())
+        self.animation_started.is_some()
+            || self.ui_anim.is_active(now, self.anim_scale())
+            || self.wordle.is_animating(now)
+            || self.scratch_board.is_animating(now)
     }
 
     pub fn animated_geometry(&self, window: &WindowEntry, now: std::time::Instant) -> [i32; 4] {

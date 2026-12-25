@@ -696,17 +696,187 @@ thread_local! {
 /// The source image is 92.9% flat `#24251f`; separating the background color
 /// and cropped 64 KB indexed PNG shrinks the binary by ~6 MB and cuts the
 /// permanent wallpaper buffer from 8.3 MB (1920x1080) to 1.43 MB (649x551).
-pub(crate) fn push_wallpaper(
+pub(crate) fn push_wallpaper_basic(
     elements: &mut Vec<SurfaceElement>,
     renderer: &mut GlesRenderer,
     width: i32,
     height: i32,
 ) {
+    push_wallpaper_layers(elements, renderer, width, height, None, std::time::Instant::now());
+}
+
+pub(crate) fn push_wallpaper(
+    elements: &mut Vec<SurfaceElement>,
+    renderer: &mut GlesRenderer,
+    state: &crate::ShellState,
+    width: i32,
+    height: i32,
+    now: std::time::Instant,
+) {
+    push_wallpaper_layers(elements, renderer, width, height, Some(state), now);
+}
+
+fn push_wallpaper_layers(
+    elements: &mut Vec<SurfaceElement>,
+    renderer: &mut GlesRenderer,
+    width: i32,
+    height: i32,
+    state: Option<&crate::ShellState>,
+    now: std::time::Instant,
+) {
     if width <= 0 || height <= 0 {
         return;
     }
 
-    // Front-to-back order: push emblem first, then solid background behind it.
+    // Front-to-back order: Wordle / MPRIS / Type Sprint cards first (in front), then emblem, then solid background.
+    let mut wordle_right_edge = 0i32;
+    if let Some(st) = state {
+        if st.wordle.should_draw(now) {
+            let [wx, wy, ww, wh] = st.wordle.geometry;
+            let rp = st.wordle.reveal_progress(now);
+            let slide_in_x = ((1.0 - rp) * (wx + ww + 24) as f32).round() as i32;
+            let draw_x = wx - slide_in_x;
+            wordle_right_edge = (draw_x + ww).max(0);
+            let slide_offset = st.wordle.slide_row_offset(now);
+            let shake_x = st.wordle.shake_offset_x(now);
+            let animating = st.wordle.is_animating(now);
+
+            let wordle_el = UI_CACHES.with(|caches| {
+                let mut caches = caches.borrow_mut();
+                let bw = ww + SHADOW_PAD * 2;
+                let bh = wh + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, ww);
+                key = hash_i32(key, wh);
+                key = hash_u32(key, st.wordle.focused as u32);
+                key = hash_u32(key, st.wordle.streak);
+                key = hash_u32(key, st.wordle.best_streak);
+                key = hash_u32(key, st.wordle.solved_total);
+                key = hash_u32(key, st.wordle.status as u32);
+                key = hash_bytes(key, st.wordle.current_input.as_bytes());
+                if let Some(msg) = st.wordle.message.as_deref() {
+                    key = hash_bytes(key, msg.as_bytes());
+                }
+                for row in &st.wordle.rows {
+                    key = hash_bytes(key, row.word.as_bytes());
+                    key = hash_u32(key, row.locked as u32);
+                    for s in row.states {
+                        key = hash_u32(key, s as u32);
+                    }
+                }
+                if animating {
+                    key = hash_i32(key, (slide_offset * 1000.0).round() as i32);
+                    key = hash_i32(key, shake_x);
+                }
+                let surface = caches.wordle.get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_wordle(buf, w, h, SHADOW_PAD, &st.wordle, slide_offset, shake_x);
+                });
+                surface.element(renderer, draw_x - SHADOW_PAD, wy - SHADOW_PAD, rp)
+            });
+            if let Some(el) = wordle_el {
+                elements.push(el);
+            }
+        }
+
+        if st.mpris_card.visible {
+            let [mx, my, mw, mh] = st.mpris_card.geometry;
+            let mpris_el = UI_CACHES.with(|caches| {
+                let mut caches = caches.borrow_mut();
+                let bw = mw + SHADOW_PAD * 2;
+                let bh = mh + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, mw);
+                key = hash_i32(key, mh);
+                key = hash_u32(key, st.mpris_card.active as u32);
+                key = hash_u32(key, st.mpris_card.playing as u32);
+                key = hash_bytes(key, st.mpris_card.title.as_bytes());
+                key = hash_bytes(key, st.mpris_card.artist.as_bytes());
+                key = hash_bytes(key, st.mpris_card.album.as_bytes());
+                key = hash_u64(key, st.mpris_card.position_us as u64 / 1_000_000);
+                key = hash_u64(key, st.mpris_card.length_us as u64 / 1_000_000);
+                let surface = caches
+                    .mpris_card
+                    .get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_mpris_card(buf, w, h, SHADOW_PAD, &st.mpris_card);
+                });
+                surface.element(renderer, mx - SHADOW_PAD, my - SHADOW_PAD, 1.0)
+            });
+            if let Some(el) = mpris_el {
+                elements.push(el);
+            }
+        }
+
+        if st.scratch_board.should_draw(now) {
+            let [bx, by, bwidth, bheight] = st.scratch_board.geometry;
+            let rp = st.scratch_board.reveal_progress(now);
+            let slide_in_x = ((1.0 - rp) * (width - bx + 24) as f32).round() as i32;
+            let draw_x = bx + slide_in_x;
+            let sb_el = UI_CACHES.with(|caches| {
+                let mut caches = caches.borrow_mut();
+                let bw = bwidth + SHADOW_PAD * 2;
+                let bh = bheight + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, bwidth);
+                key = hash_i32(key, bheight);
+                key = hash_u32(key, st.scratch_board.focused as u32);
+                key = hash_u32(key, st.scratch_board.tab as u32);
+                key = hash_u32(key, st.scratch_board.tool as u32);
+                key = hash_u32(key, st.scratch_board.color_idx as u32);
+                key = hash_u32(key, st.scratch_board.cursor_row as u32);
+                key = hash_u32(key, st.scratch_board.cursor_col as u32);
+                key = hash_u64(key, st.scratch_board.sketch_version);
+                for line in &st.scratch_board.lines {
+                    key = hash_bytes(key, line.as_bytes());
+                    key = hash_u32(key, 0xff);
+                }
+                let surface = caches
+                    .scratch_board
+                    .get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_scratch_board(buf, w, h, SHADOW_PAD, &st.scratch_board);
+                });
+                surface.element(renderer, draw_x - SHADOW_PAD, by - SHADOW_PAD, rp)
+            });
+            if let Some(el) = sb_el {
+                elements.push(el);
+            }
+        }
+
+        if st.type_sprint.visible {
+            let [sx, sy, sw, sh] = st.type_sprint.geometry;
+            let wpm = st.type_sprint.live_wpm(now);
+            let acc = st.type_sprint.live_acc();
+            let secs_tenth = (st.type_sprint.elapsed_secs(now) * 10.0).round() as u32;
+            let sprint_el = UI_CACHES.with(|caches| {
+                let mut caches = caches.borrow_mut();
+                let bw = sw + SHADOW_PAD * 2;
+                let bh = sh + SHADOW_PAD * 2;
+                let mut key = 0xcbf29ce484222325u64;
+                key = hash_i32(key, sw);
+                key = hash_i32(key, sh);
+                key = hash_u32(key, st.type_sprint.focused as u32);
+                key = hash_u32(key, st.type_sprint.status as u32);
+                key = hash_u32(key, wpm);
+                key = hash_u32(key, acc);
+                key = hash_u32(key, secs_tenth);
+                key = hash_bytes(key, st.type_sprint.prompt.as_bytes());
+                key = hash_bytes(key, st.type_sprint.typed.as_bytes());
+                let surface = caches
+                    .type_sprint
+                    .get_or_insert_with(|| CachedSurface::new(bw, bh));
+                surface.update_if_dirty(key, bw, bh, |buf, w, h| {
+                    rasterize_type_sprint(buf, w, h, SHADOW_PAD, &st.type_sprint, wpm, acc, secs_tenth);
+                });
+                surface.element(renderer, sx - SHADOW_PAD, sy - SHADOW_PAD, 1.0)
+            });
+            if let Some(el) = sprint_el {
+                elements.push(el);
+            }
+        }
+    }
+
     let logo_el = UI_CACHES.with(|caches| {
         let mut caches = caches.borrow_mut();
         let mut key = 0xcbf29ce484222325u64;
@@ -723,7 +893,14 @@ pub(crate) fn push_wallpaper(
                 }
             }
         });
-        let lx = ((width - WALLPAPER_LOGO_W) / 2 + WALLPAPER_LOGO_OX).max(0);
+        let base_lx = ((width - WALLPAPER_LOGO_W) / 2 + WALLPAPER_LOGO_OX).max(0);
+        // Nudge logo right only if the Wordle card would otherwise crowd or overlap it.
+        let min_lx = if wordle_right_edge > 0 {
+            (wordle_right_edge + 36).min((width - WALLPAPER_LOGO_W).max(0))
+        } else {
+            0
+        };
+        let lx = base_lx.max(min_lx);
         let ly = ((height - WALLPAPER_LOGO_H) / 2 + WALLPAPER_LOGO_OY).max(0);
         surface.element(renderer, lx, ly, 1.0)
     });
@@ -751,6 +928,659 @@ pub(crate) fn push_wallpaper(
             Kind::Unspecified,
         )));
     });
+}
+
+fn rasterize_wordle(
+    buffer: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    wordle: &crate::ui::wordle::WordleState,
+    slide_row_offset: f32,
+    shake_x: i32,
+) {
+    use crate::ui::wordle::{
+        TileState, HEADER_HEIGHT, KEYBOARD_TOP_GAP, MAX_ROWS, PAD_TOP, PAD_X, STATUS_HEIGHT,
+        TILE_GAP, TILE_SIZE, WORD_LEN,
+    };
+
+    let size = (bw.max(1) as u32, bh.max(1) as u32);
+    let card_w = (bw - pad * 2).max(1);
+    let card_h = (bh - pad * 2).max(1);
+    let card_rect = [pad, pad, card_w, card_h];
+
+    draw_soft_shadow(buffer, size, card_rect, 14.0, 22, 10);
+    let bg = [0x1c, 0x1d, 0x18, 0xf2];
+    fill_rounded_rect(buffer, size, card_rect, 14.0, bg);
+    let border_col = if wordle.focused {
+        [0x50, 0xfa, 0x7b, 0xd8]
+    } else {
+        [0x44, 0x46, 0x3b, 0xc8]
+    };
+    stroke_rounded_rect(buffer, size, card_rect, 14.0, 1.5, border_col);
+
+    // Header
+    let hx = pad + PAD_X;
+    let hy = pad + PAD_TOP;
+    draw_text(buffer, size, "WORDLE", hx, hy + 2, 2, [0xf8, 0xf8, 0xf2, 0xff]);
+    // Hard mode pill badge
+    fill_rounded_rect(buffer, size, [hx + 78, hy + 3, 34, 14], 4.0, [0xff, 0x55, 0x55, 0x38]);
+    stroke_rounded_rect(buffer, size, [hx + 78, hy + 3, 34, 14], 4.0, 1.0, [0xff, 0x55, 0x55, 0xaa]);
+    draw_text(buffer, size, "HARD", hx + 83, hy + 6, 1, [0xff, 0x80, 0x80, 0xff]);
+    let hint = if wordle.focused { "ESC HIDE" } else { "CLICK TO PLAY" };
+    draw_text(buffer, size, hint, hx, hy + 22, 1, [0x92, 0x94, 0x84, 0xff]);
+
+    let streak_txt = format!("STREAK {}", wordle.streak);
+    let sw = (streak_txt.len() as i32) * 6 - 1;
+    draw_text(
+        buffer,
+        size,
+        &streak_txt,
+        pad + card_w - PAD_X - sw,
+        hy + 4,
+        1,
+        if wordle.streak > 0 {
+            [0x50, 0xfa, 0x7b, 0xff]
+        } else {
+            [0xc8, 0xc9, 0xbd, 0xff]
+        },
+    );
+    let best_txt = format!("BEST {}", wordle.best_streak);
+    let bw_txt = (best_txt.len() as i32) * 6 - 1;
+    draw_text(
+        buffer,
+        size,
+        &best_txt,
+        pad + card_w - PAD_X - bw_txt,
+        hy + 18,
+        1,
+        [0x92, 0x94, 0x84, 0xff],
+    );
+
+    // 6x5 Grid
+    let grid_x = pad + PAD_X;
+    let grid_y = pad + PAD_TOP + HEADER_HEIGHT;
+    let row_step = TILE_SIZE + TILE_GAP;
+
+    // 1. Background empty slots
+    for r in 0..MAX_ROWS {
+        for c in 0..WORD_LEN {
+            let tx = grid_x + c as i32 * row_step;
+            let ty = grid_y + r as i32 * row_step;
+            fill_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, [0x22, 0x23, 0x1d, 0xff]);
+            stroke_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, 1.2, [0x3c, 0x3e, 0x34, 0xff]);
+        }
+    }
+
+    // 2. Submitted rows (locked rows slide up on win transition)
+    let is_sliding = slide_row_offset.abs() > 0.001;
+    let slide_dy = (slide_row_offset * row_step as f32).round() as i32;
+    for (r, row) in wordle.rows.iter().enumerate() {
+        let dy = if row.locked && is_sliding { slide_dy } else { 0 };
+        let ty = grid_y + r as i32 * row_step + dy;
+        let bytes = row.word.as_bytes();
+        // Subtle indicator bar on the left for locked carried-over rows
+        if row.locked {
+            fill_rounded_rect(
+                buffer,
+                size,
+                [grid_x - 9, ty + 14, 3, TILE_SIZE - 28],
+                1.5,
+                [0x8b, 0xe9, 0xfd, 0xaa],
+            );
+        }
+        for c in 0..WORD_LEN {
+            let tx = grid_x + c as i32 * row_step;
+            let (fill, stroke) = match row.states[c] {
+                TileState::Correct => ([0x53, 0x8d, 0x4e, 0xff], [0x53, 0x8d, 0x4e, 0xff]),
+                TileState::Present => ([0xb5, 0x9f, 0x3b, 0xff], [0xb5, 0x9f, 0x3b, 0xff]),
+                TileState::Absent => ([0x3a, 0x3b, 0x35, 0xff], [0x3a, 0x3b, 0x35, 0xff]),
+                TileState::Pending | TileState::Empty => ([0x24, 0x25, 0x1f, 0xff], [0x6e, 0x70, 0x62, 0xff]),
+            };
+            fill_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, fill);
+            if row.locked {
+                stroke_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, 1.0, [0xff, 0xff, 0xff, 0x28]);
+            } else {
+                stroke_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, 1.0, stroke);
+            }
+            if let Some(&b) = bytes.get(c) {
+                let ch = (b.to_ascii_uppercase() as char).to_string();
+                draw_text(
+                    buffer,
+                    size,
+                    &ch,
+                    tx + (TILE_SIZE - 15) / 2,
+                    ty + (TILE_SIZE - 21) / 2,
+                    3,
+                    [0xf8, 0xf8, 0xf2, 0xff],
+                );
+            }
+        }
+    }
+
+    // 3. Active input row (shakes horizontally on invalid guess)
+    let active_row = wordle.rows.len();
+    if active_row < MAX_ROWS && wordle.status == crate::ui::wordle::WordleStatus::Playing {
+        let ty = grid_y + active_row as i32 * row_step;
+        let input_bytes = wordle.current_input.as_bytes();
+        for c in 0..WORD_LEN {
+            let tx = grid_x + c as i32 * row_step + shake_x;
+            if let Some(&b) = input_bytes.get(c) {
+                fill_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, [0x2a, 0x2b, 0x24, 0xff]);
+                stroke_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, 1.6, [0x9a, 0x9c, 0x8d, 0xff]);
+                let ch = (b.to_ascii_uppercase() as char).to_string();
+                draw_text(
+                    buffer,
+                    size,
+                    &ch,
+                    tx + (TILE_SIZE - 15) / 2,
+                    ty + (TILE_SIZE - 21) / 2,
+                    3,
+                    [0xf8, 0xf8, 0xf2, 0xff],
+                );
+            } else if wordle.focused && c == input_bytes.len() {
+                stroke_rounded_rect(buffer, size, [tx, ty, TILE_SIZE, TILE_SIZE], 6.0, 1.5, [0x50, 0xfa, 0x7b, 0x99]);
+            }
+        }
+    }
+
+    // Status message line
+    let status_y = grid_y + (MAX_ROWS as i32) * row_step - TILE_GAP + 10;
+    let status_text = wordle.message.as_deref().unwrap_or(if wordle.rows.len() == 3 && wordle.rows.iter().all(|r| r.locked) {
+        "CARRIED OVER - 3 LEFT"
+    } else {
+        ""
+    });
+    if !status_text.is_empty() {
+        let tw = (status_text.len() as i32) * 6 - 1;
+        let sx = pad + (card_w - tw) / 2;
+        let color = if status_text.starts_with("NICE") {
+            [0x50, 0xfa, 0x7b, 0xff]
+        } else if status_text.contains("NOT ") {
+            [0xff, 0xb8, 0x6c, 0xff]
+        } else if wordle.status == crate::ui::wordle::WordleStatus::Lost {
+            [0xff, 0x55, 0x55, 0xff]
+        } else {
+            [0x8b, 0xe9, 0xfd, 0xdd]
+        };
+        draw_text(buffer, size, status_text, sx, status_y, 1, color);
+    }
+
+    // Compact QWERTY keyboard state hints
+    let key_states = wordle.letter_states();
+    let kb_y = status_y + STATUS_HEIGHT + KEYBOARD_TOP_GAP - 10;
+    let key_w = 24;
+    let key_h = 22;
+    let key_gap = 3;
+    let kb_rows = ["QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
+    for (ri, krow) in kb_rows.iter().enumerate() {
+        let row_w = krow.len() as i32 * key_w + (krow.len() as i32 - 1) * key_gap;
+        let rx = pad + (card_w - row_w) / 2;
+        let ry = kb_y + ri as i32 * (key_h + 4);
+        for (ci, ch) in krow.chars().enumerate() {
+            let kx = rx + ci as i32 * (key_w + key_gap);
+            let idx = (ch.to_ascii_lowercase() as u8 - b'a') as usize;
+            let kfill = match key_states[idx] {
+                TileState::Correct => [0x53, 0x8d, 0x4e, 0xff],
+                TileState::Present => [0xb5, 0x9f, 0x3b, 0xff],
+                TileState::Absent => [0x2b, 0x2c, 0x26, 0xff],
+                _ => [0x42, 0x44, 0x3a, 0xff],
+            };
+            let ktxt = if key_states[idx] == TileState::Absent {
+                [0x6e, 0x70, 0x62, 0xff]
+            } else {
+                [0xf8, 0xf8, 0xf2, 0xff]
+            };
+            fill_rounded_rect(buffer, size, [kx, ry, key_w, key_h], 4.0, kfill);
+            let s = ch.to_string();
+            draw_text(buffer, size, &s, kx + (key_w - 5) / 2, ry + (key_h - 7) / 2, 1, ktxt);
+        }
+    }
+}
+
+fn truncate_ascii(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else if max_chars > 3 {
+        let mut out: String = s.chars().take(max_chars - 2).collect();
+        out.push_str("..");
+        out
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn rasterize_mpris_card(
+    buffer: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    mpris: &crate::ui::mpris_card::MprisTrackState,
+) {
+    let size = (bw.max(1) as u32, bh.max(1) as u32);
+    let card_w = (bw - pad * 2).max(1);
+    let card_h = (bh - pad * 2).max(1);
+    let card_rect = [pad, pad, card_w, card_h];
+
+    draw_soft_shadow(buffer, size, card_rect, 16.0, 20, 8);
+    fill_rounded_rect(buffer, size, card_rect, 16.0, [0x1c, 0x1d, 0x18, 0xee]);
+    let border = if mpris.playing {
+        [0x8b, 0xe9, 0xfd, 0x70]
+    } else {
+        [0x44, 0x46, 0x3b, 0xc0]
+    };
+    stroke_rounded_rect(buffer, size, card_rect, 16.0, 1.2, border);
+
+    // Left: tasteful vinyl emblem with accent ring when playing
+    let disc_cx = (pad + 18 + 30) as f32;
+    let disc_cy = (pad + card_h / 2) as f32;
+    fill_circle_aa(buffer, size, disc_cx, disc_cy, 29.0, [0x14, 0x15, 0x11, 0xff]);
+    stroke_circle_aa(
+        buffer,
+        size,
+        disc_cx,
+        disc_cy,
+        28.5,
+        if mpris.playing { 1.8 } else { 1.1 },
+        if mpris.playing {
+            [0x8b, 0xe9, 0xfd, 0xc8]
+        } else {
+            [0x48, 0x4a, 0x3f, 0xff]
+        },
+    );
+    // Subtle vinyl grooves
+    stroke_circle_aa(buffer, size, disc_cx, disc_cy, 21.0, 1.0, [0x33, 0x35, 0x2c, 0xff]);
+    stroke_circle_aa(buffer, size, disc_cx, disc_cy, 15.0, 1.0, [0x2b, 0x2d, 0x25, 0xff]);
+    // Center label disc
+    fill_circle_aa(
+        buffer,
+        size,
+        disc_cx,
+        disc_cy,
+        9.5,
+        if mpris.playing {
+            [0xbd, 0x93, 0xf9, 0xff]
+        } else if mpris.active {
+            [0x62, 0x72, 0xa4, 0xff]
+        } else {
+            [0x44, 0x46, 0x3b, 0xff]
+        },
+    );
+    fill_circle_aa(buffer, size, disc_cx, disc_cy, 2.8, [0x14, 0x15, 0x11, 0xff]);
+
+    // Center: title, artist/album, progress bar & timestamps
+    let text_x = pad + 90;
+    let text_max_w = (card_w - 90 - 144).max(80);
+    let max_title_chars = (text_max_w / 12).max(10) as usize;
+    let max_sub_chars = (text_max_w / 6).max(16) as usize;
+
+    let title_str = if mpris.active && !mpris.title.is_empty() {
+        truncate_ascii(&mpris.title.to_ascii_uppercase(), max_title_chars)
+    } else if mpris.active {
+        truncate_ascii(&mpris.player.to_ascii_uppercase(), max_title_chars)
+    } else {
+        "NO MEDIA PLAYING".to_string()
+    };
+    draw_text(
+        buffer,
+        size,
+        &title_str,
+        text_x,
+        pad + 20,
+        2,
+        if mpris.active {
+            [0xf8, 0xf8, 0xf2, 0xff]
+        } else {
+            [0x92, 0x94, 0x84, 0xff]
+        },
+    );
+
+    let sub_raw = if mpris.active {
+        match (!mpris.artist.is_empty(), !mpris.album.is_empty()) {
+            (true, true) => format!("{} - {}", mpris.artist, mpris.album),
+            (true, false) => mpris.artist.clone(),
+            (false, true) => mpris.album.clone(),
+            (false, false) => mpris.player.clone(),
+        }
+    } else {
+        "PRESS PLAY OR OPEN A PLAYER".to_string()
+    };
+    let sub_str = truncate_ascii(&sub_raw.to_ascii_uppercase(), max_sub_chars);
+    draw_text(buffer, size, &sub_str, text_x, pad + 42, 1, [0x9f, 0xa2, 0x93, 0xff]);
+
+    // Progress bar + timestamps
+    let bar_y = pad + 62;
+    let bar_w = text_max_w;
+    let bar_h = 5;
+    fill_rounded_rect(buffer, size, [text_x, bar_y, bar_w, bar_h], 2.5, [0x35, 0x37, 0x2e, 0xff]);
+    let prog = mpris.progress();
+    if prog > 0.0 {
+        let fw = ((bar_w as f32) * prog).round().max(4.0) as i32;
+        fill_rounded_rect(
+            buffer,
+            size,
+            [text_x, bar_y, fw.min(bar_w), bar_h],
+            2.5,
+            if mpris.playing {
+                [0x8b, 0xe9, 0xfd, 0xff]
+            } else {
+                [0x6e, 0x72, 0x66, 0xff]
+            },
+        );
+    }
+    if mpris.active && mpris.length_us > 0 {
+        let elapsed = crate::ui::mpris_card::MprisTrackState::format_time(mpris.position_us);
+        let total = crate::ui::mpris_card::MprisTrackState::format_time(mpris.length_us);
+        draw_text(buffer, size, &elapsed, text_x, bar_y + 10, 1, [0x82, 0x85, 0x77, 0xff]);
+        let tw = (total.len() as i32) * 6 - 1;
+        draw_text(buffer, size, &total, text_x + bar_w - tw, bar_y + 10, 1, [0x82, 0x85, 0x77, 0xff]);
+    }
+
+    // Right: Prev / Play-Pause / Next circular buttons
+    let [gx, gy, _, _] = mpris.geometry;
+    let [prev_r, play_r, next_r] = mpris.button_rects();
+    let to_local = |r: [i32; 4]| [r[0] - gx + pad, r[1] - gy + pad, r[2], r[3]];
+    let lp = to_local(prev_r);
+    let lpl = to_local(play_r);
+    let ln = to_local(next_r);
+
+    // Prev button
+    fill_rounded_rect(buffer, size, lp, 10.0, [0x2a, 0x2c, 0x24, 0xff]);
+    let pcx = lp[0] + lp[2] / 2;
+    let pcy = lp[1] + lp[3] / 2;
+    draw_text(buffer, size, "<", pcx - 2, pcy - 3, 1, [0xd8, 0xd9, 0xce, 0xff]);
+
+    // Play / Pause primary button
+    let play_bg = if mpris.playing {
+        [0x8b, 0xe9, 0xfd, 0x33]
+    } else {
+        [0x34, 0x37, 0x2d, 0xff]
+    };
+    let play_stroke = if mpris.playing {
+        [0x8b, 0xe9, 0xfd, 0xbb]
+    } else {
+        [0x5c, 0x5f, 0x52, 0xff]
+    };
+    fill_rounded_rect(buffer, size, lpl, 12.0, play_bg);
+    stroke_rounded_rect(buffer, size, lpl, 12.0, 1.2, play_stroke);
+    let plcx = lpl[0] + lpl[2] / 2;
+    let plcy = lpl[1] + lpl[3] / 2;
+    if mpris.playing {
+        // Two crisp pause bars
+        fill_rounded_rect(buffer, size, [plcx - 5, plcy - 6, 3, 12], 1.0, [0xf8, 0xf8, 0xf2, 0xff]);
+        fill_rounded_rect(buffer, size, [plcx + 2, plcy - 6, 3, 12], 1.0, [0xf8, 0xf8, 0xf2, 0xff]);
+    } else {
+        // Crisp play triangle drawn with horizontal spans
+        for row in 0..11i32 {
+            let half = 5 - (row - 5).abs();
+            let w = (half * 2 + 1).max(1);
+            fill_rect(buffer, size, [plcx - 3, plcy - 5 + row, w, 1], [0xf8, 0xf8, 0xf2, 0xff]);
+        }
+    }
+
+    // Next button
+    fill_rounded_rect(buffer, size, ln, 10.0, [0x2a, 0x2c, 0x24, 0xff]);
+    let ncx = ln[0] + ln[2] / 2;
+    let ncy = ln[1] + ln[3] / 2;
+    draw_text(buffer, size, ">", ncx - 2, ncy - 3, 1, [0xd8, 0xd9, 0xce, 0xff]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_type_sprint(
+    buffer: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    sprint: &crate::ui::type_sprint::TypeSprintState,
+    wpm: u32,
+    acc: u32,
+    secs_tenth: u32,
+) {
+    let size = (bw.max(1) as u32, bh.max(1) as u32);
+    let card_w = (bw - pad * 2).max(1);
+    let card_h = (bh - pad * 2).max(1);
+    let card_rect = [pad, pad, card_w, card_h];
+
+    draw_soft_shadow(buffer, size, card_rect, 14.0, 20, 8);
+    fill_rounded_rect(buffer, size, card_rect, 14.0, [0x1c, 0x1d, 0x18, 0xee]);
+    let border = if sprint.focused {
+        [0x50, 0xfa, 0x7b, 0xc8]
+    } else {
+        [0x44, 0x46, 0x3b, 0xc0]
+    };
+    stroke_rounded_rect(buffer, size, card_rect, 14.0, 1.3, border);
+
+    let hx = pad + 20;
+    let hy = pad + 14;
+    draw_text(buffer, size, "TYPE SPRINT", hx, hy, 1, [0xf8, 0xf8, 0xf2, 0xff]);
+
+    let hint = if sprint.status == crate::ui::type_sprint::SprintStatus::Finished {
+        "TAB / ENTER NEXT"
+    } else if sprint.focused {
+        "TAB NEW  ESC EXIT"
+    } else {
+        "DOWN / CLICK TO TYPE"
+    };
+    draw_text(buffer, size, hint, hx + 86, hy, 1, [0x82, 0x85, 0x77, 0xff]);
+
+    let stats = format!(
+        "{} WPM  {}%  {}.{}S",
+        wpm,
+        acc,
+        secs_tenth / 10,
+        secs_tenth % 10
+    );
+    let stw = (stats.len() as i32) * 6 - 1;
+    let stats_col = if sprint.status == crate::ui::type_sprint::SprintStatus::Finished {
+        [0x50, 0xfa, 0x7b, 0xff]
+    } else {
+        [0xc8, 0xc9, 0xbd, 0xff]
+    };
+    draw_text(buffer, size, &stats, pad + card_w - 20 - stw, hy, 1, stats_col);
+
+    // Subtle divider line
+    fill_rect(buffer, size, [pad + 20, pad + 30, card_w - 40, 1], [0x33, 0x35, 0x2c, 0xff]);
+
+    // Prompt text wrapped neatly across up to 2 lines (scale=2 -> 12px advance per char)
+    let avail_w = (card_w - 40).max(120);
+    let scale = 2;
+    let char_adv = 6 * scale;
+    let max_cols = (avail_w / char_adv).max(20) as usize;
+    let prompt_bytes = sprint.prompt.as_bytes();
+    let typed_bytes = sprint.typed.as_bytes();
+
+    // Word-wrap break point for line 1 -> line 2
+    let split_idx = if prompt_bytes.len() <= max_cols {
+        prompt_bytes.len()
+    } else {
+        let mut s = max_cols;
+        while s > 0 && prompt_bytes[s] != b' ' {
+            s -= 1;
+        }
+        if s == 0 { max_cols } else { s + 1 }
+    };
+
+    let lines = [(0usize, split_idx), (split_idx, prompt_bytes.len())];
+    for (li, (start, end)) in lines.iter().enumerate() {
+        if *start >= *end {
+            continue;
+        }
+        let ly = pad + 42 + li as i32 * 26;
+        for (col, idx) in (*start..*end).enumerate() {
+            let cx = pad + 20 + col as i32 * char_adv;
+            let expected = prompt_bytes[idx] as char;
+            let is_cursor = sprint.focused
+                && sprint.status != crate::ui::type_sprint::SprintStatus::Finished
+                && idx == typed_bytes.len();
+            if is_cursor {
+                fill_rounded_rect(buffer, size, [cx - 1, ly - 2, 2, 18], 1.0, [0x50, 0xfa, 0x7b, 0xff]);
+            }
+            let (ch_to_draw, color) = if let Some(&tb) = typed_bytes.get(idx) {
+                if tb == prompt_bytes[idx] {
+                    (expected, [0x50, 0xfa, 0x7b, 0xff])
+                } else {
+                    fill_rect(buffer, size, [cx, ly + 15, 10, 2], [0xff, 0x55, 0x55, 0xff]);
+                    (expected, [0xff, 0x55, 0x55, 0xff])
+                }
+            } else {
+                (expected, [0x7c, 0x7f, 0x72, 0xff])
+            };
+            if ch_to_draw != ' ' {
+                let s = ch_to_draw.to_ascii_uppercase().to_string();
+                draw_text(buffer, size, &s, cx, ly, scale, color);
+            }
+        }
+    }
+}
+
+fn rasterize_scratch_board(
+    buffer: &mut [u8],
+    bw: i32,
+    bh: i32,
+    pad: i32,
+    sb: &crate::ui::scratch_board::ScratchBoardState,
+) {
+    use crate::ui::scratch_board::{BoardTab, CANVAS_H, CANVAS_PAD_X, CANVAS_TOP, CANVAS_W, PALETTE};
+
+    let size = (bw.max(1) as u32, bh.max(1) as u32);
+    let card_w = (bw - pad * 2).max(1);
+    let card_h = (bh - pad * 2).max(1);
+    let card_rect = [pad, pad, card_w, card_h];
+
+    draw_soft_shadow(buffer, size, card_rect, 14.0, 22, 10);
+    fill_rounded_rect(buffer, size, card_rect, 14.0, [0x1c, 0x1d, 0x18, 0xf2]);
+    let border = if sb.focused {
+        [0x8b, 0xe9, 0xfd, 0xd8]
+    } else {
+        [0x44, 0x46, 0x3b, 0xc8]
+    };
+    stroke_rounded_rect(buffer, size, card_rect, 14.0, 1.5, border);
+
+    // Header tabs: NOTES | SKETCH
+    let hx = pad + CANVAS_PAD_X;
+    let hy = pad + 18;
+    let notes_active = sb.tab == BoardTab::Notes;
+    fill_rounded_rect(
+        buffer,
+        size,
+        [hx, hy, 74, 26],
+        6.0,
+        if notes_active { [0x34, 0x37, 0x2c, 0xff] } else { [0x22, 0x23, 0x1d, 0xff] },
+    );
+    if notes_active {
+        stroke_rounded_rect(buffer, size, [hx, hy, 74, 26], 6.0, 1.0, [0x8b, 0xe9, 0xfd, 0x99]);
+    }
+    draw_text(
+        buffer,
+        size,
+        "NOTES",
+        hx + 22,
+        hy + 9,
+        1,
+        if notes_active { [0xf8, 0xf8, 0xf2, 0xff] } else { [0x82, 0x85, 0x77, 0xff] },
+    );
+
+    let sx = hx + 82;
+    let sketch_active = sb.tab == BoardTab::Sketch;
+    fill_rounded_rect(
+        buffer,
+        size,
+        [sx, hy, 78, 26],
+        6.0,
+        if sketch_active { [0x34, 0x37, 0x2c, 0xff] } else { [0x22, 0x23, 0x1d, 0xff] },
+    );
+    if sketch_active {
+        stroke_rounded_rect(buffer, size, [sx, hy, 78, 26], 6.0, 1.0, [0x8b, 0xe9, 0xfd, 0x99]);
+    }
+    draw_text(
+        buffer,
+        size,
+        "SKETCH",
+        sx + 21,
+        hy + 9,
+        1,
+        if sketch_active { [0xf8, 0xf8, 0xf2, 0xff] } else { [0x82, 0x85, 0x77, 0xff] },
+    );
+
+    // Right header hint
+    let right_hint = "TAB / ESC";
+    let rw = (right_hint.len() as i32) * 6 - 1;
+    draw_text(buffer, size, right_hint, pad + card_w - CANVAS_PAD_X - rw, hy + 9, 1, [0x82, 0x85, 0x77, 0xff]);
+
+    // Inner surface area
+    let area = [pad + CANVAS_PAD_X, pad + CANVAS_TOP, CANVAS_W as i32, CANVAS_H as i32];
+    fill_rounded_rect(buffer, size, area, 8.0, [0x22, 0x23, 0x1d, 0xff]);
+    stroke_rounded_rect(buffer, size, area, 8.0, 1.0, [0x38, 0x3a, 0x30, 0xff]);
+
+    if notes_active {
+        // Render markdown scratchpad lines (max visible lines inside CANVAS_H)
+        let line_h = 14i32;
+        let max_lines = ((CANVAS_H as i32 - 20) / line_h).max(1) as usize;
+        let max_cols = ((CANVAS_W as i32 - 24) / 6).max(10) as usize;
+        let scroll = sb.cursor_row.saturating_sub(max_lines - 1);
+        for (vi, li) in (scroll..(scroll + max_lines).min(sb.lines.len())).enumerate() {
+            let line = &sb.lines[li];
+            let ly = area[1] + 12 + vi as i32 * line_h;
+            let lx = area[0] + 12;
+            let trimmed = line.trim_start();
+            let color = if trimmed.starts_with('#') {
+                [0x8b, 0xe9, 0xfd, 0xff]
+            } else if trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]") {
+                [0x50, 0xfa, 0x7b, 0xcc]
+            } else {
+                [0xf8, 0xf8, 0xf2, 0xff]
+            };
+            let display = truncate_ascii(&line.to_ascii_uppercase(), max_cols);
+            draw_text(buffer, size, &display, lx, ly, 1, color);
+            if sb.focused && li == sb.cursor_row {
+                let cx = lx + (sb.cursor_col.min(max_cols) as i32) * 6;
+                fill_rect(buffer, size, [cx, ly - 1, 2, 10], [0x8b, 0xe9, 0xfd, 0xff]);
+            }
+        }
+        // Footer
+        let fy = pad + card_h - 24;
+        draw_text(buffer, size, "CTRL+O OPEN IN TIM", pad + CANVAS_PAD_X, fy, 1, [0x92, 0x94, 0x84, 0xff]);
+        let f_right = if sb.notes_dirty { "UNSAVED" } else { "NOTES.MD" };
+        let frw = (f_right.len() as i32) * 6 - 1;
+        draw_text(
+            buffer,
+            size,
+            f_right,
+            pad + card_w - CANVAS_PAD_X - frw,
+            fy,
+            1,
+            if sb.notes_dirty { [0xff, 0xb8, 0x6c, 0xff] } else { [0x6e, 0x70, 0x62, 0xff] },
+        );
+    } else {
+        // Blit fixed-size RGBA sketch canvas onto area
+        let stride = size.0 as usize * 4;
+        if sb.canvas.len() == CANVAS_W * CANVAS_H * 4 {
+            for row in 0..CANVAS_H {
+                let dy = area[1] as usize + row;
+                if dy >= size.1 as usize {
+                    break;
+                }
+                for col in 0..CANVAS_W {
+                    let dx = area[0] as usize + col;
+                    if dx >= size.0 as usize {
+                        break;
+                    }
+                    let src_off = (row * CANVAS_W + col) * 4;
+                    let sa = sb.canvas[src_off + 3];
+                    if sa > 0 {
+                        let dst_off = dy * stride + dx * 4;
+                        buffer[dst_off..dst_off + 4].copy_from_slice(&sb.canvas[src_off..src_off + 4]);
+                    }
+                }
+            }
+        }
+        // Footer: tool, color swatch, shortcuts
+        let fy = pad + card_h - 24;
+        let sw = PALETTE[sb.color_idx % PALETTE.len()];
+        fill_rounded_rect(buffer, size, [pad + CANVAS_PAD_X, fy - 1, 10, 10], 3.0, sw);
+        let footer = format!("{}  1-3 TOOL  C COL  Z UNDO  X CLR", sb.tool.label());
+        draw_text(buffer, size, &footer, pad + CANVAS_PAD_X + 16, fy, 1, [0x92, 0x94, 0x84, 0xff]);
+    }
 }
 
 /// Build the integrated status bar and empty-workspace dock in front-to-back order.

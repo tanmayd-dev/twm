@@ -1006,6 +1006,10 @@ impl WaylandState {
                     shell.night_light.dragging_slider = false;
                     crate::signal_status_refresh(&shell.status_refresh);
                 }
+                if shell.scratch_board.drawing {
+                    shell.scratch_board.pointer_up();
+                    self.needs_render = true;
+                }
             }
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -1140,7 +1144,16 @@ impl WaylandState {
             .shell_state
             .lock()
             .ok()
-            .map(|shell| (shell.focused_id, shell.spotlight.visible || shell.sysmenu.visible))
+            .map(|shell| {
+                (
+                    shell.focused_id,
+                    shell.spotlight.visible
+                        || shell.sysmenu.visible
+                        || shell.wordle.focused
+                        || shell.type_sprint.focused
+                        || shell.scratch_board.focused,
+                )
+            })
             .unwrap_or((0, false));
 
         if let Some(layer_surface) = layer_focus {
@@ -1282,6 +1295,9 @@ impl WaylandState {
                     crate::signal_status_refresh(&shell.status_refresh);
                     self.needs_render = true;
                 }
+            }
+            if shell.scratch_board.drawing && shell.scratch_board.pointer_move(x, y) {
+                self.needs_render = true;
             }
             if shell.sysmon.visible && shell.sysmon.update_hover(x, y) {
                 self.needs_render = true;
@@ -2009,6 +2025,74 @@ impl WaylandState {
                         shell.dock.hide();
                         handled = true;
                     }
+                }
+            }
+            // Wallpaper widgets (Wordle / MPRIS / Type Sprint): only when uncovered by windows.
+            if !handled {
+                let covered_by_window = shell.windows.iter().any(|w| {
+                    crate::wm::is_entry_visible(w, shell.active_tags)
+                        && x >= w.geometry[0] as f64
+                        && x < (w.geometry[0] + w.geometry[2]) as f64
+                        && y >= w.geometry[1] as f64
+                        && y < (w.geometry[1] + w.geometry[3]) as f64
+                });
+                if !covered_by_window {
+                    if let Some(hit) = shell.mpris_card.hit_test(x, y) {
+                        match hit {
+                            crate::ui::mpris_card::MprisHit::Prev => {
+                                mpris::dispatch_mpris_async("Previous");
+                            }
+                            crate::ui::mpris_card::MprisHit::PlayPause => {
+                                mpris::dispatch_mpris_async("PlayPause");
+                            }
+                            crate::ui::mpris_card::MprisHit::Next => {
+                                mpris::dispatch_mpris_async("Next");
+                            }
+                        }
+                        handled = true;
+                    } else if shell.wordle.visible && shell.wordle.contains(x, y) {
+                        shell.wordle.focused = true;
+                        shell.type_sprint.focused = false;
+                        shell.scratch_board.focused = false;
+                        if shell.wordle.status == crate::ui::wordle::WordleStatus::Lost {
+                            shell.wordle.reset_game();
+                        }
+                        handled = true;
+                    } else if shell.scratch_board.visible && shell.scratch_board.contains(x, y) {
+                        shell.scratch_board.focused = true;
+                        shell.wordle.focused = false;
+                        shell.type_sprint.focused = false;
+                        shell.scratch_board.pointer_down(x, y);
+                        handled = true;
+                    } else if shell.type_sprint.visible && shell.type_sprint.contains(x, y) {
+                        shell.type_sprint.focused = true;
+                        shell.wordle.focused = false;
+                        shell.scratch_board.focused = false;
+                        handled = true;
+                    } else {
+                        if shell.wordle.focused {
+                            shell.wordle.focused = false;
+                            self.needs_render = true;
+                        }
+                        if shell.type_sprint.focused {
+                            shell.type_sprint.focused = false;
+                            self.needs_render = true;
+                        }
+                        if shell.scratch_board.focused {
+                            shell.scratch_board.save_all();
+                            shell.scratch_board.focused = false;
+                            self.needs_render = true;
+                        }
+                    }
+                } else if shell.wordle.focused
+                    || shell.type_sprint.focused
+                    || shell.scratch_board.focused
+                {
+                    shell.wordle.focused = false;
+                    shell.type_sprint.focused = false;
+                    shell.scratch_board.save_all();
+                    shell.scratch_board.focused = false;
+                    self.needs_render = true;
                 }
             }
         }
@@ -3177,6 +3261,7 @@ impl WaylandServer {
             });
             notifications_dbus::spawn_notification_daemon(Arc::clone(&shell_state));
             tray_dbus::spawn_tray_watcher(Arc::clone(&shell_state));
+            mpris::spawn_mpris_poller(Arc::clone(&shell_state));
             portal_dbus::spawn_portal_backend(Arc::clone(&shell_state));
             polkit_dbus::spawn_polkit_agent(Arc::clone(&shell_state));
         }

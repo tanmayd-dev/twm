@@ -170,6 +170,185 @@ pub fn process_key_event(
             _ => {}
         }
     }
+    if state.wordle.visible
+        && state.wordle.focused
+        && (modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT)
+    {
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => {
+                state.wordle.hide();
+                return true;
+            }
+            "return" | "enter" => {
+                state.wordle.submit(std::time::Instant::now());
+                return true;
+            }
+            "backspace" => {
+                state.wordle.backspace();
+                return true;
+            }
+            _ => {
+                let mut chars = key.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if ch.is_ascii_alphabetic() {
+                        state.wordle.push_char(ch);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if state.type_sprint.visible
+        && state.type_sprint.focused
+        && (modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT)
+    {
+        match key.as_str() {
+            "escape" if modifiers == KeyModifiers::NONE => {
+                state.type_sprint.focused = false;
+                return true;
+            }
+            "tab" if modifiers == KeyModifiers::NONE => {
+                state.type_sprint.next_prompt();
+                return true;
+            }
+            "return" | "enter" => {
+                if state.type_sprint.status == crate::ui::type_sprint::SprintStatus::Finished {
+                    state.type_sprint.next_prompt();
+                }
+                return true;
+            }
+            "backspace" => {
+                state.type_sprint.backspace();
+                return true;
+            }
+            "space" => {
+                state.type_sprint.push_char(' ', std::time::Instant::now());
+                return true;
+            }
+            _ => {
+                let mut chars = key.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if ch.is_ascii() && !ch.is_ascii_control() {
+                        let out = if modifiers == KeyModifiers::SHIFT {
+                            ch.to_ascii_uppercase()
+                        } else {
+                            ch
+                        };
+                        state.type_sprint.push_char(out, std::time::Instant::now());
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if state.scratch_board.visible && state.scratch_board.focused {
+        use crate::ui::scratch_board::{BoardTab, SketchTool};
+        if modifiers == KeyModifiers::CTRL {
+            match key.as_str() {
+                "o" if state.scratch_board.tab == BoardTab::Notes => {
+                    state.scratch_board.open_in_tim();
+                    return true;
+                }
+                "z" if state.scratch_board.tab == BoardTab::Sketch => {
+                    state.scratch_board.undo_sketch();
+                    return true;
+                }
+                "l" if state.scratch_board.tab == BoardTab::Sketch => {
+                    state.scratch_board.clear_sketch();
+                    return true;
+                }
+                "s" => {
+                    state.scratch_board.save_all();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT {
+            match key.as_str() {
+                "escape" if modifiers == KeyModifiers::NONE => {
+                    state.scratch_board.hide();
+                    return true;
+                }
+                "tab" if modifiers == KeyModifiers::NONE => {
+                    state.scratch_board.switch_tab();
+                    return true;
+                }
+                _ if state.scratch_board.tab == BoardTab::Sketch => {
+                    match key.as_str() {
+                        "1" => { state.scratch_board.tool = SketchTool::Pen; return true; }
+                        "2" => { state.scratch_board.tool = SketchTool::Rect; return true; }
+                        "3" => { state.scratch_board.tool = SketchTool::Arrow; return true; }
+                        "c" => { state.scratch_board.cycle_color(); return true; }
+                        "z" => { state.scratch_board.undo_sketch(); return true; }
+                        "x" => { state.scratch_board.clear_sketch(); return true; }
+                        _ => {}
+                    }
+                }
+                "return" | "enter" => {
+                    state.scratch_board.notes_newline();
+                    return true;
+                }
+                "backspace" => {
+                    state.scratch_board.notes_backspace();
+                    return true;
+                }
+                "up" => { state.scratch_board.notes_move_up(); return true; }
+                "down" => { state.scratch_board.notes_move_down(); return true; }
+                "left" => { state.scratch_board.notes_move_left(); return true; }
+                "right" => { state.scratch_board.notes_move_right(); return true; }
+                "space" => {
+                    state.scratch_board.notes_insert_char(' ');
+                    return true;
+                }
+                _ => {
+                    let mut chars = key.chars();
+                    if let (Some(ch), None) = (chars.next(), chars.next()) {
+                        if ch.is_ascii() && !ch.is_ascii_control() {
+                            let out = if modifiers == KeyModifiers::SHIFT {
+                                ch.to_ascii_uppercase()
+                            } else {
+                                ch
+                            };
+                            state.scratch_board.notes_insert_char(out);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Natural-scroll triggers on blank wallpaper:
+    // Right arrow -> reveal Wordle on the left and focus it.
+    // Left arrow  -> reveal Notes/Sketch on the right and focus it.
+    // Down arrow  -> focus Type Sprint at the bottom.
+    if modifiers == KeyModifiers::NONE
+        && !state.spotlight.visible
+        && !state.sysmenu.visible
+        && !state.clipboard.visible
+        && !state.emoji.visible
+        && !state.radial_menu.visible
+        && !state.osk.visible
+        && !state.file_picker.visible
+        && !state.share_picker.visible
+        && !state.windows.iter().any(|w| is_window_visible(w.tag, state.active_tags))
+    {
+        match key.as_str() {
+            "right" if !state.wordle.visible => {
+                state.wordle.reveal_and_focus();
+                return true;
+            }
+            "left" if !state.scratch_board.visible => {
+                state.scratch_board.reveal_and_focus();
+                return true;
+            }
+            "down" if state.type_sprint.visible && !state.type_sprint.focused => {
+                state.type_sprint.focused = true;
+                return true;
+            }
+            _ => {}
+        }
+    }
     if state.spotlight.visible {
         if modifiers != KeyModifiers::NONE
             && modifiers != KeyModifiers::SHIFT
@@ -906,6 +1085,10 @@ pub fn execute_sysmenu_action(
             run_shell("systemctl reboot");
             false
         }
+        "reboot-bios" => {
+            run_shell("systemctl reboot --firmware-setup");
+            false
+        }
         "poweroff" => {
             run_shell("systemctl poweroff");
             false
@@ -1524,12 +1707,19 @@ mod tests {
         assert!(!state.sysmenu.items.iter().any(|item| item.id == "reload"));
         // Removed from the system menu only; the underlying actions and
         // their keybinds (Super+Shift+p, Super+s, Super+v, ...) stay intact.
-        for removed in ["spotlight", "screenshot-region", "screenshot-screen", "clipmenu"] {
+        for removed in [
+            "spotlight",
+            "screenshot-region",
+            "screenshot-screen",
+            "clipmenu",
+            "toggle-night-light",
+        ] {
             assert!(
                 !state.sysmenu.items.iter().any(|item| item.id == removed),
                 "sysmenu should not include {removed}"
             );
         }
+        assert!(state.sysmenu.items.iter().any(|item| item.id == "reboot-bios"));
 
         // The spotlight / clipmenu actions still dispatch when invoked directly.
         execute_sysmenu_action(&mut state, &observer, "spotlight");

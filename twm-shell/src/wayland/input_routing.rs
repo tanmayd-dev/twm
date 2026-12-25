@@ -82,6 +82,9 @@ pub(super) fn process_keyboard_key(
                         || shell.clipboard.visible
                         || shell.emoji.visible
                         || shell.lockscreen.locked
+                        || (shell.wordle.visible && shell.wordle.focused)
+                        || (shell.type_sprint.visible && shell.type_sprint.focused)
+                        || (shell.scratch_board.visible && shell.scratch_board.focused)
                 });
             let name = match symbol.raw() {
                 keysyms::KEY_Return | keysyms::KEY_KP_Enter => "return".to_string(),
@@ -118,6 +121,11 @@ pub(super) fn process_keyboard_key(
                 keysyms::KEY_XF86AudioRaiseVolume => "xf86audioraisevolume".to_string(),
                 keysyms::KEY_XF86AudioLowerVolume => "xf86audiolowervolume".to_string(),
                 keysyms::KEY_XF86AudioMute => "xf86audiomute".to_string(),
+                keysyms::KEY_XF86AudioPlay => "xf86audioplay".to_string(),
+                keysyms::KEY_XF86AudioPause => "xf86audiopause".to_string(),
+                keysyms::KEY_XF86AudioNext => "xf86audionext".to_string(),
+                keysyms::KEY_XF86AudioPrev => "xf86audioprev".to_string(),
+                keysyms::KEY_XF86AudioStop => "xf86audiostop".to_string(),
                 keysyms::KEY_XF86MonBrightnessUp => "xf86monbrightnessup".to_string(),
                 keysyms::KEY_XF86MonBrightnessDown => "xf86monbrightnessdown".to_string(),
                 _ => key

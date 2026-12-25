@@ -90,6 +90,10 @@ impl CachedSurface {
 
 pub(super) struct UiCaches {
     pub(super) wallpaper: Option<CachedSurface>,
+    pub(super) wordle: Option<CachedSurface>,
+    pub(super) mpris_card: Option<CachedSurface>,
+    pub(super) type_sprint: Option<CachedSurface>,
+    pub(super) scratch_board: Option<CachedSurface>,
     pub(super) bar: Option<CachedSurface>,
     pub(super) dock: Option<CachedSurface>,
     pub(super) spotlight: Option<CachedSurface>,
@@ -120,6 +124,10 @@ impl Default for UiCaches {
     fn default() -> Self {
         Self {
             wallpaper: None,
+            wordle: None,
+            mpris_card: None,
+            type_sprint: None,
+            scratch_board: None,
             bar: None,
             dock: None,
             spotlight: None,

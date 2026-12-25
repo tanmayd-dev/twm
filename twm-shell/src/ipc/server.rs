@@ -1129,6 +1129,34 @@ fn dispatch_request(
                             "visible": dock_visible,
                             "geometry": s.dock.geometry,
                         },
+                        "wordle": {
+                            "visible": s.wordle.visible,
+                            "focused": s.wordle.focused,
+                            "geometry": s.wordle.geometry,
+                            "streak": s.wordle.streak,
+                            "best_streak": s.wordle.best_streak,
+                            "solved_total": s.wordle.solved_total,
+                            "rows": s.wordle.rows.len(),
+                        },
+                        "mpris_card": {
+                            "visible": s.mpris_card.visible,
+                            "active": s.mpris_card.active,
+                            "playing": s.mpris_card.playing,
+                            "title": s.mpris_card.title,
+                            "artist": s.mpris_card.artist,
+                            "geometry": s.mpris_card.geometry,
+                        },
+                        "type_sprint": {
+                            "visible": s.type_sprint.visible,
+                            "focused": s.type_sprint.focused,
+                            "geometry": s.type_sprint.geometry,
+                        },
+                        "scratch_board": {
+                            "visible": s.scratch_board.visible,
+                            "focused": s.scratch_board.focused,
+                            "tab": format!("{:?}", s.scratch_board.tab).to_lowercase(),
+                            "geometry": s.scratch_board.geometry,
+                        },
                         "radial_menu": {
                             "visible": s.radial_menu.visible,
                             "center": s.radial_menu.center,
@@ -1903,6 +1931,10 @@ fn dispatch_request(
             let overlays = vec![
                 json!({"name": "spotlight", "visible": s.spotlight.visible, "geometry": s.spotlight.geometry}),
                 json!({"name": "dock", "visible": s.dock.is_visible(visible_count), "geometry": s.dock.geometry}),
+                json!({"name": "wordle", "visible": s.wordle.visible, "focused": s.wordle.focused, "geometry": s.wordle.geometry, "streak": s.wordle.streak, "best_streak": s.wordle.best_streak, "solved_total": s.wordle.solved_total}),
+                json!({"name": "mpris_card", "visible": s.mpris_card.visible, "geometry": s.mpris_card.geometry}),
+                json!({"name": "type_sprint", "visible": s.type_sprint.visible, "focused": s.type_sprint.focused, "geometry": s.type_sprint.geometry}),
+                json!({"name": "scratch_board", "visible": s.scratch_board.visible, "focused": s.scratch_board.focused, "geometry": s.scratch_board.geometry}),
                 json!({"name": "radial_menu", "visible": s.radial_menu.visible, "center": s.radial_menu.center, "radius": s.radial_menu.radius, "selected_slice": s.radial_menu.selected_slice}),
                 json!({"name": "osk", "visible": s.osk.visible, "geometry": s.osk.geometry, "selected_key": s.osk.selected_key}),
                 json!({"name": "sysmenu", "visible": s.sysmenu.visible, "geometry": s.sysmenu.geometry, "selected_index": s.sysmenu.selected_index, "selected_id": s.sysmenu.selected_id()}),
@@ -1980,6 +2012,55 @@ fn dispatch_request(
                         _ => {}
                     }
                     (false, s.dock.is_visible(visible_count))
+                }
+                "wordle" => {
+                    match op {
+                        "show" => s.wordle.show(),
+                        "hide" => s.wordle.hide(),
+                        "toggle" => s.wordle.toggle(),
+                        _ => {}
+                    }
+                    (false, s.wordle.visible)
+                }
+                "mpris_card" | "mpris" => {
+                    match op {
+                        "show" => s.mpris_card.visible = true,
+                        "hide" => s.mpris_card.visible = false,
+                        "toggle" => s.mpris_card.visible = !s.mpris_card.visible,
+                        _ => {}
+                    }
+                    (false, s.mpris_card.visible)
+                }
+                "type_sprint" | "sprint" => {
+                    match op {
+                        "show" => s.type_sprint.visible = true,
+                        "hide" => {
+                            s.type_sprint.visible = false;
+                            s.type_sprint.focused = false;
+                        }
+                        "toggle" => {
+                            s.type_sprint.visible = !s.type_sprint.visible;
+                            if !s.type_sprint.visible {
+                                s.type_sprint.focused = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                    (false, s.type_sprint.visible)
+                }
+                "scratch_board" | "notes" | "sketch" => {
+                    if name == "sketch" {
+                        s.scratch_board.tab = crate::ui::scratch_board::BoardTab::Sketch;
+                    } else if name == "notes" {
+                        s.scratch_board.tab = crate::ui::scratch_board::BoardTab::Notes;
+                    }
+                    match op {
+                        "show" => s.scratch_board.show(),
+                        "hide" => s.scratch_board.hide(),
+                        "toggle" => s.scratch_board.toggle(),
+                        _ => {}
+                    }
+                    (false, s.scratch_board.visible)
                 }
                 "radial_menu" | "radial-menu" => {
                     match op {
@@ -2309,6 +2390,10 @@ fn dispatch_request(
                             let cur = match target.as_str() {
                                 "spotlight" => Some(s.spotlight.visible),
                                 "dock" => Some(s.dock.is_visible(vis_count)),
+                                "wordle" => Some(s.wordle.visible),
+                                "mpris_card" | "mpris" => Some(s.mpris_card.visible),
+                                "type_sprint" | "sprint" => Some(s.type_sprint.visible),
+                                "scratch_board" | "notes" | "sketch" => Some(s.scratch_board.visible),
                                 "radial_menu" | "radial-menu" => Some(s.radial_menu.visible),
                                 "osk" => Some(s.osk.visible),
                                 "sysmenu" => Some(s.sysmenu.visible),

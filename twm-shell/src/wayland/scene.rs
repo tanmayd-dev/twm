@@ -206,7 +206,7 @@ pub(super) fn build_scene_elements_for_output(
         state.outputs.len() <= 1 || target_output.name() == state.output.name();
     let mut windows_buf = std::mem::take(&mut state.window_slots_scratch);
     windows_buf.clear();
-    let (overlays, bar_dock, border_width) =
+    let (overlays, bar_dock, border_width, wallpaper_els) =
         match state.shell_state.lock() {
             Ok(mut shell) => {
                 if let Some(started) = shell.animation_started {
@@ -297,12 +297,31 @@ pub(super) fn build_scene_elements_for_output(
                     let mru = mru_ranks.get(&s.id).copied().unwrap_or(usize::MAX);
                     (tier, mru)
                 });
-                (overlays, bar_dock, bw)
+                let mut wallpaper_els = Vec::new();
+                if is_primary {
+                    crate::ui::render::push_wallpaper(
+                        &mut wallpaper_els,
+                        renderer,
+                        &shell,
+                        width,
+                        height,
+                        frame_now,
+                    );
+                } else {
+                    crate::ui::render::push_wallpaper_basic(
+                        &mut wallpaper_els,
+                        renderer,
+                        width,
+                        height,
+                    );
+                }
+                (overlays, bar_dock, bw, wallpaper_els)
             }
             Err(_) => (
                 Vec::new(),
                 Vec::new(),
                 crate::config::BORDER_WIDTH as i32,
+                Vec::new(),
             ),
         };
 
@@ -405,7 +424,7 @@ pub(super) fn build_scene_elements_for_output(
         append_layer_elements(renderer, &mut elements, &bottom_layers);
     }
 
-    crate::ui::render::push_wallpaper(&mut elements, renderer, width, height);
+    elements.extend(wallpaper_els);
 
     windows_buf.clear();
     state.window_slots_scratch = windows_buf;
